@@ -1,26 +1,39 @@
 #pragma once
 #include <d3d11_1.h>
 #include <array>
+#include "transform.h"
 
 // One owned input in the acquisition control. The paced path adds a lookahead slot.
-// The same immediate context orders all accesses. No encoder or concurrent reader.
+// Encoder outputs are independent. The caller must reclaim a slot before reuse.
 class Conversion {
     winrt::com_ptr<ID3D11VideoContext1> video;
     winrt::com_ptr<ID3D11DeviceContext> context;
     winrt::com_ptr<ID3D11VideoProcessor> processor;
     std::array<winrt::com_ptr<ID3D11Texture2D>, 2> input;
-    winrt::com_ptr<ID3D11Texture2D> output;
+    std::array<winrt::com_ptr<ID3D11Texture2D>, 8> output;
     std::array<winrt::com_ptr<ID3D11VideoProcessorInputView>, 2> src;
-    winrt::com_ptr<ID3D11VideoProcessorOutputView> dst;
+    std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, 8> dst;
     winrt::com_ptr<ID3D11Query> complete;
     D3D11_BOX box{};
     unsigned submitted = 0;
+    std::unique_ptr<FusedScale> scale;
+    std::unique_ptr<GpuTimes> timings;
+    bool rgbOutput = false;
 public:
-    ID3D11Texture2D* convertedTexture() const { return output.get(); }
-    Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced) {
+    bool rgbInputToEncoder() const { return rgbOutput; }
+    void report() const { if (timings) timings->report(context.get()); }
+    ID3D11Texture2D* convertedTexture(unsigned slot = 0) const { return output.at(slot).get(); }
+    Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
+               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0) {
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
+        rgbOutput = mode == 1;
+        if (mode == 8 || mode == 16) {
+            if ((width|height)&1) throw std::runtime_error("Compute probe needs even dimensions");
+            scale = std::make_unique<FusedScale>(device.get(),mode);
+        }
+        if (timedSeconds) timings = std::make_unique<GpuTimes>(device.get(),timedSeconds);
         video = context.as<ID3D11VideoContext1>();
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -35,11 +48,12 @@ public:
         winrt::com_ptr<ID3D11VideoProcessorEnumerator> formats;
         check_hresult(vd->CreateVideoProcessorEnumerator(&desc, formats.put()));
         const auto rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-        const auto yuv = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+        const auto outColor = rgbOutput ? rgb : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+        const auto outFormat = rgbOutput ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_NV12;
         BOOL supported = FALSE;
         check_hresult(formats.as<ID3D11VideoProcessorEnumerator1>()->CheckVideoProcessorFormatConversion(
-            DXGI_FORMAT_B8G8R8A8_UNORM, rgb, DXGI_FORMAT_NV12, yuv, &supported));
-        if (!supported) throw std::runtime_error("No BGRA to NV12 Rec.709 conversion");
+            DXGI_FORMAT_B8G8R8A8_UNORM, rgb, outFormat, outColor, &supported));
+        if (!supported && !scale) throw std::runtime_error("Unsupported Rec.709 conversion");
         check_hresult(vd->CreateVideoProcessor(formats.get(), 0, processor.put()));
         D3D11_TEXTURE2D_DESC texture{};
         texture.Width = desc.InputWidth;
@@ -47,20 +61,25 @@ public:
         texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
         texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         texture.Usage = D3D11_USAGE_DEFAULT;
-        texture.BindFlags = D3D11_BIND_RENDER_TARGET;
+        texture.BindFlags = scale ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_RENDER_TARGET;
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         for (int i = 0; i < (paced ? 2 : 1); ++i) {
             check_hresult(device->CreateTexture2D(&texture, nullptr, input[i].put()));
-            check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
+            if (scale) scale->input(device.get(),i,input[i].get());
+            else check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
         }
         texture.Width = 1920;
         texture.Height = 1080;
-        texture.Format = DXGI_FORMAT_NV12;
-        check_hresult(device->CreateTexture2D(&texture, nullptr, output.put()));
+        texture.Format = outFormat;
+        if (scale) texture.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
         out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        check_hresult(vd->CreateVideoProcessorOutputView(output.get(), formats.get(), &out, dst.put()));
+        for (unsigned i=0; i<slots; ++i) {
+            check_hresult(device->CreateTexture2D(&texture, nullptr, output.at(i).put()));
+            if (scale) scale->output(device.get(),i,output[i].get());
+            else check_hresult(vd->CreateVideoProcessorOutputView(output[i].get(), formats.get(), &out, dst[i].put()));
+        }
         box = {0, 0, 0, width, height, 1};
         RECT source{0, 0, LONG(width), LONG(height)}, target{0, 0, 1920, 1080};
         auto* p = processor.get();
@@ -70,7 +89,7 @@ public:
         video->VideoProcessorSetStreamDestRect(p, 0, TRUE, &target);
         video->VideoProcessorSetOutputTargetRect(p, TRUE, &target);
         video->VideoProcessorSetStreamColorSpace1(p, 0, rgb);
-        video->VideoProcessorSetOutputColorSpace1(p, yuv);
+        video->VideoProcessorSetOutputColorSpace1(p, outColor);
         D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
         check_hresult(device->CreateQuery(&query, complete.put()));
     }
@@ -92,15 +111,22 @@ public:
         }
     }
 
-    void submit(unsigned index) {
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable = TRUE;
-        stream.pInputSurface = src.at(index).get();
-        winrt::check_hresult(video->VideoProcessorBlt(processor.get(), dst.get(), submitted, 1, &stream));
+    void submit(unsigned index, unsigned slot = 0) {
+        const bool sample = timings && submitted%16 == 0;
+        if (sample) timings->start(context.get());
+        if (scale) scale->run(context.get(),index,slot);
+        else {
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = src.at(index).get();
+            winrt::check_hresult(video->VideoProcessorBlt(processor.get(), dst.at(slot).get(), submitted, 1, &stream));
+        }
+        if (sample) timings->end(context.get());
         ++submitted;
     }
 
     unsigned finish() {
+        if (timings) timings->finish(context.get());
         context->End(complete.get());
         context->Flush();
         const auto expires = GetTickCount64() + 2000;

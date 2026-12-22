@@ -1,8 +1,9 @@
-// P07-P18 lab window. Readback is restricted to opt-in synthetic diagnostics.
+// P07-P21 lab window. Readback is restricted to opt-in synthetic diagnostics.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
+#include <psapi.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -25,12 +26,34 @@ static Tick now() {
     return t.QuadPart;
 }
 #include "stripes.h"
+#include "nvenc.h"
 #include "deadlines.h"
 struct Signal {
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::atomic<Tick> latest{0};
 };
 struct Sample { Tick source, signal, acquired, released; };
+
+// Sample outside the deadline loop. DXGI reports this process's current
+// residency on the adapter, including allocations cached by the driver.
+struct Footprint {
+    DWORD handles{};
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    explicit Footprint(IDXGIAdapter* adapter) {
+        if (!GetProcessHandleCount(GetCurrentProcess(), &handles) ||
+            !GetProcessMemoryInfo(GetCurrentProcess(),
+                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)))
+            winrt::throw_last_error();
+        winrt::com_ptr<IDXGIAdapter3> current;
+        winrt::check_hresult(adapter->QueryInterface(IID_PPV_ARGS(current.put())));
+        winrt::check_hresult(current->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local));
+    }
+    void report(const char* phase) const {
+        printf("\"%s\":{\"handles\":%lu,\"private_bytes\":%zu,\"local_gpu_bytes\":%llu},",
+               phase, handles, memory.PrivateUsage, local.CurrentUsage);
+    }
+};
 
 static void verify(HWND window, DWORD pid) {
     DWORD owner{};
@@ -43,8 +66,19 @@ static void verify(HWND window, DWORD pid) {
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
-    const bool paced = inspect || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
-    if (argc != 7 && (argc != 8 || (!paced && wcscmp(argv[7], L"--convert") != 0))) return 1;
+    const bool native = (argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0;
+    const bool timed = native && argc == 12;
+    const unsigned mode = !timed || wcscmp(argv[11],L"video")==0 ? 0 :
+        wcscmp(argv[11],L"rgb")==0 ? 1 : wcscmp(argv[11],L"cs8")==0 ? 8 :
+        wcscmp(argv[11],L"cs16")==0 ? 16 : 99;
+    if (mode == 99) return 1;
+    const unsigned slots = native ? _wtoi(argv[8]) : 1;
+    const unsigned preset = native ? _wtoi(argv[9]) : 3;
+    const unsigned reset = native ? _wtoi(argv[10]) : 0;
+    if (native && ((slots != 4 && slots != 6 && slots != 8) ||
+        (preset != 1 && preset != 3 && preset != 5) || (reset && reset != 30))) return 1;
+    const bool paced = native || inspect || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
+    if (!native && argc != 7 && (argc != 8 || (!paced && wcscmp(argv[7], L"--convert") != 0))) return 1;
     const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
     const DWORD pid = wcstoul(argv[2], nullptr, 10);
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
@@ -77,8 +111,16 @@ int wmain(int argc, wchar_t** argv) try {
     winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<cap::GraphicsCaptureItem>(),
                                                  winrt::put_abi(item)));
     const auto size = item.Size();
+    const Footprint baseline(adapter.get());
     std::unique_ptr<Conversion> conversion;
-    if (argc == 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced);
+    if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
+                                                            slots, mode, timed ? seconds : 0);
+    const auto dir = std::filesystem::path(argv[6]).parent_path();
+    std::unique_ptr<NvEncoder> encoder;
+    if (native) {
+        encoder = std::make_unique<NvEncoder>();
+        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir);
+    }
     std::unique_ptr<StripeReader> stripes;
     if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
     Tick last_bucket = -1;
@@ -112,12 +154,17 @@ int wmain(int argc, wchar_t** argv) try {
     const Tick start = now(), end = start + (seconds + int(paced))*f;
     std::unique_ptr<DeadlinePicker> picker;
     if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds);
-    HANDLE events[]{source.get(), paced ? picker->event() : signal->event.get(), signal->event.get()};
+    HANDLE events[]{source.get(), paced ? picker->event() : signal->event.get(), signal->event.get(),
+                    encoder ? encoder->event() : nullptr};
     while (now() < end && (!picker || !picker->done())) {
-        const DWORD result = WaitForMultipleObjects(paced ? 3 : 2, events, FALSE, 100);
+        const DWORD result = WaitForMultipleObjects(native ? 4 : paced ? 3 : 2, events, FALSE, 100);
         if (result == WAIT_TIMEOUT) continue;
+        if (native && result == WAIT_OBJECT_0+3) {
+            encoder->collect();
+            continue;
+        }
         if (paced && result == WAIT_OBJECT_0+1) {
-            picker->wake(*conversion, stripes.get());
+            picker->wake(*conversion, stripes.get(), encoder.get());
             continue;
         }
         if (result != WAIT_OBJECT_0+(paced ? 2 : 1)) throw std::runtime_error("Counter stopped or wait failed");
@@ -147,11 +194,14 @@ int wmain(int argc, wchar_t** argv) try {
         }
     }
     subscription.revoke();
+    const Footprint captured(adapter.get());
+    if (encoder) encoder->finish(dir);
     if (geometry) stripes->stageGeometry(d3d, conversion->convertedTexture());
     const unsigned converted = conversion ? conversion->finish() : 0;
     if (geometry && converted == 0) throw std::runtime_error("No converted geometry sample");
     session.Close();
     pool.Close();
+    if (encoder && encoder->close()) throw std::runtime_error("NVENC teardown failed");
     if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
     if (samples.empty()) throw std::runtime_error("No frames");
     FILE* out = nullptr;
@@ -161,6 +211,14 @@ int wmain(int argc, wchar_t** argv) try {
         fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
     if (fclose(out)) return 3;
     printf("{");
+    if (conversion) conversion->report();
+    if (encoder) encoder->report();
+    encoder.reset();
+    conversion.reset();
+    const Footprint released(adapter.get());
+    baseline.report("before_pool");
+    captured.report("before_drain");
+    released.report("after_release");
     if (picker) picker->write(std::filesystem::path(argv[6]).parent_path());
     printf("\"pid\":%lu,\"hwnd\":%llu,\"frequency\":%lld,\"start\":%lld,\"end\":%lld,"
            "\"buffers\":%d,\"requested_100ns\":%d,\"applied_100ns\":%lld,"

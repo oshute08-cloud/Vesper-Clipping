@@ -64,7 +64,7 @@ public:
         dest = Candidate{stamp, acquired, sample};
     }
 
-    void wake(Conversion& gpu, StripeReader* stripes) {
+    void wake(Conversion& gpu, StripeReader* stripes, NvEncoder* encoder) {
         if (done()) return;
         const Tick t = now();
         if (t < deadline(next)) {
@@ -82,8 +82,9 @@ public:
                 && (best < 0 || c->stamp > candidates[best]->stamp)) best = i;
         }
         long long row = -1;
-        if (best >= 0) {
-            gpu.submit(static_cast<unsigned>(best));
+        if (best >= 0 && (!encoder || encoder->available())) {
+            gpu.submit(static_cast<unsigned>(best),encoder ? encoder->index() : 0);
+            if (encoder) encoder->encode(current);
             if (stripes) stripes->enqueue(gpu.convertedTexture(), current);
             row = static_cast<long long>(candidates[best]->sample);
             lastStamp = candidates[best]->stamp;

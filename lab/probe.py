@@ -13,6 +13,7 @@ from selection import analyse_selection
 from levels import analyse_stripes
 from geometry import analyse_geometry
 from calibration import analyse_clock
+from encoded import check_output
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -35,13 +36,13 @@ def run(args):
     folder.mkdir(parents=True)
     print(folder, flush=True)
     trace = folder / 'trace.csv'
-    clip = folder / 'motion.mp4'
+    clip = folder / ('native.h264' if args.nvenc else 'motion.mp4')
     ids = folder / 'ids.bin'
     duration = args.seconds + (4 + args.warmup + int(args.paced) if args.preset or args.wgc else 0)
     source_cmd = [counter, str(args.hz), str(duration), trace]
     if args.geometry:
         source_cmd.extend(['--geometry', str(args.geometry)])
-    elif args.inspect:
+    elif args.inspect or args.nvenc:
         source_cmd.append('--levels')
     clock = nullcontext()
     if args.silent_clock:
@@ -70,7 +71,11 @@ def run(args):
                        str(args.buffers), str(args.interval), folder / 'wgc.csv']
             if args.convert:
                 command.append('--convert')
-            if args.geometry:
+            if args.nvenc:
+                command.extend(['--nvenc',str(args.slots),args.nvenc[1:],'30' if args.reconfigure else '0'])
+                if args.transform:
+                    command.append(args.transform)
+            elif args.geometry:
                 command.append('--geometry')
             elif args.paced:
                 command.append('--inspect' if args.inspect else '--paced')
@@ -112,11 +117,12 @@ def run(args):
                 raise RuntimeError('Silent render clock probe failed')
             clock_meta = json.loads(raw)
             (folder / 'clock.json').write_bytes(raw)
-    if args.preset:
-        sp.run([ff, '-nostdin', '-v', 'error', '-n', '-i', clip, '-vf',
+    if args.preset or args.nvenc:
+        sp.run([ff, '-nostdin', '-xerror', '-v', 'error', '-n', '-i', clip, '-vf',
                 'crop=1920:64:0:508,scale=20:1:flags=neighbor,format=gray,settb=1/120,setpts=N',
-                '-fps_mode', 'passthrough', '-f', 'rawvideo', ids], check=True, timeout=90)
-    report = measure(folder, duration, args.hz, args.seconds if args.preset else 0)
+                '-enc_time_base', 'filter', '-fps_mode', 'passthrough', '-f', 'rawvideo', ids],
+               check=True, timeout=90)
+    report = measure(folder, duration, args.hz, args.seconds if args.preset or args.nvenc else 0)
     report['options'] = vars(args)
     if args.wgc:
         report['wgc'] = analyse_wgc(folder / 'wgc.csv', meta)
@@ -124,6 +130,8 @@ def run(args):
         report['render_clock'] = analyse_clock(folder / 'clock.csv', clock_meta, meta)
     if args.paced:
         report['selection'] = analyse_selection(folder, meta)
+    if args.nvenc:
+        report['native'] = check_output(folder, ff, meta, args.hz)
     if args.inspect:
         report['stripes'] = analyse_stripes(folder, args.hz, meta['frequency'])
     if args.geometry:
@@ -147,7 +155,7 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=int, choices=range(1, 121), default=60, metavar='1..120')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--preset', choices=['p1', 'p3', 'p5'])
-    mode.add_argument('--wgc', action='store_true', help='native acquisition trace without encoding')
+    mode.add_argument('--wgc', action='store_true', help='native selected-window trace, optionally with --nvenc')
     parser.add_argument('--silent-clock', action='store_true',
                         help='compare WGC and shared WASAPI render clocks with silent output only')
     parser.add_argument('--interval', type=int, choices=[0, 30000, 41667, 83333], default=0,
@@ -156,6 +164,11 @@ if __name__ == '__main__':
     conversion = parser.add_mutually_exclusive_group()
     conversion.add_argument('--convert', action='store_true', help='WGC GPU copy and NV12 blit test')
     conversion.add_argument('--paced', action='store_true', help='WGC 120 Hz deadline selection after 1 s warm-up')
+    parser.add_argument('--nvenc', choices=['p1','p3','p5'], help='native WGC to D3D11 H.264 with --paced')
+    parser.add_argument('--slots', type=int, choices=[4,6,8])
+    parser.add_argument('--transform', choices=['video','rgb','cs8','cs16'],
+                        help='sample GPU timestamps for a native NVENC input transform')
+    parser.add_argument('--reconfigure', action='store_true', help='change native bitrate every 30 submissions')
     parser.add_argument('--inspect', action='store_true',
                         help='read small test strips for ID and color checks, only with --wgc --paced')
     parser.add_argument('--geometry', type=int, choices=[1920, 2293, 2560],
@@ -168,6 +181,12 @@ if __name__ == '__main__':
     parser.add_argument('--duplicate', action=argparse.BooleanOptionalAction, default=True,
                         help='allow gfxcapture to repeat a frame before FFmpeg CFR pacing')
     options = parser.parse_args()
+    if options.nvenc and (not options.paced or not options.wgc or options.inspect):
+        parser.error('--nvenc requires --wgc --paced without staging readback')
+    if not options.nvenc and (options.slots or options.reconfigure or options.transform):
+        parser.error('--slots, --transform and --reconfigure require --nvenc')
+    if options.nvenc and not options.slots:
+        options.slots = 4
     if options.silent_clock and not options.wgc:
         parser.error('--silent-clock requires --wgc')
     if options.geometry and not options.inspect:

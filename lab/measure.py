@@ -31,7 +31,7 @@ def decode_stripe(raw, hz):
     return slot
 
 
-def measure(folder, seconds, hz, capture_seconds):
+def measure(folder, seconds, hz, capture_seconds, *, write_repeats=True):
     with (folder / 'trace.csv').open() as f:
         rows = list(csv.DictReader(f))
     if not rows:
@@ -88,5 +88,6 @@ def measure(folder, seconds, hz, capture_seconds):
     stats.update(target_frames=capture_seconds*120, frames=len(raw)//20, distinct=len(valid),
                  repeated_neighbors=repeats, invalid=invalid, absent=unknown, regressions=backwards,
                  skipped_source_ids=gaps, longest_repeat_streak=longest)
-    (folder / 'repeat_slots.csv').write_text('output_slot\n' + ''.join(f'{i}\n' for i in repeat_positions))
+    if write_repeats:
+        (folder / 'repeat_slots.csv').write_text('output_slot\n' + ''.join(f'{i}\n' for i in repeat_positions))
     return stats
