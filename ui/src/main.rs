@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 #[cfg(test)]
+mod hover_tests;
+#[cfg(test)]
 mod keyboard_tests;
 mod mark;
 mod motion;
@@ -356,12 +358,21 @@ impl App {
             let res = interaction(ui, r, label);
             let hover = tween(ui, res.id.with("hover"), res.hovered());
             let selected = (1. - (indicator - i as f32).abs()).max(0.) * alpha;
-            ui.painter()
-                .rect_filled(r, 22, Color32::from_white_alpha((16. * hover) as u8));
-            if res.has_focus() {
-                ui.painter()
-                    .rect_stroke(r, 22, Stroke::new(1.5_f32, WHITE), StrokeKind::Inside);
-            }
+            let border = if res.has_focus() {
+                Stroke::new(1.5_f32, WHITE)
+            } else {
+                Stroke::new(
+                    1_f32,
+                    Color32::from_white_alpha((48. * hover * (1. - selected)) as u8),
+                )
+            };
+            ui.painter().rect(
+                r,
+                22,
+                Color32::from_white_alpha((16. * hover) as u8),
+                border,
+                StrokeKind::Inside,
+            );
             ui.painter().text(
                 r.center(),
                 Align2::CENTER_CENTER,
@@ -1361,13 +1372,20 @@ impl App {
                 };
                 let body = LayerId::new(Order::Middle, Id::new("page"));
                 ctx.set_transform_layer(body, emath::TSTransform::new(offset, scale));
+                // Layout widgets such as Library search expand the page's hit
+                // area back to its origin. Keep it clear of the shared chrome.
+                let page_rect = if editing {
+                    design
+                } else {
+                    Rect::from_x_y_ranges(design.x_range(), 80.0..=802.0)
+                };
                 let mut content = shell.new_child(
                     UiBuilder::new()
                         .id_salt(("body", self.tab, self.settings, editing))
                         .layer_id(body)
-                        .max_rect(design),
+                        .max_rect(page_rect),
                 );
-                content.set_clip_rect(design);
+                content.set_clip_rect(page_rect);
                 self.motion
                     .begin(&mut content, page, self.tab, time, animated);
                 accessible_layer(ctx, body, "content", || {
