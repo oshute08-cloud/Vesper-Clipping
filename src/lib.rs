@@ -1,4 +1,5 @@
 //! M0 demo state. No capture, UI dependencies or file access.
+pub mod demo;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]

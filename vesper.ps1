@@ -67,7 +67,8 @@ try {
     }
     $python = 'py.exe'
     $flags = @('-3.12','-B')
-    if (!(Get-Command py.exe -ErrorAction SilentlyContinue)) {
+    $installed = "$HOME\AppData\Local\Python\pythoncore-3.12-64\python.exe"
+    if (Test-Path $installed) { $python = $installed; $flags = @('-B') } elseif (!(Get-Command py.exe -ErrorAction SilentlyContinue)) {
         $python = "$HOME\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
         $flags = @('-B')
     }
@@ -85,6 +86,7 @@ try {
         Invoke-Checked cargo @($tc,'build','--release','--workspace')
     }
     if ($Task -in 'setup','verify','bench') {
+        Invoke-Checked $python ($flags + @('-m','unittest','discover','-s','lab','-p','test_measure.py'))
         Invoke-Checked $python ($flags + @("$kit\Performance\test_tools.py"))
         Invoke-Checked $python ($flags + @("$kit\Performance\check_clip.py",'--frames','720',"$kit\Vesper-Audio-120.mp4"))
     }

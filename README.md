@@ -1,6 +1,6 @@
 # Vesper
 
-Windows x64 clipping software, M0 in progress. This is a Rust state library and test harness. There is no recorder or UI executable yet.
+Windows x64 clipping software. The M1 native demo and independent M0/M1 motion probe are ready for review. See [the checkpoint](CHECKPOINT.md) for results, limitations and restart instructions. The production recorder is pending.
 
 ## Resume locally
 
@@ -29,6 +29,4 @@ Windows 11 26H2 build 26300.10251, RTX 4070 SUPER driver 610.88. FFmpeg git 2d91
 
 ## Next steps
 
-1. Verify local installation and run the Rust tests. Record display refresh, HDR, game settings and control variance. Build a standalone moving ID and flash counter with QPC trace output. Keep the capture probe separate.
-2. Build the M1 native demo with Home and Capture first, then Library, Studio, Live, settings and independent overlay drafts. Test two early F8 saves through Library and Studio. Keep all simulated actions labelled. Do not broadcast.
-3. Test D3D11 capture and NVENC with a moving source. Review the UI with the owner before integrating M2 replay. Follow Focus should share one encoder and timeline across source changes, with explicit desktop privacy settings.
+Run **verify**, then open **target/release/vesper-ui.exe**. Follow [the demo walkthrough and motion test](CHECKPOINT.md). Keep M2 gated on owner review and the remaining performance tests.

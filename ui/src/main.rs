@@ -1,0 +1,1181 @@
+#![windows_subsystem = "windows"]
+mod art;
+#[cfg(test)]
+mod tests;
+#[cfg(windows)]
+mod tray;
+use eframe::egui::*;
+use std::time::{Duration, Instant};
+use vesper_core::demo::{Demo, Draft, Output, Scene, Source};
+
+const WHITE: Color32 = Color32::from_gray(242);
+const MUTED: Color32 = Color32::from_gray(181);
+const LINE: Color32 = Color32::from_gray(60);
+const TABS: [&str; 5] = ["Home", "Library", "Capture", "Studio", "Live"];
+const TRACKS: [&str; 3] = ["Game", "Mic", "Discord"];
+const RATES: [u16; 5] = [30, 60, 120, 144, 240];
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn text(ui: &Ui, x: f32, y: f32, s: impl ToString, n: f32, c: Color32) {
+    ui.painter().text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        s.to_string(),
+        FontId::proportional(n),
+        c,
+    );
+}
+fn right(ui: &Ui, x: f32, y: f32, s: impl ToString, n: f32, c: Color32) {
+    ui.painter().text(
+        pos2(x, y),
+        Align2::RIGHT_CENTER,
+        s.to_string(),
+        FontId::proportional(n),
+        c,
+    );
+}
+fn panel(ui: &Ui, r: Rect) {
+    ui.painter().rect(
+        r,
+        19,
+        Color32::from_gray(25),
+        Stroke::new(1_f32, Color32::from_gray(65)),
+        StrokeKind::Inside,
+    );
+}
+fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
+    let bg = if lit {
+        Color32::from_gray(73)
+    } else {
+        Color32::from_gray(40)
+    };
+    let label = s.into();
+    let response = ui
+        .push_id((r.min.x as i32, r.min.y as i32), |ui| {
+            ui.put(
+                r,
+                Button::new(RichText::new(label).size(18.).color(WHITE))
+                    .corner_radius((r.height() * 0.35) as u8)
+                    .fill(bg)
+                    .stroke(Stroke::new(1_f32, if lit { MUTED } else { LINE })),
+            )
+        })
+        .inner;
+    if response.has_focus() || response.hovered() {
+        ui.painter()
+            .rect_stroke(r, 12, Stroke::new(1.5_f32, WHITE), StrokeKind::Inside);
+    }
+    response.clicked()
+}
+fn row(ui: &mut Ui, x: f32, y: f32, label: &str, value: impl Into<String>) -> bool {
+    text(ui, x, y + 19., label, 18., MUTED);
+    button(ui, rect(x + 153., y, 250., 38.), value, false)
+}
+fn camera(ui: &Ui, r: Rect, s: Scene, connected: bool) -> Rect {
+    let cam = Rect::from_min_size(
+        r.min + vec2(r.width() * s.x, r.height() * s.y),
+        r.size() * s.size,
+    );
+    if s.camera {
+        ui.painter().rect(
+            cam,
+            9,
+            Color32::from_gray(28),
+            Stroke::new(2_f32, WHITE),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            cam.center(),
+            Align2::CENTER_CENTER,
+            if connected { "Camera" } else { "Missing" },
+            FontId::proportional(16.),
+            WHITE,
+        );
+    }
+    cam
+}
+fn clock(seconds: f32) -> String {
+    format!("{:02}:{:02}", seconds as i32 / 60, seconds as i32 % 60)
+}
+struct App {
+    demo: Demo,
+    tab: usize,
+    selected: usize,
+    draft: Option<Draft>,
+    settings: bool,
+    start: Instant,
+    notice: String,
+    stills: Vec<TextureHandle>,
+    favorite_only: bool,
+    query: String,
+    live_tracks: [bool; 3],
+    fps: usize,
+    recording: bool,
+    playing: bool,
+    last: Instant,
+    collapsed: bool,
+    page: usize,
+    review: Option<std::path::PathBuf>,
+    step: usize,
+    pending: bool,
+    quit: bool,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+}
+impl App {
+    fn new(ctx: &Context) -> Self {
+        let mut fonts = FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
+            fonts
+                .font_data
+                .insert("Segoe".into(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .get_mut(&FontFamily::Proportional)
+                .unwrap()
+                .insert(0, "Segoe".into());
+        }
+        ctx.set_fonts(fonts);
+        ctx.set_visuals(Visuals::dark());
+        let mut demo = Demo::default();
+        demo.target(Source::Siege, true, Duration::ZERO);
+        let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
+        Self {
+            demo,
+            tab: 0,
+            selected: 0,
+            draft: None,
+            settings: false,
+            start: Instant::now(),
+            notice: String::new(),
+            stills: (0..5).map(|i| art::still(ctx, i)).collect(),
+            favorite_only: false,
+            query: String::new(),
+            live_tracks: [true; 3],
+            fps: 2,
+            recording: false,
+            playing: false,
+            last: Instant::now(),
+            collapsed: false,
+            page: 0,
+            review,
+            step: 0,
+            pending: false,
+            quit: false,
+            #[cfg(windows)]
+            tray: None,
+        }
+    }
+    fn go(&mut self, tab: usize) {
+        self.tab = tab;
+        self.playing = false;
+        self.settings = false;
+        self.draft = None;
+        self.notice.clear();
+    }
+    fn save(&mut self) {
+        self.notice = match self.demo.save(self.start.elapsed()) {
+            Ok(id) => {
+                self.selected = 0;
+                self.page = 0;
+                self.favorite_only = false;
+                self.query.clear();
+                self.playing = false;
+                format!("Demo clip #{id:02} saved to Library")
+            }
+            Err(e) => e.into(),
+        };
+    }
+    fn source(&mut self) {
+        let next = match self.demo.source {
+            Source::Siege => Source::Lost,
+            Source::Lost => Source::Waiting,
+            Source::Waiting => Source::Siege,
+        };
+        self.demo
+            .target(next, self.demo.enabled, self.start.elapsed());
+        self.notice.clear();
+    }
+    fn name(&self) -> &'static str {
+        match self.demo.source {
+            Source::Siege => "Rainbow Six Siege",
+            Source::Lost => "Source lost",
+            Source::Waiting => "Select Siege",
+        }
+    }
+    fn toggle(&mut self) {
+        self.demo
+            .target(self.demo.source, !self.demo.enabled, self.start.elapsed());
+        self.notice.clear();
+    }
+    fn memory(&self) -> String {
+        format!("{:.2} MB", self.demo.profile.payload_bytes() as f64 / 1e6)
+    }
+    fn change_length(&mut self) {
+        self.demo.profile.seconds = match self.demo.profile.seconds {
+            15 => 30,
+            30 => 60,
+            60 => 120,
+            _ => 15,
+        };
+    }
+    fn picture(&self, ui: &Ui, r: Rect, art: usize) {
+        let height = (16. / 9. / r.aspect_ratio()).min(1.);
+        let width = (r.aspect_ratio() * 9. / 16.).min(1.);
+        Image::new(&self.stills[art])
+            .uv(Rect::from_center_size(pos2(0.5, 0.5), vec2(width, height)))
+            .corner_radius(15)
+            .paint_at(ui, r);
+    }
+    fn header(&mut self, ui: &mut Ui) {
+        let p = ui.painter();
+        for pts in [
+            [(30., 15.), (60., 31.), (53., 63.)],
+            [(64., 30.), (85., 15.), (56., 63.)],
+        ] {
+            p.add(Shape::convex_polygon(
+                pts.map(|(x, y)| pos2(x, y)).to_vec(),
+                WHITE,
+                Stroke::NONE,
+            ));
+        }
+        text(ui, 106., 40., "DEMO", 16., MUTED);
+        ui.painter()
+            .rect_filled(rect(374., 12., 652., 56.), 28, Color32::from_gray(24));
+        for (i, label) in TABS.iter().enumerate() {
+            if button(
+                ui,
+                rect(382. + 129. * i as f32, 18., 120., 44.),
+                *label,
+                self.tab == i && !self.settings,
+            ) {
+                self.go(i);
+            }
+        }
+        if button(ui, rect(1250., 19., 123., 42.), "Settings", self.settings) {
+            self.settings = !self.settings;
+            self.playing = false;
+        }
+    }
+    fn footer(&mut self, ui: &mut Ui) {
+        let seconds = self.demo.available(self.start.elapsed()).as_secs();
+        let state = if !self.demo.enabled {
+            "Replay off"
+        } else if self.demo.source != Source::Siege {
+            self.name()
+        } else if seconds < u64::from(self.demo.profile.seconds) {
+            "Warming up"
+        } else {
+            "Replay ready"
+        };
+        ui.painter().line_segment(
+            [pos2(24., 802.), pos2(1376., 802.)],
+            Stroke::new(1_f32, LINE),
+        );
+        text(
+            ui,
+            30.,
+            833.,
+            format!(
+                "{state}    /    1080p    /    {} fps    /    {seconds} s    /    RAM",
+                RATES[self.fps]
+            ),
+            17.,
+            WHITE,
+        );
+        text(
+            ui,
+            530.,
+            833.,
+            if self.notice.is_empty() {
+                concat!("Vesper v", env!("CARGO_PKG_VERSION"), "    ·    Demo only")
+            } else {
+                &self.notice
+            },
+            17.,
+            MUTED,
+        );
+        if button(
+            ui,
+            rect(1160., 812., 210., 40.),
+            "F8     Save demo clip",
+            false,
+        ) {
+            self.save()
+        }
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        let r = rect(24., 86., 872., 460.);
+        let latest = &self.demo.clips[0];
+        self.picture(ui, r, latest.art);
+        camera(ui, r, latest.scene, true);
+        ui.painter().rect_filled(
+            rect(45., 106., 123., 39.),
+            19,
+            Color32::from_black_alpha(175),
+        );
+        text(ui, 66., 125., "Latest clip", 18., WHITE);
+        text(ui, 55., 474., &latest.title, 30., WHITE);
+        text(
+            ui,
+            55.,
+            511.,
+            format!("Rainbow Six Siege    ·    {}", clock(latest.seconds)),
+            18.,
+            MUTED,
+        );
+        if button(ui, rect(670., 475., 198., 46.), "Open in Studio   ↗", false) {
+            self.selected = 0;
+            self.go(3)
+        }
+        if button(ui, rect(425., 279., 70., 64.), "▶", false) {
+            self.selected = 0;
+            self.go(3);
+            self.playing = true
+        }
+        panel(ui, rect(916., 86., 460., 460.));
+        text(ui, 944., 128., "Instant replay", 28., WHITE);
+        if button(
+            ui,
+            rect(1260., 108., 86., 40.),
+            if self.demo.enabled { "On" } else { "Off" },
+            self.demo.enabled,
+        ) {
+            self.toggle()
+        }
+        if row(ui, 944., 171., "Game", self.name()) {
+            self.source()
+        }
+        if row(
+            ui,
+            944.,
+            225.,
+            "Quality",
+            format!("1080p    ·    {} fps", RATES[self.fps]),
+        ) {
+            self.go(2)
+        }
+        if row(
+            ui,
+            944.,
+            279.,
+            "Buffer",
+            format!("{} s    ·    {}", self.demo.profile.seconds, self.memory()),
+        ) {
+            self.change_length()
+        }
+        if row(
+            ui,
+            944.,
+            333.,
+            "Audio",
+            format!("{} tracks", self.demo.tracks.iter().filter(|x| **x).count()),
+        ) {
+            self.go(2)
+        }
+        if button(
+            ui,
+            rect(944., 396., 404., 57.),
+            format!(
+                "Save last {:.1} s                         F8",
+                self.demo.available(self.start.elapsed()).as_secs_f32()
+            ),
+            true,
+        ) {
+            self.save()
+        }
+        if button(
+            ui,
+            rect(944., 472., 192., 49.),
+            if self.recording {
+                "Stop demo"
+            } else {
+                "Record"
+            },
+            self.recording,
+        ) {
+            self.recording = !self.recording;
+            self.notice = if self.recording {
+                "Recording simulated"
+            } else {
+                "Demo stopped"
+            }
+            .into()
+        }
+        if button(ui, rect(1150., 472., 198., 49.), "Set up stream", false) {
+            self.go(4)
+        }
+        text(ui, 28., 586., "Recent clips", 27., WHITE);
+        if button(ui, rect(1186., 566., 188., 42.), "View library   →", false) {
+            self.go(1)
+        }
+        for i in 1..self.demo.clips.len().min(5) {
+            self.tile(ui, i, rect(24. + (i - 1) as f32 * 342., 626., 326., 125.));
+        }
+    }
+    fn tile(&mut self, ui: &mut Ui, i: usize, r: Rect) {
+        let c = &self.demo.clips[i];
+        self.picture(ui, r, c.art);
+        let response = ui.interact(r, ui.id().with(("clip", c.id)), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &c.title));
+        if response.hovered() || response.has_focus() {
+            ui.painter()
+                .rect_stroke(r, 15, Stroke::new(2_f32, WHITE), StrokeKind::Inside);
+        }
+        text(ui, r.left() + 4., r.bottom() + 21., &c.title, 19., WHITE);
+        right(
+            ui,
+            r.right() - 5.,
+            r.bottom() + 21.,
+            format!("{:.1} s", c.seconds),
+            17.,
+            MUTED,
+        );
+        if response.clicked() {
+            self.selected = i;
+            self.go(3)
+        }
+    }
+    fn library(&mut self, ui: &mut Ui) {
+        text(ui, 26., 116., "Library", 31., WHITE);
+        if ui
+            .put(
+                rect(215., 98., 340., 41.),
+                TextEdit::singleline(&mut self.query)
+                    .hint_text("Find clip by title")
+                    .font(FontId::proportional(18.)),
+            )
+            .changed()
+        {
+            self.page = 0;
+        }
+        if button(
+            ui,
+            rect(580., 96., 185., 43.),
+            "Favourites",
+            self.favorite_only,
+        ) {
+            self.favorite_only = !self.favorite_only;
+            self.page = 0;
+        }
+        let ids: Vec<_> = self
+            .demo
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                (!self.favorite_only || c.favorite)
+                    && c.title.to_lowercase().contains(&self.query.to_lowercase())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if ids.is_empty() {
+            text(
+                ui,
+                30.,
+                224.,
+                "No clips match. Clear filters or press F8.",
+                22.,
+                MUTED,
+            );
+        }
+        if self.page > 0 && button(ui, rect(1080., 97., 130., 42.), "Previous", false) {
+            self.page -= 1;
+        }
+        if (self.page + 1) * 6 < ids.len() && button(ui, rect(1220., 97., 150., 42.), "Next", false)
+        {
+            self.page += 1;
+        }
+        for (j, &i) in ids.iter().skip(self.page * 6).take(6).enumerate() {
+            self.tile(
+                ui,
+                i,
+                rect(
+                    25. + (j % 3) as f32 * 456.,
+                    171. + (j / 3) as f32 * 308.,
+                    438.,
+                    242.,
+                ),
+            );
+        }
+    }
+    fn preview(&mut self, ui: &mut Ui, output: Output) {
+        panel(ui, rect(24., 86., 872., 495.));
+        text(ui, 50., 123., format!("{output:?} preview"), 25., WHITE);
+        if button(ui, rect(632., 102., 239., 42.), self.name(), false) {
+            self.source()
+        }
+        let r = rect(38., 157., 844., 409.);
+        if self.demo.source == Source::Siege {
+            self.picture(ui, r, 0);
+            camera(ui, r, self.demo.scene(output), self.demo.camera_connected);
+        } else {
+            text(
+                ui,
+                305.,
+                320.,
+                "Waiting for game · desktop excluded",
+                21.,
+                MUTED,
+            );
+        }
+        if button(ui, rect(668., 495., 189., 48.), "Edit overlays   ↗", false)
+            || ui
+                .interact(
+                    rect(50., 166., 800., 310.),
+                    ui.id().with("preview"),
+                    Sense::click(),
+                )
+                .clicked()
+        {
+            self.draft = Some(self.demo.edit(output));
+        }
+        panel(ui, rect(24., 599., 872., 181.));
+        text(
+            ui,
+            48.,
+            631.,
+            if output == Output::Capture {
+                "Audio tracks"
+            } else {
+                "Live mix · demo"
+            },
+            23.,
+            WHITE,
+        );
+        for (i, name) in TRACKS.iter().enumerate() {
+            let x = 48. + i as f32 * 279.;
+            let on = if output == Output::Capture {
+                &mut self.demo.tracks[i]
+            } else {
+                &mut self.live_tracks[i]
+            };
+            if button(
+                ui,
+                rect(x, 665., 250., 45.),
+                format!("{name}   ·   {}", if *on { "On" } else { "Muted" }),
+                *on,
+            ) {
+                *on = !*on;
+            }
+            for k in 0..25 {
+                ui.painter().rect_filled(
+                    rect(x + 10. * k as f32, 731., 6., 15.),
+                    2,
+                    if *on && k < [18, 8, 13][i] {
+                        MUTED
+                    } else {
+                        LINE
+                    },
+                );
+            }
+        }
+    }
+    fn capture(&mut self, ui: &mut Ui) {
+        if !self.collapsed {
+            self.preview(ui, Output::Capture);
+        } else {
+            panel(ui, rect(24., 86., 872., 694.));
+            text(ui, 54., 137., "Capture details", 28., WHITE);
+            for (k, s) in [
+                "H.264 NVENC   /   P3   /   CBR",
+                "1 second GOP   /   No B frames or lookahead",
+                "SDR   /   Rec. 709   /   16:9",
+                "MP4   /   48 kHz AAC   /   Game, Mic, Discord",
+                "RAM payload estimate excludes keyframe and writer reserves.",
+                "Demo only. No files are written.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                text(ui, 54., 219. + k as f32 * 70., *s, 21., MUTED);
+            }
+        }
+        panel(ui, rect(916., 86., 460., 307.));
+        text(ui, 944., 123., "Recording", 25., WHITE);
+        if button(
+            ui,
+            rect(1165., 104., 181., 39.),
+            if self.collapsed {
+                "Show preview"
+            } else {
+                "More settings"
+            },
+            false,
+        ) {
+            self.collapsed = !self.collapsed
+        }
+        for (i, (label, value)) in [
+            ("Resolution", "1920 × 1080"),
+            ("Encoder", "NVENC H.264"),
+            ("Format", "MP4"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = [172., 218., 356.][i];
+            text(ui, 944., y, *label, 18., MUTED);
+            right(ui, 1345., y, *value, 18., WHITE);
+        }
+        if row(
+            ui,
+            944.,
+            244.,
+            "Frame rate",
+            format!("{} fps     ›", RATES[self.fps]),
+        ) {
+            self.fps = (self.fps + 1) % RATES.len()
+        }
+        if row(
+            ui,
+            944.,
+            291.,
+            "Bitrate",
+            format!("{} Mbps     ›", self.demo.profile.video_kbps / 1000),
+        ) {
+            self.demo.profile.video_kbps = match self.demo.profile.video_kbps {
+                25000 => 40000,
+                40000 => 60000,
+                _ => 25000,
+            };
+        }
+        panel(ui, rect(916., 410., 460., 218.));
+        text(ui, 944., 447., "Instant replay", 25., WHITE);
+        if button(
+            ui,
+            rect(1260., 428., 86., 40.),
+            if self.demo.enabled { "On" } else { "Off" },
+            self.demo.enabled,
+        ) {
+            self.toggle()
+        }
+        if row(
+            ui,
+            944.,
+            482.,
+            "Length",
+            format!("{} seconds     ›", self.demo.profile.seconds),
+        ) {
+            self.change_length()
+        }
+        text(ui, 944., 554., "RAM payload", 18., MUTED);
+        right(ui, 1345., 554., self.memory(), 20., WHITE);
+        text(
+            ui,
+            944.,
+            594.,
+            if self.demo.profile.payload_bytes() > 512_000_000 {
+                "Exceeds proposed 512 MB cap"
+            } else {
+                "F8     Save available history"
+            },
+            18.,
+            MUTED,
+        );
+        panel(ui, rect(916., 646., 460., 134.));
+        text(ui, 944., 683., "Storage", 24., WHITE);
+        if row(
+            ui,
+            944.,
+            718.,
+            "Videos / Vesper",
+            if self.demo.low_space {
+                "Low space"
+            } else {
+                "Demo destination"
+            },
+        ) {
+            self.settings = true
+        }
+    }
+    fn live(&mut self, ui: &mut Ui) {
+        self.preview(ui, Output::Live);
+        panel(ui, rect(916., 86., 460., 694.));
+        text(ui, 945., 130., "Live setup", 28., WHITE);
+        for (i, (a, b)) in [
+            ("Status", "Offline"),
+            ("Destination", "Disconnected"),
+            ("Output", "1080p  ·  60 fps"),
+            ("Bitrate", "6 Mbps"),
+            ("Privacy", "Local demo"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 210. + i as f32 * 65.;
+            text(ui, 945., y, a, 19., MUTED);
+            right(ui, 1344., y, b, 19., WHITE);
+        }
+        text(
+            ui,
+            945.,
+            587.,
+            "No account or network connection.",
+            19.,
+            MUTED,
+        );
+        if button(ui, rect(945., 674., 400., 55.), "Test scene locally", true) {
+            self.notice = if self.demo.source != Source::Siege {
+                "Source missing"
+            } else if self.demo.scene(Output::Live).camera && !self.demo.camera_connected {
+                "Camera disconnected"
+            } else {
+                "Demo scene ready · offline"
+            }
+            .into();
+        }
+    }
+    fn studio(&mut self, ui: &mut Ui) {
+        let i = self.selected;
+        let c = &self.demo.clips[i];
+        let r = rect(24., 86., 872., 489.);
+        self.picture(ui, r, c.art);
+        camera(ui, r, c.scene, true);
+        let c = &mut self.demo.clips[i];
+        panel(ui, rect(24., 594., 872., 186.));
+        text(ui, 50., 634., &c.title, 25., WHITE);
+        right(
+            ui,
+            865.,
+            634.,
+            format!("{:.2}  /  {:.2} s", c.cursor, c.seconds),
+            18.,
+            MUTED,
+        );
+        if button(
+            ui,
+            rect(52., 685., 127., 48.),
+            if self.playing { "Pause" } else { "Play" },
+            false,
+        ) {
+            if c.cursor >= c.seconds {
+                c.cursor = 0.;
+            }
+            self.playing = !self.playing;
+        }
+        ui.spacing_mut().slider_width = 646.;
+        ui.put(
+            rect(203., 681., 650., 52.),
+            Slider::new(&mut c.cursor, 0.0..=c.seconds).show_value(false),
+        );
+        panel(ui, rect(916., 86., 460., 694.));
+        text(ui, 944., 130., "Studio", 28., WHITE);
+        if button(
+            ui,
+            rect(1160., 110., 188., 43.),
+            if c.favorite {
+                "Favourited"
+            } else {
+                "Favourite"
+            },
+            c.favorite,
+        ) {
+            c.favorite = !c.favorite;
+        }
+        text(ui, 944., 199., "Audio mix", 22., WHITE);
+        for (j, name) in TRACKS.iter().enumerate() {
+            if row(
+                ui,
+                944.,
+                236. + j as f32 * 57.,
+                name,
+                if c.tracks[j] { "On" } else { "Muted" },
+            ) {
+                c.tracks[j] = !c.tracks[j];
+            }
+        }
+        text(ui, 944., 452., "Sample export", 22., WHITE);
+        text(
+            ui,
+            944.,
+            496.,
+            "From playhead · limited to clip length",
+            18.,
+            MUTED,
+        );
+        if button(ui, rect(944., 543., 403., 53.), "Queue 3 s sample", true)
+            && let Some(s) = self.demo.queue(i)
+        {
+            self.notice = format!("{s:.2} s sample queued · demo only");
+        }
+        text(
+            ui,
+            944.,
+            648.,
+            format!("{} queued", self.demo.jobs.len()),
+            20.,
+            WHITE,
+        );
+        if !self.demo.jobs.is_empty()
+            && button(ui, rect(944., 693., 403., 47.), "Cancel last sample", false)
+        {
+            self.demo.jobs.pop();
+            self.notice = "Sample cancelled".into();
+        }
+    }
+    fn preferences(&mut self, ui: &mut Ui) {
+        panel(ui, rect(24., 86., 1352., 694.));
+        text(ui, 62., 141., "Demo settings", 29., WHITE);
+        text(
+            ui,
+            62.,
+            186.,
+            "Simulate a failure or change the in-memory session. No devices or files are opened.",
+            20.,
+            MUTED,
+        );
+        if row(
+            ui,
+            63.,
+            244.,
+            "Camera",
+            if self.demo.camera_connected {
+                "Connected"
+            } else {
+                "Disconnected"
+            },
+        ) {
+            self.demo.camera_connected = !self.demo.camera_connected;
+        }
+        if row(
+            ui,
+            63.,
+            302.,
+            "Storage",
+            if self.demo.low_space {
+                "Low space"
+            } else {
+                "Available"
+            },
+        ) {
+            self.demo.low_space = !self.demo.low_space;
+        }
+        if row(ui, 63., 360., "Source", self.name()) {
+            self.source()
+        }
+        if row(
+            ui,
+            63.,
+            418.,
+            "Replay",
+            if self.demo.enabled { "On" } else { "Off" },
+        ) {
+            self.toggle()
+        }
+        for (j, s) in [
+            "Ctrl + 1–5     Change tab",
+            "F8                   Save demo clip",
+            "Esc                 Discard draft or close settings",
+            "Tab                 Move keyboard focus",
+            "Space             Activate focused button",
+        ]
+        .iter()
+        .enumerate()
+        {
+            text(ui, 680., 265. + j as f32 * 58., *s, 19., MUTED);
+        }
+        text(
+            ui,
+            63.,
+            592.,
+            "Closing hides this demo in the tray. Quitting clears all demo clips and edits.",
+            19.,
+            MUTED,
+        );
+        if button(ui, rect(63., 679., 220., 49.), "Return", true) {
+            self.settings = false;
+        }
+        if button(
+            ui,
+            rect(1080., 679., 248., 49.),
+            if self.recording {
+                "Stop demo and quit"
+            } else {
+                "Quit demo"
+            },
+            false,
+        ) {
+            self.quit = true;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+    fn editor(&mut self, ui: &mut Ui, mut d: Draft) {
+        text(
+            ui,
+            32.,
+            43.,
+            format!("{:?}   /   Overlay editor", d.output),
+            26.,
+            WHITE,
+        );
+        if button(ui, rect(1032., 20., 148., 46.), "Cancel", false) {
+            self.draft = None;
+            self.notice.clear();
+            return;
+        }
+        if button(ui, rect(1195., 20., 175., 46.), "Apply", true) {
+            match self.demo.apply(d) {
+                Ok(()) => {
+                    self.draft = None;
+                    self.notice = "Demo layout applied".into();
+                    return;
+                }
+                Err(e) => self.notice = e.into(),
+            }
+        }
+        let r = rect(25., 89., 1024., 576.);
+        self.picture(ui, r, 0);
+        ui.painter().rect_stroke(
+            r.shrink(27.),
+            3,
+            Stroke::new(1_f32, Color32::from_white_alpha(110)),
+            StrokeKind::Inside,
+        );
+        let cam = camera(ui, r, d.scene, self.demo.camera_connected);
+        panel(ui, rect(1070., 89., 305., 576.));
+        text(ui, 1094., 135., "Layers", 25., WHITE);
+        text(ui, 1094., 193., "Game   ·   Locked", 18., MUTED);
+        let s = &mut d.scene;
+        if button(
+            ui,
+            rect(1094., 238., 256., 45.),
+            if s.camera { "Camera on" } else { "Add camera" },
+            s.camera,
+        ) {
+            s.camera = !s.camera;
+        }
+        if s.camera {
+            let res = ui.interact(cam, ui.id().with("drag"), Sense::drag());
+            if res.dragged() {
+                s.x += res.drag_delta().x / r.width();
+                s.y += res.drag_delta().y / r.height();
+            }
+            let dir = ui.input(|i| {
+                vec2(
+                    i.key_down(Key::ArrowRight) as i32 as f32
+                        - i.key_down(Key::ArrowLeft) as i32 as f32,
+                    i.key_down(Key::ArrowDown) as i32 as f32
+                        - i.key_down(Key::ArrowUp) as i32 as f32,
+                )
+            });
+            s.x += dir.x * 0.005;
+            s.y += dir.y * 0.005;
+            text(ui, 1094., 337., "Size", 18., MUTED);
+            ui.spacing_mut().slider_width = 244.;
+            ui.put(
+                rect(1094., 359., 247., 40.),
+                Slider::new(&mut s.size, 0.12..=0.45).show_value(false),
+            );
+            s.x = s.x.clamp(0., 1. - s.size);
+            s.y = s.y.clamp(0., 1. - s.size);
+            text(
+                ui,
+                1094.,
+                449.,
+                format!("X  {:.0}%      Y  {:.0}%", s.x * 100., s.y * 100.),
+                18.,
+                WHITE,
+            );
+            if !self.demo.camera_connected {
+                text(
+                    ui,
+                    1094.,
+                    506.,
+                    "Camera disconnected",
+                    18.,
+                    Color32::LIGHT_RED,
+                );
+            }
+        }
+        text(
+            ui,
+            32.,
+            718.,
+            "Drag the camera or use arrow keys. Escape discards changes.",
+            20.,
+            MUTED,
+        );
+        text(ui, 32., 771., &self.notice, 20., WHITE);
+        text(ui, 32., 824., "DEMO    /    Private draft", 18., MUTED);
+        self.draft = Some(d);
+    }
+    fn screenshots(&mut self, ctx: &Context) {
+        let Some(dir) = self.review.clone() else {
+            return;
+        };
+        let names = [
+            "Home",
+            "Library",
+            "Capture",
+            "Studio",
+            "Live",
+            "Capture-draft",
+            "Live-draft",
+            "Settings",
+        ];
+        if self.pending {
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let Event::Screenshot { image, .. } = e {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(img) = shot {
+                let bytes: Vec<_> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                image::save_buffer(
+                    dir.join(format!("{}.png", names[self.step])),
+                    &bytes,
+                    img.width() as u32,
+                    img.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                self.step += 1;
+                self.pending = false;
+                if self.step == names.len() {
+                    self.quit = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                self.go(self.step.min(4));
+                match self.step {
+                    5 | 6 => {
+                        let mut d = self.demo.edit(if self.step == 5 {
+                            Output::Capture
+                        } else {
+                            Output::Live
+                        });
+                        d.scene.camera = self.step == 6;
+                        self.draft = Some(d);
+                    }
+                    7 => self.settings = true,
+                    _ => {}
+                }
+            }
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            self.pending = true;
+        }
+        ctx.request_repaint();
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if self.quit {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if self.tray.is_none() {
+                self.tray = tray::Tray::new(frame);
+            }
+            if ctx.input(|i| i.viewport().close_requested())
+                && self.review.is_none()
+                && self.tray.as_ref().is_some_and(|t| t.hide())
+            {
+                self.playing = false;
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                return;
+            }
+        }
+        self.draw(ctx);
+    }
+}
+impl App {
+    fn draw(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        if self.playing && self.tab == 3 {
+            let clip = &mut self.demo.clips[self.selected];
+            clip.cursor = (clip.cursor + (now - self.last).as_secs_f32()).min(clip.seconds);
+            self.playing = clip.cursor < clip.seconds;
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        self.last = now;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.draft = None;
+            self.settings = false;
+            self.notice.clear();
+        }
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::F8,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.save()
+        }
+        if self.draft.is_none() {
+            for (j, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+                .into_iter()
+                .enumerate()
+            {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key)) {
+                    self.go(j);
+                }
+            }
+        }
+        if self.demo.enabled
+            && self.demo.source == Source::Siege
+            && self.demo.available(self.start.elapsed()).as_secs()
+                < u64::from(self.demo.profile.seconds)
+            && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+        {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        self.screenshots(ctx);
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(Color32::from_gray(8)))
+            .show(ctx, |ui| {
+                let screen = ui.max_rect();
+                let scale = (screen.width() / 1400.).min(screen.height() / 860.);
+                let offset = screen.center().to_vec2() - vec2(700., 430.) * scale;
+                let layer = LayerId::new(Order::Middle, Id::new("shell"));
+                ctx.set_transform_layer(layer, emath::TSTransform::new(offset, scale));
+                let design = rect(0., 0., 1400., 860.);
+                let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
+                shell.set_clip_rect(design);
+                let ui = &mut shell;
+                if let Some(d) = self.draft {
+                    self.editor(ui, d);
+                    return;
+                }
+                self.header(ui);
+                if self.settings {
+                    self.preferences(ui)
+                } else {
+                    match self.tab {
+                        0 => self.home(ui),
+                        1 => self.library(ui),
+                        2 => self.capture(ui),
+                        3 => self.studio(ui),
+                        _ => self.live(ui),
+                    }
+                }
+                self.footer(ui);
+            });
+    }
+}
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1400., 860.])
+            .with_min_inner_size([960., 590.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Vesper  ·  Demo",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+}
