@@ -3,10 +3,13 @@ mod density;
 mod glass;
 #[cfg(test)]
 mod hover_tests;
+mod icons;
 #[cfg(test)]
 mod keyboard_tests;
 mod mark;
 mod motion;
+#[cfg(test)]
+mod scale_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -47,6 +50,11 @@ fn accessible_layer(ctx: &Context, layer: LayerId, name: &str, draw: impl FnOnce
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+// Pages reserve 80 points above and 58 below for navigation and status.
+fn extra(ui: &Ui) -> (f32, f32) {
+    let bounds = ui.max_rect();
+    (bounds.width() - 1400., bounds.bottom() - 802.)
 }
 fn text(ui: &Ui, x: f32, y: f32, s: impl ToString, n: f32, c: Color32) {
     ui.painter().text(
@@ -91,6 +99,40 @@ fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
 fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
     draw_button(ui, r, s.into(), lit, false)
 }
+
+fn replay_switch(ui: &Ui, r: Rect, on: bool) -> bool {
+    let label = if on { "On" } else { "Off" };
+    let response = interaction(ui, r, label);
+    let amount = tween(ui, response.id.with("position"), on);
+    let hover = tween(ui, response.id.with("hover"), response.hovered());
+    surface(ui, r, 20, Surface::Control(amount));
+    let p = ui.painter();
+    let stretch = 5. * amount * (1. - amount) + 1.4 * hover;
+    let center = r.left_center() + vec2(23. + (r.width() - 46.) * amount, 0.);
+    let thumb = Rect::from_center_size(center, vec2(36. + stretch, 30.));
+    let label_center = if on {
+        r.left_center() + vec2(24., 0.)
+    } else {
+        r.right_center() - vec2(24., 0.)
+    };
+    p.text(
+        label_center,
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(15.),
+        WHITE.gamma_multiply((amount * 2. - 1.).abs()),
+    );
+    surface(ui, thumb, 15, Surface::Pearl);
+    if response.has_focus() {
+        p.rect_stroke(
+            r.expand(2.),
+            22,
+            Stroke::new(1.5_f32, WHITE),
+            StrokeKind::Outside,
+        );
+    }
+    response.clicked()
+}
 fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) -> bool {
     let response = interaction(ui, r, &label);
     let active = tween(ui, response.id.with("on"), lit);
@@ -101,7 +143,7 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) ->
         response.is_pointer_button_down_on(),
     );
     let r = r.shrink(1.4 * pressed);
-    let radius = (r.height() * 0.41) as u8;
+    let radius = (r.height() * 0.5) as u8;
     surface(
         ui,
         r,
@@ -116,7 +158,7 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) ->
     p.rect_filled(
         r,
         radius,
-        Color32::from_white_alpha((hover * if primary { 80. } else { 16. }) as u8),
+        Color32::from_white_alpha((hover * if primary { 35. } else { 4. }) as u8),
     );
     p.rect_filled(r, radius, Color32::from_black_alpha((pressed * 28.) as u8));
     if response.has_focus() {
@@ -156,6 +198,15 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) ->
             label,
             FontId::proportional(19.),
             ink,
+        );
+    } else if label == "Settings" {
+        icons::gear(p, r.left_center() + vec2(23., 0.), WHITE);
+        p.text(
+            r.center() + vec2(12., 0.),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(17.),
+            WHITE,
         );
     } else {
         p.text(
@@ -207,6 +258,8 @@ struct App {
     motion: motion::Motion,
     #[serde(skip)]
     density: density::Density,
+    #[serde(default)]
+    ui_scale: density::Scale,
     tab: usize,
     selected: usize,
     draft: Option<Draft>,
@@ -254,10 +307,17 @@ impl App {
         }
         ctx.set_fonts(fonts);
         ctx.set_visuals(Visuals::dark());
-        ctx.style_mut(|s| s.animation_time = if motion::enabled() { 0.105 } else { 0. });
+        // Capture settled controls even when fullscreen review renders quickly.
+        let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
+        ctx.style_mut(|s| {
+            s.animation_time = if review.is_none() && motion::enabled() {
+                0.105
+            } else {
+                0.
+            }
+        });
         let mut demo = Demo::default();
         demo.target(Source::Siege, true, Duration::ZERO);
-        let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
         if review.is_some() && std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_none() {
             // Exercise rasterisation at different pixel densities without
             // touching Windows display settings or the interactive demo.
@@ -267,12 +327,12 @@ impl App {
                 _ => 1.,
             };
             ctx.set_zoom_factor(scale / ctx.native_pixels_per_point().unwrap_or(1.));
-            ctx.style_mut(|s| s.animation_time = 0.);
         }
         Self {
             demo,
             motion: motion::Motion::default(),
             density: density::Density::default(),
+            ui_scale: density::Scale::Auto,
             tab: 0,
             selected: 0,
             draft: None,
@@ -362,6 +422,7 @@ impl App {
     }
     fn header(&mut self, ui: &mut Ui, now: f64) {
         let p = ui.painter();
+        let dx = ui.max_rect().width() - 1400.;
         for pts in mark::FACETS {
             p.add(Shape::convex_polygon(
                 pts.map(|(x, y)| pos2(x + 25., y + 6.)).to_vec(),
@@ -371,8 +432,8 @@ impl App {
         }
         text(ui, 98., 38., "Vesper", 24., WHITE);
         text(ui, 187., 41., "DEMO", 13., MUTED);
-        surface(ui, rect(374., 12., 652., 56.), 28, Surface::Well);
-        let tab_rect = |i: f32| rect(382. + 129. * i, 18., 120., 44.);
+        surface(ui, rect(376. + dx * 0.5, 12., 648., 56.), 28, Surface::Bar);
+        let tab_rect = |i: f32| rect(382. + dx * 0.5 + 129. * i, 18., 120., 44.);
         let indicator = if self.review.is_some()
             || ui.style().animation_time == 0.
             || !self.motion.initialized()
@@ -385,7 +446,9 @@ impl App {
         if alpha > 0. {
             ui.scope(|ui| {
                 ui.set_opacity(alpha);
-                surface(ui, tab_rect(indicator), 22, Surface::Lens);
+                let stretch = self.motion.stretch(now);
+                let lens = tab_rect(indicator).expand2(vec2(12. * stretch, -1.7 * stretch));
+                surface(ui, lens, (lens.height() * 0.5).round() as u8, Surface::Lens);
             });
         }
         for (i, label) in TABS.iter().enumerate() {
@@ -398,33 +461,39 @@ impl App {
             } else {
                 Stroke::new(
                     1_f32,
-                    Color32::from_white_alpha((48. * hover * (1. - selected)) as u8),
+                    Color32::from_white_alpha((23. * hover * (1. - selected)) as u8),
                 )
             };
             ui.painter().rect(
                 r,
                 22,
-                Color32::from_white_alpha((16. * hover) as u8),
+                Color32::from_white_alpha((5. * hover) as u8),
                 border,
                 StrokeKind::Inside,
             );
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                FontId::proportional(18.),
-                Color32::from_gray((185. + 62. * hover.max(selected)) as u8),
-            );
+            let color = Color32::from_gray((191. + 63. * hover.max(selected)) as u8);
+            let p = ui.painter();
+            let label = p.layout_no_wrap(label.to_string(), FontId::proportional(17.), color);
+            let origin = r.center() - vec2((label.size().x + 26.) / 2., 0.);
+            icons::tab(p, i, origin + vec2(9., 0.), color);
+            p.galley(origin + vec2(26., -label.size().y / 2.), label, color);
             if res.clicked() {
                 self.go(i);
             }
         }
-        if button(ui, rect(1250., 19., 123., 42.), "Settings", self.settings) {
+        if button(
+            ui,
+            rect(1250. + dx, 19., 123., 42.),
+            "Settings",
+            self.settings,
+        ) {
             self.settings = !self.settings;
             self.playing = false;
         }
     }
     fn footer(&mut self, ui: &mut Ui) {
+        let dx = ui.max_rect().width() - 1400.;
+        let dy = ui.max_rect().height() - 860.;
         let seconds = self.demo.available(self.start.elapsed()).as_secs();
         let state = if !self.demo.enabled {
             "Replay off"
@@ -436,13 +505,13 @@ impl App {
             "Replay ready"
         };
         ui.painter().line_segment(
-            [pos2(24., 802.), pos2(1376., 802.)],
+            [pos2(24., 802. + dy), pos2(1376. + dx, 802. + dy)],
             Stroke::new(1_f32, LINE),
         );
         text(
             ui,
             30.,
-            833.,
+            833. + dy,
             format!(
                 "{state}    /    1080p    /    {} fps    /    {seconds} s    /    RAM",
                 RATES[self.fps]
@@ -452,8 +521,8 @@ impl App {
         );
         text(
             ui,
-            530.,
-            833.,
+            530. + dx * 0.5,
+            833. + dy,
             if self.notice.is_empty() {
                 concat!("Vesper v", env!("CARGO_PKG_VERSION"), "    ·    Demo only")
             } else {
@@ -464,7 +533,7 @@ impl App {
         );
         if button(
             ui,
-            rect(1160., 812., 210., 40.),
+            rect(1160. + dx, 812. + dy, 210., 40.),
             "F8     Save demo clip",
             false,
         ) {
@@ -472,7 +541,9 @@ impl App {
         }
     }
     fn home(&mut self, ui: &mut Ui) {
-        let r = rect(24., 86., 872., 460.);
+        let (dx, dy) = extra(ui);
+        let growth = dy * 0.65;
+        let r = rect(24., 86., 872. + dx, 460. + growth);
         media_slot(ui, r);
         if let Some(latest) = self.demo.clips.first() {
             camera(ui, r, latest.scene, true);
@@ -482,42 +553,47 @@ impl App {
                 Color32::from_black_alpha(175),
             );
             text(ui, 66., 125., "Latest clip", 18., WHITE);
-            text(ui, 55., 474., &latest.title, 30., WHITE);
+            text(ui, 55., 474. + growth, &latest.title, 30., WHITE);
             text(
                 ui,
                 55.,
-                511.,
+                511. + growth,
                 format!("Rainbow Six Siege    ·    {}", clock(latest.seconds)),
                 18.,
                 MUTED,
             );
-            if button(ui, rect(670., 475., 198., 46.), "Open in Studio   ↗", false) {
+            if button(
+                ui,
+                rect(670. + dx, 475. + growth, 198., 46.),
+                "Open in Studio   ↗",
+                false,
+            ) {
                 self.selected = 0;
                 self.go(3)
             }
-            if button(ui, rect(425., 279., 70., 64.), "▶", false) {
+            if button(
+                ui,
+                rect(425. + dx * 0.5, 279. + growth * 0.5, 70., 64.),
+                "▶",
+                false,
+            ) {
                 self.selected = 0;
                 self.go(3);
                 self.playing = true
             }
         }
-        panel(ui, rect(916., 86., 460., 460.));
-        text(ui, 944., 128., "Instant replay", 28., WHITE);
-        if button(
-            ui,
-            rect(1260., 108., 86., 40.),
-            if self.demo.enabled { "On" } else { "Off" },
-            self.demo.enabled,
-        ) {
+        panel(ui, rect(916. + dx, 86., 460., 460. + growth));
+        text(ui, 944. + dx, 128., "Instant replay", 28., WHITE);
+        if replay_switch(ui, rect(1260. + dx, 108., 86., 40.), self.demo.enabled) {
             self.toggle()
         }
-        if row(ui, 944., 171., "Game", self.name()) {
+        if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
             self.source()
         }
         if row(
             ui,
-            944.,
-            225.,
+            944. + dx,
+            225. + growth * 0.35,
             "Quality",
             format!("1080p    ·    {} fps", RATES[self.fps]),
         ) {
@@ -525,8 +601,8 @@ impl App {
         }
         if row(
             ui,
-            944.,
-            279.,
+            944. + dx,
+            279. + growth * 0.55,
             "Buffer",
             format!("{} s    ·    {}", self.demo.profile.seconds, self.memory()),
         ) {
@@ -534,8 +610,8 @@ impl App {
         }
         if row(
             ui,
-            944.,
-            333.,
+            944. + dx,
+            333. + growth * 0.75,
             "Audio",
             format!("{} tracks", self.demo.tracks.iter().filter(|x| **x).count()),
         ) {
@@ -543,7 +619,7 @@ impl App {
         }
         if draw_button(
             ui,
-            rect(944., 396., 404., 57.),
+            rect(944. + dx, 396. + growth, 404., 57.),
             format!(
                 "Save last {:.1} s",
                 self.demo.available(self.start.elapsed()).as_secs_f32()
@@ -555,7 +631,7 @@ impl App {
         }
         if button(
             ui,
-            rect(944., 472., 192., 49.),
+            rect(944. + dx, 472. + growth, 192., 49.),
             if self.recording {
                 "Stop demo"
             } else {
@@ -571,15 +647,36 @@ impl App {
             }
             .into()
         }
-        if button(ui, rect(1150., 472., 198., 49.), "Set up stream", false) {
+        if button(
+            ui,
+            rect(1150. + dx, 472. + growth, 198., 49.),
+            "Set up stream",
+            false,
+        ) {
             self.go(4)
         }
-        text(ui, 28., 586., "Recent clips", 27., WHITE);
-        if button(ui, rect(1186., 566., 188., 42.), "View library   →", false) {
+        text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
+        if button(
+            ui,
+            rect(1186. + dx, 566. + growth, 188., 42.),
+            "View library   →",
+            false,
+        ) {
             self.go(1)
         }
-        for i in 1..5 {
-            self.tile(ui, i, rect(24. + (i - 1) as f32 * 342., 626., 326., 125.));
+        let count = ((1368. + dx) / 320.).floor() as usize;
+        let step = (1368. + dx) / count as f32;
+        for i in 0..count {
+            self.tile(
+                ui,
+                i + 1,
+                rect(
+                    24. + i as f32 * step,
+                    626. + growth,
+                    step - 16.,
+                    125. + dy - growth,
+                ),
+            );
         }
     }
     fn tile(&mut self, ui: &mut Ui, i: usize, r: Rect) {
@@ -614,16 +711,32 @@ impl App {
         }
     }
     fn library(&mut self, ui: &mut Ui) {
+        let (dx, dy) = extra(ui);
         text(ui, 26., 116., "Library", 31., WHITE);
-        if ui
-            .put(
-                rect(215., 98., 340., 41.),
-                TextEdit::singleline(&mut self.query)
-                    .hint_text("Find clip by title")
-                    .font(FontId::proportional(18.)),
-            )
-            .changed()
-        {
+        let search = rect(215., 96., 340., 43.);
+        surface(ui, search, 21, Surface::Well);
+        let stroke = Stroke::new(1.6_f32, MUTED);
+        ui.painter().circle_stroke(pos2(236., 116.), 6.4, stroke);
+        ui.painter()
+            .line_segment([pos2(240.5, 120.5), pos2(245., 125.)], stroke);
+        let field = ui.put(
+            search,
+            TextEdit::singleline(&mut self.query)
+                .frame(false)
+                .margin(Margin {
+                    left: 42,
+                    right: 16,
+                    top: 9,
+                    bottom: 8,
+                })
+                .hint_text(RichText::new("Find clip by title").color(MUTED))
+                .font(FontId::proportional(18.)),
+        );
+        if field.has_focus() {
+            ui.painter()
+                .rect_stroke(search, 21, Stroke::new(1_f32, MUTED), StrokeKind::Inside);
+        }
+        if field.changed() {
             self.page = 0;
         }
         if button(
@@ -656,21 +769,28 @@ impl App {
                 MUTED,
             );
         }
-        if self.page > 0 && button(ui, rect(1080., 97., 130., 42.), "Previous", false) {
+        let columns = ((1368. + dx) / 400.).floor() as usize;
+        let rows = if dy >= 80. { 3 } else { 2 };
+        let capacity = columns * rows;
+        let step = (1368. + dx) / columns as f32;
+        let height = (616. + dy) / rows as f32;
+        self.page = self.page.min(ids.len().saturating_sub(1) / capacity);
+        if self.page > 0 && button(ui, rect(1080. + dx, 97., 130., 42.), "Previous", false) {
             self.page -= 1;
         }
-        if (self.page + 1) * 6 < ids.len() && button(ui, rect(1220., 97., 150., 42.), "Next", false)
+        if (self.page + 1) * capacity < ids.len()
+            && button(ui, rect(1220. + dx, 97., 150., 42.), "Next", false)
         {
             self.page += 1;
         }
-        for j in 0..6 {
+        for j in 0..capacity {
             let slot = rect(
-                25. + (j % 3) as f32 * 456.,
-                171. + (j / 3) as f32 * 308.,
-                438.,
-                242.,
+                25. + (j % columns) as f32 * step,
+                171. + (j / columns) as f32 * height,
+                step - 18.,
+                height - 66.,
             );
-            if let Some(&i) = ids.get(self.page * 6 + j) {
+            if let Some(&i) = ids.get(self.page * capacity + j) {
                 self.tile(ui, i, slot);
             } else if !self.favorite_only && self.query.is_empty() {
                 media_slot(ui, slot);
@@ -678,41 +798,46 @@ impl App {
         }
     }
     fn preview(&mut self, ui: &mut Ui, output: Output) {
-        panel(ui, rect(24., 86., 872., 495.));
+        let (dx, dy) = extra(ui);
+        panel(ui, rect(24., 86., 872. + dx, 495. + dy));
         text(ui, 50., 123., format!("{output:?} preview"), 25., WHITE);
-        if button(ui, rect(632., 102., 239., 42.), self.name(), false) {
+        if button(ui, rect(632. + dx, 102., 239., 42.), self.name(), false) {
             self.source()
         }
-        let r = rect(38., 157., 844., 409.);
+        let r = rect(38., 157., 844. + dx, 409. + dy);
         media_slot(ui, r);
         if self.demo.source == Source::Siege {
             camera(ui, r, self.demo.scene(output), self.demo.camera_connected);
         } else {
             text(
                 ui,
-                305.,
-                320.,
+                305. + dx * 0.5,
+                320. + dy * 0.5,
                 "Waiting for game · desktop excluded",
                 21.,
                 MUTED,
             );
         }
-        if button(ui, rect(668., 495., 189., 48.), "Edit overlays   ↗", false)
-            || ui
-                .interact(
-                    rect(50., 166., 800., 310.),
-                    ui.id().with("preview"),
-                    Sense::click(),
-                )
-                .clicked()
+        if button(
+            ui,
+            rect(668. + dx, 495. + dy, 189., 48.),
+            "Edit overlays   ↗",
+            false,
+        ) || ui
+            .interact(
+                rect(50., 166., 800. + dx, 310. + dy),
+                ui.id().with("preview"),
+                Sense::click(),
+            )
+            .clicked()
         {
             self.draft = Some(self.demo.edit(output));
         }
-        panel(ui, rect(24., 599., 872., 181.));
+        panel(ui, rect(24., 599. + dy, 872. + dx, 181.));
         text(
             ui,
             48.,
-            631.,
+            631. + dy,
             if output == Output::Capture {
                 "Audio tracks"
             } else {
@@ -722,7 +847,8 @@ impl App {
             WHITE,
         );
         for (i, name) in TRACKS.iter().enumerate() {
-            let x = 48. + i as f32 * 279.;
+            let track = 250. + dx / 3.;
+            let x = 48. + i as f32 * (track + 29.);
             let on = if output == Output::Capture {
                 &mut self.demo.tracks[i]
             } else {
@@ -730,7 +856,7 @@ impl App {
             };
             if button(
                 ui,
-                rect(x, 665., 250., 45.),
+                rect(x, 665. + dy, track, 45.),
                 format!("{name}   ·   {}", if *on { "On" } else { "Muted" }),
                 *on,
             ) {
@@ -738,7 +864,7 @@ impl App {
             }
             for k in 0..25 {
                 ui.painter().rect_filled(
-                    rect(x + 10. * k as f32, 731., 6., 15.),
+                    rect(x + track / 25. * k as f32, 731. + dy, track / 25. - 4., 15.),
                     2,
                     if *on && k < [18, 8, 13][i] {
                         MUTED
@@ -750,10 +876,11 @@ impl App {
         }
     }
     fn capture(&mut self, ui: &mut Ui) {
+        let (dx, dy) = extra(ui);
         if !self.collapsed {
             self.preview(ui, Output::Capture);
         } else {
-            panel(ui, rect(24., 86., 872., 694.));
+            panel(ui, rect(24., 86., 872. + dx, 694. + dy));
             text(ui, 54., 137., "Capture details", 28., WHITE);
             for (k, s) in [
                 "H.264 NVENC   /   P3   /   CBR",
@@ -769,11 +896,11 @@ impl App {
                 text(ui, 54., 219. + k as f32 * 70., *s, 21., MUTED);
             }
         }
-        panel(ui, rect(916., 86., 460., 307.));
-        text(ui, 944., 123., "Recording", 25., WHITE);
+        panel(ui, rect(916. + dx, 86., 460., 307. + dy * 0.5));
+        text(ui, 944. + dx, 123., "Recording", 25., WHITE);
         if button(
             ui,
-            rect(1165., 104., 181., 39.),
+            rect(1165. + dx, 104., 181., 39.),
             if self.collapsed {
                 "Show preview"
             } else {
@@ -791,14 +918,14 @@ impl App {
         .iter()
         .enumerate()
         {
-            let y = [172., 218., 356.][i];
-            text(ui, 944., y, *label, 18., MUTED);
-            right(ui, 1345., y, *value, 18., WHITE);
+            let y = [172., 218., 356.][i] + [0.08, 0.18, 0.48][i] * dy;
+            text(ui, 944. + dx, y, *label, 18., MUTED);
+            right(ui, 1345. + dx, y, *value, 18., WHITE);
         }
         if row(
             ui,
-            944.,
-            244.,
+            944. + dx,
+            244. + dy * 0.28,
             "Frame rate",
             format!("{} fps     ›", RATES[self.fps]),
         ) {
@@ -806,8 +933,8 @@ impl App {
         }
         if row(
             ui,
-            944.,
-            291.,
+            944. + dx,
+            291. + dy * 0.38,
             "Bitrate",
             format!("{} Mbps     ›", self.demo.profile.video_kbps / 1000),
         ) {
@@ -817,31 +944,30 @@ impl App {
                 _ => 25000,
             };
         }
-        panel(ui, rect(916., 410., 460., 218.));
-        text(ui, 944., 447., "Instant replay", 25., WHITE);
-        if button(
+        panel(ui, rect(916. + dx, 410. + dy * 0.5, 460., 218. + dy * 0.32));
+        text(ui, 944. + dx, 447. + dy * 0.5, "Instant replay", 25., WHITE);
+        if replay_switch(
             ui,
-            rect(1260., 428., 86., 40.),
-            if self.demo.enabled { "On" } else { "Off" },
+            rect(1260. + dx, 428. + dy * 0.5, 86., 40.),
             self.demo.enabled,
         ) {
             self.toggle()
         }
         if row(
             ui,
-            944.,
-            482.,
+            944. + dx,
+            482. + dy * 0.62,
             "Length",
             format!("{} seconds     ›", self.demo.profile.seconds),
         ) {
             self.change_length()
         }
-        text(ui, 944., 554., "RAM payload", 18., MUTED);
-        right(ui, 1345., 554., self.memory(), 20., WHITE);
+        text(ui, 944. + dx, 554. + dy * 0.72, "RAM payload", 18., MUTED);
+        right(ui, 1345. + dx, 554. + dy * 0.72, self.memory(), 20., WHITE);
         text(
             ui,
-            944.,
-            594.,
+            944. + dx,
+            594. + dy * 0.78,
             if self.demo.profile.payload_bytes() > 512_000_000 {
                 "Exceeds proposed 512 MB cap"
             } else {
@@ -850,12 +976,15 @@ impl App {
             18.,
             MUTED,
         );
-        panel(ui, rect(916., 646., 460., 134.));
-        text(ui, 944., 683., "Storage", 24., WHITE);
+        panel(
+            ui,
+            rect(916. + dx, 646. + dy * 0.82, 460., 134. + dy * 0.18),
+        );
+        text(ui, 944. + dx, 683. + dy * 0.86, "Storage", 24., WHITE);
         if row(
             ui,
-            944.,
-            718.,
+            944. + dx,
+            718. + dy * 0.93,
             "Videos / Vesper",
             if self.demo.low_space {
                 "Low space"
@@ -867,9 +996,10 @@ impl App {
         }
     }
     fn live(&mut self, ui: &mut Ui) {
+        let (dx, dy) = extra(ui);
         self.preview(ui, Output::Live);
-        panel(ui, rect(916., 86., 460., 694.));
-        text(ui, 945., 130., "Live setup", 28., WHITE);
+        panel(ui, rect(916. + dx, 86., 460., 694. + dy));
+        text(ui, 945. + dx, 130., "Live setup", 28., WHITE);
         for (i, (a, b)) in [
             ("Status", "Offline"),
             ("Destination", "Disconnected"),
@@ -880,19 +1010,24 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let y = 210. + i as f32 * 65.;
-            text(ui, 945., y, a, 19., MUTED);
-            right(ui, 1344., y, b, 19., WHITE);
+            let y = 210. + i as f32 * (65. + dy / 5.);
+            text(ui, 945. + dx, y, a, 19., MUTED);
+            right(ui, 1344. + dx, y, b, 19., WHITE);
         }
         text(
             ui,
-            945.,
-            587.,
+            945. + dx,
+            587. + dy,
             "No account or network connection.",
             19.,
             MUTED,
         );
-        if button(ui, rect(945., 674., 400., 55.), "Test scene locally", true) {
+        if button(
+            ui,
+            rect(945. + dx, 674. + dy, 400., 55.),
+            "Test scene locally",
+            true,
+        ) {
             self.notice = if self.demo.source != Source::Siege {
                 "Source missing"
             } else if self.demo.scene(Output::Live).camera && !self.demo.camera_connected {
@@ -904,39 +1039,40 @@ impl App {
         }
     }
     fn studio(&mut self, ui: &mut Ui) {
+        let (dx, dy) = extra(ui);
         let i = self.selected;
-        let r = rect(24., 86., 872., 489.);
+        let r = rect(24., 86., 872. + dx, 489. + dy);
         media_slot(ui, r);
-        panel(ui, rect(24., 594., 872., 186.));
-        panel(ui, rect(916., 86., 460., 694.));
-        text(ui, 944., 130., "Studio", 28., WHITE);
+        panel(ui, rect(24., 594. + dy, 872. + dx, 186.));
+        panel(ui, rect(916. + dx, 86., 460., 694. + dy));
+        text(ui, 944. + dx, 130., "Studio", 28., WHITE);
         let Some(c) = self.demo.clips.get_mut(i) else {
             text(
                 ui,
-                944.,
+                944. + dx,
                 199.,
                 "Save a clip with F8 to start editing.",
                 19.,
                 MUTED,
             );
-            if button(ui, rect(944., 235., 403., 48.), "Open Library", false) {
+            if button(ui, rect(944. + dx, 235., 403., 48.), "Open Library", false) {
                 self.go(1)
             }
             return;
         };
         camera(ui, r, c.scene, true);
-        text(ui, 50., 634., &c.title, 25., WHITE);
+        text(ui, 50., 634. + dy, &c.title, 25., WHITE);
         right(
             ui,
-            865.,
-            634.,
+            865. + dx,
+            634. + dy,
             format!("{:.2}  /  {:.2} s", c.cursor, c.seconds),
             18.,
             MUTED,
         );
         if button(
             ui,
-            rect(52., 685., 127., 48.),
+            rect(52., 685. + dy, 127., 48.),
             if self.playing { "Pause" } else { "Play" },
             false,
         ) {
@@ -945,14 +1081,14 @@ impl App {
             }
             self.playing = !self.playing;
         }
-        ui.spacing_mut().slider_width = 646.;
+        ui.spacing_mut().slider_width = 646. + dx;
         ui.put(
-            rect(203., 681., 650., 52.),
+            rect(203., 681. + dy, 650. + dx, 52.),
             Slider::new(&mut c.cursor, 0.0..=c.seconds).show_value(false),
         );
         if button(
             ui,
-            rect(1160., 110., 188., 43.),
+            rect(1160. + dx, 110., 188., 43.),
             if c.favorite {
                 "Favourited"
             } else {
@@ -962,11 +1098,11 @@ impl App {
         ) {
             c.favorite = !c.favorite;
         }
-        text(ui, 944., 199., "Audio mix", 22., WHITE);
+        text(ui, 944. + dx, 199., "Audio mix", 22., WHITE);
         for (j, name) in TRACKS.iter().enumerate() {
             if row(
                 ui,
-                944.,
+                944. + dx,
                 236. + j as f32 * 57.,
                 name,
                 if c.tracks[j] { "On" } else { "Muted" },
@@ -974,43 +1110,53 @@ impl App {
                 c.tracks[j] = !c.tracks[j];
             }
         }
-        text(ui, 944., 452., "Sample export", 22., WHITE);
+        text(ui, 944. + dx, 452. + dy * 0.4, "Sample export", 22., WHITE);
         text(
             ui,
-            944.,
-            496.,
+            944. + dx,
+            496. + dy * 0.4,
             "From playhead · limited to clip length",
             18.,
             MUTED,
         );
-        if button(ui, rect(944., 543., 403., 53.), "Queue 3 s sample", true)
-            && let Some(s) = self.demo.queue(i)
+        if button(
+            ui,
+            rect(944. + dx, 543. + dy * 0.4, 403., 53.),
+            "Queue 3 s sample",
+            true,
+        ) && let Some(s) = self.demo.queue(i)
         {
             self.notice = format!("{s:.2} s sample queued · demo only");
         }
         text(
             ui,
-            944.,
-            648.,
+            944. + dx,
+            648. + dy,
             format!("{} queued", self.demo.jobs.len()),
             20.,
             WHITE,
         );
         if !self.demo.jobs.is_empty()
-            && button(ui, rect(944., 693., 403., 47.), "Cancel last sample", false)
+            && button(
+                ui,
+                rect(944. + dx, 693. + dy, 403., 47.),
+                "Cancel last sample",
+                false,
+            )
         {
             self.demo.jobs.pop();
             self.notice = "Sample cancelled".into();
         }
     }
     fn preferences(&mut self, ui: &mut Ui) {
-        panel(ui, rect(24., 86., 1352., 694.));
+        let (dx, dy) = extra(ui);
+        panel(ui, rect(24., 86., 1352. + dx, 694. + dy));
         text(ui, 62., 141., "Demo settings", 29., WHITE);
         text(
             ui,
             62.,
             186.,
-            "Simulate a failure or change the in-memory session. No devices or files are opened.",
+            "UI scale is saved on this PC. Recording and device controls are simulated.",
             20.,
             MUTED,
         );
@@ -1043,42 +1189,102 @@ impl App {
         if row(ui, 63., 360., "Source", self.name()) {
             self.source()
         }
-        if row(
-            ui,
-            63.,
-            418.,
-            "Replay",
-            if self.demo.enabled { "On" } else { "Off" },
-        ) {
+        text(ui, 63., 437., "Replay", 18., MUTED);
+        if replay_switch(ui, rect(380., 417., 86., 40.), self.demo.enabled) {
             self.toggle()
         }
-        for (j, s) in [
-            "Ctrl + 1–5     Change tab",
-            "F8                   Save demo clip",
-            "Esc                 Discard draft or close settings",
-            "Tab                 Move keyboard focus",
-            "Space             Activate focused button",
-            "F11                 Toggle fullscreen",
-        ]
-        .iter()
-        .enumerate()
-        {
-            text(ui, 680., 265. + j as f32 * 58., *s, 19., MUTED);
+        text(ui, 63., 508., "UI scale", 18., MUTED);
+        surface(ui, rect(211., 484., 350., 48.), 24, Surface::Well);
+        for (index, (choice, label)) in density::Scale::OPTIONS.into_iter().enumerate() {
+            let bounds = rect(216. + index as f32 * 85., 489., 85., 38.);
+            let hit = interaction(ui, bounds, label);
+            let selected = self.ui_scale == choice;
+            if selected {
+                surface(ui, bounds, 19, Surface::Lens);
+            } else if hit.hovered() {
+                ui.painter()
+                    .rect_filled(bounds, 19, Color32::from_white_alpha(3));
+            }
+            if hit.has_focus() {
+                ui.painter()
+                    .rect_stroke(bounds, 19, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
+            }
+            ui.painter().text(
+                bounds.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(17.),
+                if selected || hit.hovered() {
+                    WHITE
+                } else {
+                    MUTED
+                },
+            );
+            if hit.clicked() && !selected {
+                self.ui_scale = choice;
+                #[cfg(windows)]
+                if !cfg!(test)
+                    && self.review.is_none()
+                    && self.draws.is_none()
+                    && choice.store().is_err()
+                {
+                    self.notice = "Scale changed for this session only".into();
+                }
+                ui.ctx().request_repaint();
+            }
         }
         text(
             ui,
             63.,
-            592.,
+            554.,
+            "Auto uses 90% on large maximised and fullscreen windows.",
+            16.,
+            MUTED,
+        );
+        for (j, (key, action)) in [
+            ("Ctrl + 1–5", "Change tab"),
+            ("F8", "Save demo clip"),
+            ("Esc", "Discard draft or close settings"),
+            ("Tab", "Move keyboard focus"),
+            ("Space", "Activate focused button"),
+            ("F11", "Toggle fullscreen"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = 680. + dx * 0.5;
+            let y = 265. + j as f32 * 54.;
+            let keycap = rect(x, y - 16., 98., 32.);
+            ui.painter().rect(
+                keycap,
+                9,
+                Color32::from_black_alpha(49),
+                Stroke::new(1_f32, LINE),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                keycap.center(),
+                Align2::CENTER_CENTER,
+                *key,
+                FontId::proportional(16.),
+                WHITE,
+            );
+            text(ui, x + 118., y, *action, 18., MUTED);
+        }
+        text(
+            ui,
+            63.,
+            592. + dy,
             "Close to tray keeps your demo session. Quitting clears all demo clips and edits.",
             19.,
             MUTED,
         );
-        if button(ui, rect(63., 679., 220., 49.), "Return", true) {
+        if button(ui, rect(63., 679. + dy, 220., 49.), "Return", true) {
             self.settings = false;
         }
         if button(
             ui,
-            rect(1080., 679., 248., 49.),
+            rect(1080. + dx, 679. + dy, 248., 49.),
             if self.recording {
                 "Stop demo and quit"
             } else {
@@ -1135,6 +1341,8 @@ impl App {
         }
     }
     fn editor(&mut self, ui: &mut Ui, mut d: Draft) {
+        let dx = ui.max_rect().width() - 1400.;
+        let dy = ui.max_rect().height() - 860.;
         text(
             ui,
             32.,
@@ -1143,12 +1351,12 @@ impl App {
             26.,
             WHITE,
         );
-        if button(ui, rect(1032., 20., 148., 46.), "Cancel", false) {
+        if button(ui, rect(1032. + dx, 20., 148., 46.), "Cancel", false) {
             self.draft = None;
             self.notice.clear();
             return;
         }
-        if button(ui, rect(1195., 20., 175., 46.), "Apply", true) {
+        if button(ui, rect(1195. + dx, 20., 175., 46.), "Apply", true) {
             match self.demo.apply(d) {
                 Ok(()) => {
                     self.draft = None;
@@ -1158,7 +1366,9 @@ impl App {
                 Err(e) => self.notice = e.into(),
             }
         }
-        let r = rect(25., 89., 1024., 576.);
+        let space = rect(25., 89., 1024. + dx, 576. + dy);
+        let width = space.width().min(space.height() * 16. / 9.);
+        let r = Rect::from_center_size(space.center(), vec2(width, width * 9. / 16.));
         media_slot(ui, r);
         ui.painter().rect_stroke(
             r.shrink(27.),
@@ -1167,13 +1377,13 @@ impl App {
             StrokeKind::Inside,
         );
         let cam = camera(ui, r, d.scene, self.demo.camera_connected);
-        panel(ui, rect(1070., 89., 305., 576.));
-        text(ui, 1094., 135., "Layers", 25., WHITE);
-        text(ui, 1094., 193., "Game   ·   Locked", 18., MUTED);
+        panel(ui, rect(1070. + dx, 89., 305., 576. + dy));
+        text(ui, 1094. + dx, 135., "Layers", 25., WHITE);
+        text(ui, 1094. + dx, 193., "Game   ·   Locked", 18., MUTED);
         let s = &mut d.scene;
         if button(
             ui,
-            rect(1094., 238., 256., 45.),
+            rect(1094. + dx, 238., 256., 45.),
             if s.camera { "Camera on" } else { "Add camera" },
             s.camera,
         ) {
@@ -1195,17 +1405,17 @@ impl App {
             });
             s.x += dir.x * 0.005;
             s.y += dir.y * 0.005;
-            text(ui, 1094., 337., "Size", 18., MUTED);
+            text(ui, 1094. + dx, 337., "Size", 18., MUTED);
             ui.spacing_mut().slider_width = 244.;
             ui.put(
-                rect(1094., 359., 247., 40.),
+                rect(1094. + dx, 359., 247., 40.),
                 Slider::new(&mut s.size, 0.12..=0.45).show_value(false),
             );
             s.x = s.x.clamp(0., 1. - s.size);
             s.y = s.y.clamp(0., 1. - s.size);
             text(
                 ui,
-                1094.,
+                1094. + dx,
                 449.,
                 format!("X  {:.0}%      Y  {:.0}%", s.x * 100., s.y * 100.),
                 18.,
@@ -1214,7 +1424,7 @@ impl App {
             if !self.demo.camera_connected {
                 text(
                     ui,
-                    1094.,
+                    1094. + dx,
                     506.,
                     "Camera disconnected",
                     18.,
@@ -1225,13 +1435,13 @@ impl App {
         text(
             ui,
             32.,
-            718.,
+            718. + dy,
             "Drag the camera or use arrow keys. Escape discards changes.",
             20.,
             MUTED,
         );
-        text(ui, 32., 771., &self.notice, 20., WHITE);
-        text(ui, 32., 824., "DEMO    /    Private draft", 18., MUTED);
+        text(ui, 32., 771. + dy, &self.notice, 20., WHITE);
+        text(ui, 32., 824. + dy, "DEMO    /    Private draft", 18., MUTED);
         self.draft = Some(d);
     }
     fn screenshots(&mut self, ctx: &Context) {
@@ -1343,7 +1553,7 @@ impl eframe::App for App {
                 }
                 return;
             }
-            if self.density.fit(ctx) {
+            if self.density.fit(ctx, self.ui_scale.factor(ctx)) {
                 // A different font atlas invalidates cached page glyph UVs.
                 self.motion = motion::Motion::default();
             }
@@ -1427,11 +1637,11 @@ impl App {
             .show(ctx, |ui| {
                 glass::background(ui);
                 let screen = ui.max_rect();
-                let scale = density::fit_scale(screen.size());
-                let offset = screen.center().to_vec2() - vec2(700., 430.) * scale;
+                let (size, scale) = density::canvas(screen.size(), self.ui_scale.factor(ctx));
+                let offset = screen.center().to_vec2() - 0.5 * size * scale;
                 let layer = LayerId::new(Order::Middle, Id::new("shell"));
                 ctx.set_transform_layer(layer, emath::TSTransform::new(offset, scale));
-                let design = rect(0., 0., 1400., 860.);
+                let design = Rect::from_min_size(Pos2::ZERO, size);
                 let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
                 shell.set_clip_rect(design);
                 let time = ctx.input(|i| i.time);
@@ -1454,7 +1664,7 @@ impl App {
                 let page_rect = if editing {
                     design
                 } else {
-                    Rect::from_x_y_ranges(design.x_range(), 80.0..=802.0)
+                    Rect::from_x_y_ranges(design.x_range(), 80.0..=size.y - 58.)
                 };
                 let mut content = shell.new_child(
                     UiBuilder::new()
@@ -1521,6 +1731,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(windows)]
             if let Some(session) = session {
                 let mut app = app.restore(&session.data, session.started.elapsed())?;
+                if session.data.is_empty() && !session.measure {
+                    app.ui_scale = density::Scale::load();
+                }
                 app.draws = session.measure.then_some(0);
                 return Ok(Box::new(app));
             }

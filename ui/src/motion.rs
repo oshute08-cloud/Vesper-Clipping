@@ -38,6 +38,11 @@ impl Motion {
         lerp(self.from..=self.target, ease(self.progress(now)))
     }
 
+    pub fn stretch(&self, now: f64) -> f32 {
+        let t = self.progress(now);
+        4. * t * (1. - t) * (self.target - self.from).abs().min(1.)
+    }
+
     fn change(&mut self, page: Page, tab: usize, now: f64, enabled: bool) {
         if self.page == Some(page) && enabled {
             return;

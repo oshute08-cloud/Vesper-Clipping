@@ -15,8 +15,15 @@ public static class VesperWindowCheck {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] public static extern IntPtr GetPropW(IntPtr h,string name);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls,string name);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string cls,string name);
+    public static IntPtr FindTray(uint pid) {
+        IntPtr h=IntPtr.Zero;
+        while ((h=FindWindowExW(IntPtr.Zero,h,"VesperDemoTray","Vesper demo tray"))!=IntPtr.Zero) {
+            uint owner;
+            if (GetWindowThreadProcessId(h,out owner)!=0 && owner==pid) return h;
+        }
+        return IntPtr.Zero;
+    }
     public static IntPtr NextPopup(IntPtr after) { return FindWindowExW(IntPtr.Zero,after,"#32768",null); }
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
@@ -137,7 +144,11 @@ for($cycle=1;$cycle -le $Cycles;$cycle++){
     if(!$view.WaitForExit(8000)){throw 'UI did not exit'}
     if($root.HasExited){throw 'Tray owner exited with the view'}
     $results+=Measure-VesperPhase 'Tray'
-    $tray=[VesperWindowCheck]::FindWindowW('VesperDemoTray', 'Vesper demo tray')
+    $tray=[VesperWindowCheck]::FindTray($root.Id)
+    if($tray -eq [IntPtr]::Zero){
+        $children=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($root.Id) AND Name='Vesper.exe'"
+        throw "Missing tray for test process $($root.Id). Exited=$($root.HasExited), child=$($children.ProcessId)"
+    }
     [uint32]$owner=0
     [void][VesperWindowCheck]::GetWindowThreadProcessId($tray,[ref]$owner)
     if($owner -ne $root.Id){throw 'Unexpected tray owner'}
@@ -165,6 +176,9 @@ for($cycle=1;$cycle -le $Cycles;$cycle++){
     $results+=Measure-VesperPhase 'Restored'
 }
 Invoke-VesperReviewButton 'Settings'
+foreach($choice in '80%', '90%', '100%', 'Auto'){
+    Invoke-VesperReviewButton $choice
+}
 Invoke-VesperReviewButton 'On'
 Invoke-VesperReviewButton 'Off' -CheckOnly
 Invoke-VesperReviewButton 'Return'

@@ -5,6 +5,74 @@ pub fn fit_scale(size: Vec2) -> f32 {
     (size.x / 1400.).min(size.y / 860.)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Scale {
+    #[default]
+    Auto,
+    Small,
+    Medium,
+    Original,
+}
+
+impl Scale {
+    pub const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Auto, "Auto"),
+        (Self::Small, "80%"),
+        (Self::Medium, "90%"),
+        (Self::Original, "100%"),
+    ];
+
+    pub fn factor(self, ctx: &Context) -> f32 {
+        match self {
+            Self::Small => 0.8,
+            Self::Medium => 0.9,
+            Self::Original => 1.,
+            Self::Auto => ctx.input(|i| {
+                let v = i.viewport();
+                let large = v.fullscreen == Some(true) || v.maximized == Some(true);
+                if large && fit_scale(i.screen_rect().size() * i.pixels_per_point) >= 1.1 {
+                    0.9
+                } else {
+                    1.
+                }
+            }),
+        }
+    }
+
+    fn path() -> std::io::Result<std::path::PathBuf> {
+        let dir = std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?;
+        Ok(std::path::PathBuf::from(dir)
+            .join("Vesper")
+            .join("ui-scale.txt"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(std::fs::read_to_string)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn store(self) -> std::io::Result<()> {
+        let path = Self::path()?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec(&self)?)
+    }
+}
+
+// Grow the workspace instead of shrinking a fixed rectangle and leaving
+// empty margins. Keep the original column widths at the 100% setting.
+pub fn canvas(size: Vec2, factor: f32) -> (Vec2, f32) {
+    let scale = fit_scale(size) * factor;
+    let width = if factor < 1. {
+        (size.x / scale).clamp(1400., 2040.)
+    } else {
+        1400.
+    };
+    (vec2(width, 860. / factor), scale)
+}
+
 #[derive(Default)]
 pub struct Density {
     target: f32,
@@ -20,12 +88,12 @@ impl Density {
     // Lay out fonts at the physical pixels per design point. During a live
     // resize, let the layers handle small changes until the drag settles so
     // that we don't rebuild the font atlas on every mouse movement.
-    pub fn fit(&mut self, ctx: &Context) -> bool {
+    pub fn fit(&mut self, ctx: &Context, factor: f32) -> bool {
         let (size, now) = ctx.input(|i| (i.screen_rect().size(), i.time));
         let actual = ctx.pixels_per_point();
         let changed_atlas = self.actual != actual;
         self.actual = actual;
-        let target = fit_scale(size * actual).max(0.5);
+        let target = (fit_scale(size * actual) * factor).max(0.5);
         if (self.target - target).abs() >= 0.001 {
             self.target = target;
             self.changed = now;
@@ -75,7 +143,7 @@ mod tests {
                     .unwrap()
                     .native_pixels_per_point = Some(dpi);
                 let out = ctx.run(input, |ctx| {
-                    density.fit(ctx);
+                    density.fit(ctx, Scale::Auto.factor(ctx));
                 });
                 if i == 5 {
                     assert!(density.ready());

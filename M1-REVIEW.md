@@ -16,6 +16,7 @@ Run `.\target\release\Vesper.exe` from the checkout. The shell simulates local a
 | Close and restore from the white V tray icon | The UI exits. The tray retains the in-memory session and recreates the view with playback paused. |
 | Right-click the tray icon | Open Vesper, save a demo clip to Library, switch demo replay on or off, stop a simulated recording, open Library, Capture or Settings, or confirm Quit. While editing, Resume preserves the draft and shortcuts that would discard it are disabled. |
 | Press F11 or maximise and restore | Text adapts to the physical window resolution. F11 toggles borderless fullscreen. |
+| Open Settings and change UI scale | Auto uses 90% when fullscreen or maximised at 1540 × 946 physical pixels or larger. Smaller windows keep 100%. The 80%, 90% and 100% overrides apply in every window mode. |
 | Record on Home, then choose **Stop demo and quit** in Settings | **Keep open** and Escape preserve the session. F8 and page shortcuts are blocked while confirming. **Stop and quit** exits and discards the session. |
 
 `.\lab\check-tray.ps1 -Cycles 1 -Seconds 2 -Displays` checks a fresh process tree. In `runs/Displays-20261222-193809-764.json`, Windows UI Automation found all 18 Capture buttons inside the window on 3440 × 1440, both 2560 × 1440 monitors and the portrait 1080 × 1920 display. The first portrait check had exposed unscaled accessibility coordinates. The fix applies the same transform as the painted controls, including the page animation. All physical monitors reported 96 DPI. Mixed-DPI migration still requires a hardware check.
@@ -24,7 +25,17 @@ In `runs/P23-20261222-193815-788.json` the static and minimised windows drew zer
 
 Run `.\lab\review-ui.ps1` for the demo's own five tab screenshots, two editor drafts and Settings. The 24 PNGs in `runs/M1-20261222-194244-398/{100,125,150}/` use egui pixel densities of 1, 1.25 and 1.5 on the same 1400 × 860 surface. The separate input and accessibility tests exercise 1080p and 1440p with each scale. No Windows display settings are changed.
 
-## Fullscreen and tray update
+## Fullscreen layout and glass
+
+The new navigation bar bends light from Vesper's own graphite background. The selected tab stretches as it moves, with pointer highlights on raised controls. The renderer follows the Windows animation preference. Media stays blank until the demo has content.
+
+Auto at 2560 × 1440 fits five recent slots on Home and twelve Library tiles per page. The UI scale changes the layout and font rasterisation together. The eight images in `runs/M1-20261222-205425-172/Fullscreen/` measured 2560 × 1440 at 1.5069767 pixels per design point. The 24 images in `runs/M1-20261222-205426-936/` cover three pixel densities at 1400 × 860. Review renders disable transitions so each image shows the settled controls.
+
+Interactive launches save the selection to `%LOCALAPPDATA%\Vesper\ui-scale.txt`. A two-launch test using an isolated preferences directory under `runs/Scale-20261222-205434-475/` measured 80% control width both after selection and after quitting and reopening. Test and review modes leave the user's preference alone.
+
+The native test exercised all four choices, the tray menu, two restore cycles and all four 96 DPI displays. All 18 Capture controls stayed in bounds. Static and minimised samples recorded zero draws over one second each. See `runs/Displays-20261222-205240-251.json` and `runs/P23-20261222-205246-268.json`. The test now locates the tray window by process ID so other sessions are left alone.
+
+## Earlier fullscreen and tray checks
 
 The renderer now sizes the font atlas to the physical pixels available per design point. A large change takes effect on the next frame. Smaller changes settle after 80 ms so a resize drag can reuse the previous atlas. The renderer discards cached transition glyphs on a density change. The graphite surfaces use cached lighting gradients, translucent fills, rounded vector edges and soft shadows. The effect stays within the app and never samples the desktop.
 

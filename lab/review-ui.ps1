@@ -24,6 +24,7 @@ try {
             $homeImage = [System.Drawing.Image]::FromFile((Join-Path $output.FullName 'Home.png'))
             try {
                 $expected = [math]::Min($homeImage.Width/1400, $homeImage.Height/860)
+                if ($expected -ge 1.1) { $expected *= 0.9 }
                 if ($homeImage.Width -eq 1400 -and $homeImage.Height -eq 860) { throw 'Review did not enter fullscreen' }
                 if ([math]::Abs([double]$rendered - $expected) -gt 0.001) { throw "Wrong fullscreen density $rendered" }
                 Write-Host "$($homeImage.Width) x $($homeImage.Height) at $rendered pixels per design point"
