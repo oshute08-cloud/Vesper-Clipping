@@ -1,0 +1,15 @@
+name: Windows foundation
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo +stable test --workspace --all-targets
+      - run: cargo +stable clippy --workspace --all-targets -- -D warnings
+      - run: cargo +stable build --release --workspace
