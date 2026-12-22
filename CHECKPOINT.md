@@ -1,8 +1,8 @@
 # Vesper M0 and M1 checkpoint · 22 December 2026
 
-## Resume after Windows restarts
+## Resume the review
 
-Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`. The synced base was `fb446a0`. Keep the separate Documents copy, build kit and downloads intact. Visual Studio Community installed Desktop C++ and the SDK and returned 3010. Windows still needs a restart. GitHub Desktop authentication is separate from command-line authentication.
+Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`. The synced base was `fb446a0`. Keep the separate Documents copy, build kit and downloads intact. Visual Studio Community installed Desktop C++ and the SDK and returned 3010. The requested restart is complete. GitHub Desktop authentication is separate from command-line authentication.
 
 ```powershell
 .\vesper.ps1 doctor
@@ -46,6 +46,50 @@ Python checks the window's PID and passes only that HWND to FFmpeg gfxcapture. B
 
 All four paced files had zero corrupt, backward or unrecognized IDs. The cleaner P3 run produced 60 seconds of 1080p H.264 at 120/1 with zero B frames, but 0.68% repeated images. This misses the motion target. It does not isolate acquisition versus scheduling or quantify Siege overhead. Do not pick a preset from unequal runs. The earlier explicit scale_d3d11 NV12 attempt returned 0x80070057 creating a texture. The BGRA passthrough timing trial had nonmonotonic DTS. Both logs are retained. The controller-assisted analyser attempt disconnected and produced no usable implementation. The separate lab/measure.py check was implemented and tested independently.
 
+## After the restart · 22 December 2026
+
+The Windows reboot is complete. Both SDK executables compiled. The release build, Clippy with warnings denied, six Rust tests, eight local Python checks, six kit tests and the 720-frame fixture passed. See `runs/post-restart.log`. GitHub main was still `fb446a0` at the start of this pass. Keep the standalone experiments separate from the demo.
+
+### Motion comparison
+
+Each row is a separate 60-second P3 MP4 on the 240 Hz synthetic counter. Acquisition limit and pre-roll are FFmpeg settings. All files had 7,200 H.264 packets, correct PTS, DTS and durations at 120/1, zero B frames, no invalid stripe IDs, no unknown IDs, no regressions and no source slot misses. Logs are under `runs/P03-20261222-<run>/`. The baseline was rechecked in `recheck.json`. Each later run includes `summary.json` and `repeat_slots.csv` with zero-based positions.
+
+| Run | Limit | Pre-roll | Unique | Repeats | Longest repeat streak |
+|---|---:|---:|---:|---:|---:|
+| 133607-400377 | 120 | 0 s | 7014 | 186 | 8 |
+| 133720-820622 | 240 | 0 s | 7197 | 3 | 2 |
+| 133919-401413 | 240 | 2 s | 7200 | 0 | 0 |
+| 134245-548452 | 240 | 2 s | 7199 | 1 | 1 |
+| 134353-155748 | 240 | 2 s | 7199 | 1 | 1 |
+
+The last two files each repeated slot 4. Raising the acquisition ceiling is the more promising change. The effect of warm-up alone is uncertain. Keep the original 120 limit available as the control. Dropping excess inputs from a 240 Hz source during rate conversion is expected. This test spends GPU work on scaling excess frames and does not measure gameplay impact or final recorder performance.
+
+### Windows acquisition and clock checks
+
+The native WGC probe accepts only the sibling counter executable, PID, HWND and window class. The capture pool signals an owner thread, which drains a bounded number of frames. The callback time is a wake signal that may cover multiple frames. Each 8-second test simulated 840 output deadlines after one second of warm-up. This offline model uses all timestamps and does not implement a bounded production queue. Repeats here count reused timestamps, not decoded images.
+
+| Run | Buffers | Applied interval | Acquired/s | Simulated repeats | p99 selected age |
+|---|---:|---:|---:|---:|---:|
+| 134118-988997 | 2 | 16 ms default | 58.88 | 427 | 18.35 ms |
+| 134131-384572 | 2 | 4.17 ms | 222.75 | 0 | 5.04 ms |
+| 134143-788482 | 2 | 8.33 ms | 113.00 | 51 | 12.01 ms |
+| 134156-190467 | 3 | 16 ms default | 58.88 | 428 | 17.63 ms |
+| 134208-590180 | 3 | 4.17 ms | 194.25 | 3 | 8.32 ms |
+| 134220-990494 | 3 | 8.33 ms | 109.75 | 81 | 10.10 ms |
+
+The three-buffer 4.17 ms run also missed one source slot. Retain two buffers with a requested 41,667 × 100 ns interval for further tests. The first raw trace at 134029-201867 exposed WGC stamps ahead of dequeue. Median signed acquire minus WGC time was approximately −7 ms. Preserve these residuals and wait until both acquisition and source time are eligible. Verify actual clock behavior across adapters and WASAPI before using it for A/V sync.
+
+### Native conversion
+
+The optional P15 path checks format support, copies valid BGRA into one owned GPU texture and requests a progressive Rec.709 studio-range 1920 × 1080 NV12 video processor blit once per occupied 120 Hz acquisition bucket. A GPU event checks batch completion. The first trial timed out. Moving completion before session teardown and polling for the returned event value allowed 960 submissions in 8 seconds at 134721-221090. The 60-second repeat at 134800-196945 completed 7,189 conversions across 7,200 acquisition buckets. Eleven buckets had no submission, exceeding the seven-miss budget. The offline timestamp model counted five repeats over 7,080 deadlines after its one-second warm-up. This is a separate measure from live conversion. No CPU readback, image quality validation, NVENC interop or per-frame GPU cost measurement is included in this path.
+
+```powershell
+.\lab\build-counter.ps1
+py -3.12 -B lab\probe.py --hz 240 --seconds 60 --preset p3 --limit 240 --warmup 2
+py -3.12 -B lab\probe.py --hz 240 --seconds 8 --wgc --interval 41667 --buffers 2
+py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 41667 --buffers 2 --convert
+```
+
 ## Before M2
 
-Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Prioritize selected-window acquisition with timestamped callbacks, frame-pool and interval comparisons, P07 clock calibration and GPU conversion diagnostics before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.
+Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate the WGC clock against WASAPI and check native conversion output levels, NVENC handoff and bounded frame selection before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.

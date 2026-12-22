@@ -1,6 +1,6 @@
 # Vesper
 
-Windows x64 clipping software. The M1 native demo and independent M0/M1 motion probe are ready for review. See [the checkpoint](CHECKPOINT.md) for results, limitations and restart instructions. The production recorder is pending.
+Windows x64 clipping software. The M1 native demo and independent M0/M1 motion probe are ready for review. See [the checkpoint](CHECKPOINT.md) for post-restart results, limitations and reproduction commands. The production recorder is pending.
 
 ## Resume locally
 

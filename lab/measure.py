@@ -1,6 +1,24 @@
 """Cross-check the exported ID stripe against successful source presents."""
 import csv
 import math
+from fractions import Fraction
+
+
+def packet_grid(probe, seconds):
+    """Check the MP4 itself before any timestamp normalization in stripe decoding."""
+    stream, = probe['streams']
+    base = Fraction(stream['time_base'])
+    packets = probe['packets']
+    if not packets or base <= 0:
+        raise ValueError('No usable packet timing')
+    errors = sum(
+        int(packet['pts']) * base != Fraction(i, 120)
+        or int(packet['dts']) != int(packet['pts'])
+        or int(packet['duration']) * base != Fraction(1, 120)
+        for i, packet in enumerate(packets)
+    )
+    return dict(stream=stream, packets=len(packets), grid_errors=errors,
+                expected_packet_count=len(packets) == seconds * 120)
 
 
 def measure(folder, seconds, hz, capture_seconds):
@@ -35,21 +53,31 @@ def measure(folder, seconds, hz, capture_seconds):
     valid = set()
     repeats = unknown = backwards = invalid = gaps = 0
     previous = None
+    streak = longest = 0
+    repeat_positions = []
     for i in range(0,len(raw),20):
         bits = [v >= 128 for v in raw[i:i+20]]
         slot = sum(1 << j for j,on in enumerate(bits[:16]) if on)
         if sum(bits[:17])%2 or bits[17] != (slot%hz == 0) or bits[18:] != [True, False]:
             invalid += 1
             previous = None
+            streak = 0
             continue
         unknown += slot not in successes
         valid.add(slot)
         if previous is not None:
+            if slot == previous:
+                repeat_positions.append(i // 20)
+                streak += 1
+                longest = max(streak, longest)
+            else:
+                streak = 0
             repeats += slot == previous
             backwards += slot < previous
             gaps += max(0,slot-previous-1)
         previous = slot
     stats.update(target_frames=capture_seconds*120, frames=len(raw)//20, distinct=len(valid),
                  repeated_neighbors=repeats, invalid=invalid, absent=unknown, regressions=backwards,
-                 skipped_source_ids=gaps)
+                 skipped_source_ids=gaps, longest_repeat_streak=longest)
+    (folder / 'repeat_slots.csv').write_text('output_slot\n' + ''.join(f'{i}\n' for i in repeat_positions))
     return stats

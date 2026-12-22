@@ -1,0 +1,156 @@
+// P07-P10 and P15. Only the lab's own window. No pixels leave the GPU.
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace cap = winrt::Windows::Graphics::Capture;
+namespace dx = winrt::Windows::Graphics::DirectX;
+#include "conversion.h"
+using Tick = long long;
+static Tick now() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+struct Signal {
+    winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    std::atomic<Tick> latest{0};
+};
+struct Sample { Tick source, signal, acquired, released; };
+
+static void verify(HWND window, DWORD pid) {
+    DWORD owner{};
+    wchar_t name[64]{};
+    if (!pid || !GetWindowThreadProcessId(window, &owner) || owner != pid ||
+        !GetClassNameW(window, name, 64) || wcscmp(name, L"VesperMotionSource") != 0)
+        throw std::runtime_error("Counter window identity lost");
+}
+
+int wmain(int argc, wchar_t** argv) try {
+    if (argc != 7 && (argc != 8 || wcscmp(argv[7], L"--convert") != 0)) return 1;
+    const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
+    const DWORD pid = wcstoul(argv[2], nullptr, 10);
+    const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
+    if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
+        (interval != 0 && interval != 41667 && interval != 83333)) return 1;
+    verify(window, pid);
+    winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
+    DWORD len = MAX_PATH;
+    if (!source || !QueryFullProcessImageNameW(source.get(), 0, exe, &len) ||
+        !GetModuleFileNameW(nullptr, self, MAX_PATH) ||
+        !std::filesystem::equivalent(exe, std::filesystem::path(self).parent_path()/L"counter.exe"))
+        throw std::runtime_error("Target must be the sibling counter.exe");
+
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    if (!cap::GraphicsCaptureSession::IsSupported()) throw std::runtime_error("WGC unavailable");
+    winrt::com_ptr<ID3D11Device> d3d;
+    winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d3d.put(), nullptr, nullptr));
+    auto device = d3d.as<IDXGIDevice>();
+    winrt::com_ptr<IDXGIAdapter> adapter;
+    winrt::check_hresult(device->GetAdapter(adapter.put()));
+    DXGI_ADAPTER_DESC desc{};
+    winrt::check_hresult(adapter->GetDesc(&desc));
+    winrt::com_ptr<::IInspectable> inspectable;
+    winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.get(), inspectable.put()));
+    auto interop = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+    cap::GraphicsCaptureItem item{nullptr};
+    verify(window, pid);
+    winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<cap::GraphicsCaptureItem>(),
+                                                 winrt::put_abi(item)));
+    const auto size = item.Size();
+    std::unique_ptr<Conversion> conversion;
+    if (argc == 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height);
+    Tick last_bucket = -1;
+    auto pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
+        inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        count, size);
+    auto session = pool.CreateCaptureSession(item);
+    session.IsCursorCaptureEnabled(false);
+    if (interval) {
+        if (!session.try_as<cap::IGraphicsCaptureSession5>())
+            throw std::runtime_error("MinUpdateInterval unavailable");
+        session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{interval});
+    }
+    const auto applied = session.try_as<cap::IGraphicsCaptureSession5>() ?
+        session.MinUpdateInterval().count() : -1LL;
+    auto signal = std::make_shared<Signal>();
+    if (!signal->event) winrt::throw_last_error();
+    auto subscription = pool.FrameArrived(winrt::auto_revoke, [signal](auto const&, auto const&) {
+        signal->latest.store(now());
+        SetEvent(signal->event.get());
+    });
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const Tick f = freq.QuadPart;
+    std::vector<Sample> samples;
+    const size_t capacity = (seconds + 1) * 1000;
+    samples.reserve(capacity);
+    verify(window, pid);
+    session.StartCapture();
+    const Tick start = now(), end = start + seconds*f;
+    HANDLE events[]{source.get(), signal->event.get()};
+    while (now() < end) {
+        const DWORD result = WaitForMultipleObjects(2, events, FALSE, 100);
+        if (result == WAIT_TIMEOUT) continue;
+        if (result != WAIT_OBJECT_0+1) throw std::runtime_error("Counter stopped or wait failed");
+        const auto notified = signal->latest.load();
+        verify(window, pid);
+        for (int i=0; i<count; ++i) {
+            auto frame = pool.TryGetNextFrame();
+            if (!frame) break;
+            const auto acquired = now();
+            const auto stamp = frame.SystemRelativeTime().count();
+            const auto content = frame.ContentSize();
+            if (content.Width != size.Width || content.Height != size.Height)
+                throw std::runtime_error("Source resized");
+            // A load probe only. Submit at most once per acquisition bucket.
+            const Tick bucket = ((acquired - start + 1)*120 - 1)/f;
+            if (conversion && acquired < end && bucket > last_bucket) {
+                conversion->submit(frame);
+                last_bucket = bucket;
+            }
+            frame.Close();
+            const auto released = now();
+            if (samples.size() == capacity) throw std::runtime_error("Trace full");
+            if (acquired < end) samples.push_back({stamp, notified, acquired, released});
+        }
+    }
+    subscription.revoke();
+    const unsigned converted = conversion ? conversion->finish() : 0;
+    session.Close();
+    pool.Close();
+    if (samples.empty()) throw std::runtime_error("No frames");
+    FILE* out = nullptr;
+    if (_wfopen_s(&out, argv[6], L"wx")) throw std::runtime_error("Trace exists or cannot be opened");
+    fprintf(out, "system_100ns,signal_qpc,acquired_qpc,released_qpc\n");
+    for (auto row : samples)
+        fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
+    if (fclose(out)) return 3;
+    printf("{\"pid\":%lu,\"hwnd\":%llu,\"frequency\":%lld,\"start\":%lld,\"end\":%lld,"
+           "\"buffers\":%d,\"requested_100ns\":%d,\"applied_100ns\":%lld,"
+           "\"luid\":\"%lx:%lx\",\"width\":%d,\"height\":%d,\"converted\":%u}\n",
+           pid, reinterpret_cast<unsigned long long>(window), f, start, end, count, interval, applied,
+           desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, size.Width, size.Height, converted);
+    return 0;
+} catch (const winrt::hresult_error& e) {
+    fwprintf(stderr, L"WGC 0x%08x: %ls\n", unsigned(e.code().value), e.message().c_str());
+    return 2;
+} catch (const std::exception& e) {
+    fprintf(stderr, "%s\n", e.what());
+    return 2;
+}

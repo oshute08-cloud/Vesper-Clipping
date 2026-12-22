@@ -6,12 +6,23 @@ import json
 from pathlib import Path
 import re
 import subprocess as sp
-from measure import measure
+from measure import measure, packet_grid
+from timing import analyse_wgc
 import time
 
 root = Path(__file__).resolve().parents[1]
 ff = root / '.tools' / 'ffmpeg.exe'
 counter = root / 'target' / 'release' / 'counter.exe'
+
+
+def capture_graph(hwnd, limit, nv12, duplicate):
+    if hwnd <= 0 or limit not in (120, 240):
+        raise ValueError('Invalid source or acquisition limit')
+    source = (f'gfxcapture=hwnd={hwnd}:capture_cursor=0:max_framerate={limit}:'
+              f'dup_frames={int(duplicate)}')
+    if nv12:
+        return source + ',scale_d3d11=width=1920:height=1080:format=nv12'
+    return source + ':width=1920:height=1080:resize_mode=scale'
 
 
 def run(args):
@@ -21,7 +32,7 @@ def run(args):
     trace = folder / 'trace.csv'
     clip = folder / 'motion.mp4'
     ids = folder / 'ids.bin'
-    duration = args.seconds + (4 if args.preset else 0)
+    duration = args.seconds + (4 + args.warmup if args.preset or args.wgc else 0)
     with sp.Popen([counter, str(args.hz), str(duration), trace], stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW, text=True) as src:
         info = []
@@ -34,17 +45,25 @@ def run(args):
         if not info or not info[-1].startswith('hwnd='):
             raise RuntimeError('Counter did not initialise')
         hwnd = int(re.match(r'hwnd=(\d+)', info[-1])[1])
-        if args.preset:
+        if args.preset or args.wgc:
             time.sleep(1)
             owner = ctypes.c_ulong()
             ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(owner))
             if not hwnd or owner.value != src.pid or src.poll() is not None:
                 raise RuntimeError('Counter window identity lost')
-            graph = (f'gfxcapture=hwnd={hwnd}:capture_cursor=0:max_framerate=120:dup_frames=1,'
-                     'scale_d3d11=width=1920:height=1080:format=nv12' if args.nv12 else
-                     f'gfxcapture=hwnd={hwnd}:capture_cursor=0:max_framerate=120:dup_frames=1:'
-                     'width=1920:height=1080:resize_mode=scale')
-            cmd = [ff, '-nostdin', '-hide_banner', '-n', '-benchmark', '-filter_complex', graph,
+        if args.wgc:
+            command = [counter.with_name('wgc.exe'), str(hwnd), str(src.pid), str(args.seconds),
+                       str(args.buffers), str(args.interval), folder / 'wgc.csv']
+            if args.convert:
+                command.append('--convert')
+            meta = json.loads(sp.check_output(command, timeout=duration + 5))
+            (folder / 'session.json').write_text(json.dumps(meta, indent=2))
+            if f"luid={meta['luid']}\n" not in ''.join(info):
+                raise RuntimeError('Capture and source adapters differ')
+        if args.preset:
+            graph = capture_graph(hwnd, args.limit, args.nv12, args.duplicate)
+            seek = ['-ss', str(args.warmup)] if args.warmup else []
+            cmd = [ff, '-nostdin', '-hide_banner', '-n', '-benchmark', '-filter_complex', graph, *seek,
                    '-an', '-t', str(args.seconds), '-r', '120', '-fps_mode', 'cfr', '-c:v', 'h264_nvenc',
                    '-preset', args.preset, '-tune', 'll', '-multipass', 'disabled', '-g', '120',
                    '-bf', '0', '-rc-lookahead', '0', '-rc', 'cbr', '-b:v', '40M', clip]
@@ -74,6 +93,16 @@ def run(args):
                 'crop=1920:64:0:508,scale=20:1:flags=neighbor,format=gray,settb=1/120,setpts=N',
                 '-fps_mode', 'passthrough', '-f', 'rawvideo', ids], check=True, timeout=90)
     report = measure(folder, duration, args.hz, args.seconds if args.preset else 0)
+    report['options'] = vars(args)
+    if args.wgc:
+        report['wgc'] = analyse_wgc(folder / 'wgc.csv', meta)
+    if args.preset:
+        probe = [ff.with_name('ffprobe.exe'), '-v', 'error', '-select_streams', 'v:0',
+                 '-show_entries', 'stream=time_base,width,height,codec_name,has_b_frames:packet=pts,dts,duration',
+                 '-of', 'json', clip]
+        packets = sp.check_output(probe, timeout=30)
+        (folder / 'packets.json').write_bytes(packets)
+        report['media'] = packet_grid(json.loads(packets), args.seconds)
     (folder / 'summary.json').write_text(json.dumps(report, indent=2))
     print(report)
 
@@ -82,6 +111,25 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--hz', type=int, choices=[120, 240], default=120)
     parser.add_argument('--seconds', type=int, choices=range(1, 121), default=60, metavar='1..120')
-    parser.add_argument('--preset', choices=['p1', 'p3', 'p5'])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--preset', choices=['p1', 'p3', 'p5'])
+    mode.add_argument('--wgc', action='store_true', help='native acquisition trace without encoding')
+    parser.add_argument('--interval', type=int, choices=[0, 41667, 83333], default=0,
+                        help='WGC only, 100 ns units. Zero leaves the OS default.')
+    parser.add_argument('--buffers', type=int, choices=[2, 3], default=2)
+    parser.add_argument('--convert', action='store_true', help='WGC GPU copy and NV12 blit test')
     parser.add_argument('--nv12', action='store_true')
-    run(parser.parse_args())
+    parser.add_argument('--warmup', type=int, choices=range(0, 6), default=0,
+                        help='seconds to acquire before the start of the full output interval')
+    parser.add_argument('--limit', type=int, choices=[120, 240], default=120,
+                        help='gfxcapture acquisition ceiling, independent of the 120 fps output')
+    parser.add_argument('--duplicate', action=argparse.BooleanOptionalAction, default=True,
+                        help='allow gfxcapture to repeat a frame before FFmpeg CFR pacing')
+    options = parser.parse_args()
+    if options.wgc and options.seconds < 2:
+        parser.error('WGC requires at least 2 seconds including one second of warm-up')
+    if not options.wgc and (options.interval or options.buffers != 2 or options.convert):
+        parser.error('--interval, --buffers and --convert are native WGC settings')
+    if not options.preset and (options.warmup or options.nv12 or options.limit != 120 or not options.duplicate):
+        parser.error('Encoder options require --preset')
+    run(options)
