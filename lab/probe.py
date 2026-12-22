@@ -1,6 +1,7 @@
 """Run against our own synthetic window only. No audio or display capture."""
 import argparse
 import ctypes
+from contextlib import nullcontext
 import datetime
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ from timing import analyse_wgc
 from selection import analyse_selection
 from levels import analyse_stripes
 from geometry import analyse_geometry
+from calibration import analyse_clock
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -41,7 +43,11 @@ def run(args):
         source_cmd.extend(['--geometry', str(args.geometry)])
     elif args.inspect:
         source_cmd.append('--levels')
-    with sp.Popen(source_cmd, stdout=sp.PIPE,
+    clock = nullcontext()
+    if args.silent_clock:
+        clock = sp.Popen([counter.with_name('silent-clock.exe'), str(duration), folder / 'clock.csv'],
+                         stdout=sp.PIPE, creationflags=sp.CREATE_NO_WINDOW)
+    with clock as audio, sp.Popen(source_cmd, stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW, text=True) as src:
         info = []
         for line in src.stdout:
@@ -100,6 +106,12 @@ def run(args):
                         raise RuntimeError(f'Encoder failed. See {folder / "encode.log"}')
         if src.wait(timeout=duration+5):
             raise RuntimeError('Source incomplete. Inspect trace.')
+        if audio:
+            raw, _ = audio.communicate(timeout=5)
+            if audio.returncode:
+                raise RuntimeError('Silent render clock probe failed')
+            clock_meta = json.loads(raw)
+            (folder / 'clock.json').write_bytes(raw)
     if args.preset:
         sp.run([ff, '-nostdin', '-v', 'error', '-n', '-i', clip, '-vf',
                 'crop=1920:64:0:508,scale=20:1:flags=neighbor,format=gray,settb=1/120,setpts=N',
@@ -108,6 +120,8 @@ def run(args):
     report['options'] = vars(args)
     if args.wgc:
         report['wgc'] = analyse_wgc(folder / 'wgc.csv', meta)
+    if args.silent_clock:
+        report['render_clock'] = analyse_clock(folder / 'clock.csv', clock_meta, meta)
     if args.paced:
         report['selection'] = analyse_selection(folder, meta)
     if args.inspect:
@@ -134,6 +148,8 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--preset', choices=['p1', 'p3', 'p5'])
     mode.add_argument('--wgc', action='store_true', help='native acquisition trace without encoding')
+    parser.add_argument('--silent-clock', action='store_true',
+                        help='compare WGC and shared WASAPI render clocks with silent output only')
     parser.add_argument('--interval', type=int, choices=[0, 30000, 41667, 83333], default=0,
                         help='WGC only, 100 ns units. Zero leaves the OS default.')
     parser.add_argument('--buffers', type=int, choices=[2, 3], default=2)
@@ -152,6 +168,8 @@ if __name__ == '__main__':
     parser.add_argument('--duplicate', action=argparse.BooleanOptionalAction, default=True,
                         help='allow gfxcapture to repeat a frame before FFmpeg CFR pacing')
     options = parser.parse_args()
+    if options.silent_clock and not options.wgc:
+        parser.error('--silent-clock requires --wgc')
     if options.geometry and not options.inspect:
         parser.error('--geometry requires --wgc --paced --inspect')
     if options.inspect and not options.paced:

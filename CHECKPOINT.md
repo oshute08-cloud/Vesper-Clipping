@@ -16,12 +16,12 @@ The Rust egui/Glow shell is a provisional renderer. The five tabs use synthetic 
 
 ## Evidence
 
-Local logs and screenshots stay out of Git. See `runs/machine.json`, `runs/verified.log`, `runs/bench.log`, and `runs/M1-20261222-141252/`. To regenerate screenshots, set VESPER_REVIEW_DIR to a fresh empty directory before launching the demo. Clear the variable afterwards. The app captures its own render target and exits.
+Local logs and screenshots stay out of Git. See `runs/machine.json`, `runs/review-verify.log`, `runs/bench.log`, and `runs/M1-20261222-141252/`. To regenerate screenshots, set VESPER_REVIEW_DIR to a fresh empty directory before launching the demo. Clear the variable afterwards. The app captures its own render target and exits.
 
 - Git 2.56.1.windows.2, Rust MSVC 1.100.1, rustfmt, Clippy, Windows SDK 10.0.26100.0, Python 3.12.10, FFmpeg/ffprobe 2d91dece3c, PresentMon 2.6.1, WPR, WPA and xperf were found. Both Rust and D3D11 test executables linked and ran. The Visual Studio install supplied the performance tools.
 - Windows 11 26H2 build 26300.10251, Ryzen 7 5800X3D, RTX 4070 SUPER 610.88, Ultimate Performance, 2560 × 1440 at 240 Hz, DXGI color space 0, 10 bits, HDR10 inactive. Saved Siege configuration showed 239.97 Hz, 2560 × 1440, VSync 0 and FPSLimit 0. Game build, actual presentation mode, VRR, HAGS, thermal stability and paired off/off noise remain unverified.
 - FilmCraft 0.9.0, Video2X Qt6 and 120FPS method present. No preset changes or personal media tests. Editor compatibility and blur workflow still open.
-- Eight Rust tests, Clippy with warnings denied, release build, 15 probe-analysis tests and six kit tests passed. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. Earlier P05 and P06 results remain in the README.
+- Eight Rust tests, Clippy with warnings denied, release build, 23 probe-analysis tests and six kit tests passed. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. Earlier P05 and P06 results remain in the README.
 - Tested the UI with injected egui keyboard and pointer events at logical sizes corresponding to 1080p and 1440p at 100/125/150%. Native minimize/restore, close-to-tray and the restore callback worked. A posted mouse click timed out. Windows UI Automation successfully invoked Settings and Quit on the same test process. Physical multi-monitor DPI changes, manual keyboard-only navigation and longer lifecycle checks remain open.
 
 ## P23 window lifetime
@@ -148,6 +148,14 @@ foreach ($width in 2560,1920,2293) {
 }
 ```
 
+## P07 silent playback clock
+
+Run `py -3.12 -B lab\probe.py --hz 240 --seconds 30 --wgc --interval 30000 --buffers 2 --paced --silent-clock` after building the probes. This flag opens a nonpersistent shared output stream with silent buffers. No input or loopback is opened. The report compares WASAPI IAudioClock positions against QPC over the same interval as WGC. Position frequency, mix rate and QPC frequency have distinct units.
+
+At `runs/P03-20261222-141754-295888`, the device reported 3,072,000 position units/s, 384,000 Hz mix rate and 10 MHz QPC. There were 1,990 valid samples over 30.975 s with no empty buffers, repeated positions or low-accuracy returns. The fitted slope was +10.92 ppm, with a final offset of +0.302 ms relative to the first sample and a largest step of 0.187 ms. Median return minus audio stamp was +0.0007 ms. Median WGC acquisition minus stamp was −7.335 ms. Preserve those separate observations. Do not hardcode a correction.
+
+The simultaneous run submitted all 3,600 conversions. The p99 selection age was 8.478 ms, above the stretch goal. A silent output clock cannot establish capture packet alignment, lip sync, long-term drift or device recovery.
+
 ## Before M2
 
-Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Compare the WGC clock with WASAPI, measure GPU costs and test the native NVENC handoff with bounded slots before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.
+Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate capture packet timing with a controlled audio fixture, measure GPU costs and test the native NVENC handoff with bounded slots before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.
