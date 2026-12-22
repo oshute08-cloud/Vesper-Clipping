@@ -15,7 +15,7 @@ public static class VesperWindowCheck {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls,string name);
 }
 '@
-$exe=(Resolve-Path "$PSScriptRoot\..\target\release\vesper-ui.exe").Path
+$exe=(Resolve-Path "$PSScriptRoot\..\target\release\Vesper.exe").Path
 if($env:VESPER_REVIEW_DIR){throw 'Clear VESPER_REVIEW_DIR before running this test'}
 New-Item -ItemType Directory -Force "$PSScriptRoot\..\runs" | Out-Null
 $root=Start-Process -FilePath $exe -ArgumentList '--measure-draws' -PassThru -WindowStyle Hidden
@@ -23,7 +23,7 @@ function Get-VesperCheckWindow {
     for($j=0;$j -lt 50;$j++){
         $root.Refresh()
         if($root.HasExited){throw 'Test launcher exited early'}
-        $kid=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($root.Id) AND Name='vesper-ui.exe'" | Select-Object -First 1
+        $kid=Get-CimInstance Win32_Process -Filter "ParentProcessId=$($root.Id) AND Name='Vesper.exe'" | Select-Object -First 1
         if($kid){
             $child=Get-Process -Id $kid.ProcessId
             # Window creation can expose a temporary OpenGL bootstrap HWND.
@@ -46,7 +46,7 @@ function Measure-VesperPhase([string]$Name){
     Start-Sleep -Seconds $Seconds
     $after=Get-Process -Id $ids
     $delta=if($ids.Count -gt 1){[VesperWindowCheck]::GetPropW($handle,'VesperDemoDraws').ToInt64()-$draws}else{0}
-    $ws=Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "Name LIKE 'vesper-ui%'" | Where-Object {$_.IDProcess -in $ids}
+    $ws=Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "Name LIKE 'Vesper%'" | Where-Object {$_.IDProcess -in $ids}
     [pscustomobject]@{
         Phase=$Name
         Processes=$ids.Count
@@ -105,6 +105,13 @@ Invoke-VesperReviewButton 'Settings'
 Invoke-VesperReviewButton 'On'
 Invoke-VesperReviewButton 'Off' -CheckOnly
 Invoke-VesperReviewButton 'Return'
+foreach($tab in 'Home','Library','Studio','Live','Capture'){
+    $initial=[VesperWindowCheck]::GetPropW($handle,'VesperDemoDraws').ToInt64()
+    Invoke-VesperReviewButton $tab
+    $draws=[VesperWindowCheck]::GetPropW($handle,'VesperDemoDraws').ToInt64()-$initial
+    Write-Host "$tab transition drew $draws app frames"
+}
+Invoke-VesperReviewButton ('144 fps     '+[char]0x203A) -CheckOnly
 $results+=Measure-VesperPhase 'Static'
 Invoke-VesperReviewButton 'Settings'
 Invoke-VesperReviewButton 'Quit demo'

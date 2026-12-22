@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
-mod art;
+mod mark;
+mod motion;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -46,28 +47,61 @@ fn panel(ui: &Ui, r: Rect) {
         StrokeKind::Inside,
     );
 }
-fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
-    let bg = if lit {
-        Color32::from_gray(73)
-    } else {
-        Color32::from_gray(40)
-    };
-    let label = s.into();
+fn media_slot(ui: &Ui, r: Rect) {
+    ui.painter().rect(
+        r,
+        16,
+        Color32::from_gray(18),
+        Stroke::new(1_f32, Color32::from_gray(43)),
+        StrokeKind::Inside,
+    );
+}
+fn interaction(ui: &Ui, r: Rect, label: &str) -> Response {
+    let id = ui.id().with((r.min.x as i32, r.min.y as i32));
     let response = ui
-        .push_id((r.min.x as i32, r.min.y as i32), |ui| {
-            ui.put(
-                r,
-                Button::new(RichText::new(label).size(18.).color(WHITE))
-                    .corner_radius((r.height() * 0.35) as u8)
-                    .fill(bg)
-                    .stroke(Stroke::new(1_f32, if lit { MUTED } else { LINE })),
-            )
-        })
-        .inner;
-    if response.has_focus() || response.hovered() {
-        ui.painter()
-            .rect_stroke(r, 12, Stroke::new(1.5_f32, WHITE), StrokeKind::Inside);
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    response
+}
+fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
+    let duration = ui.style().animation_time;
+    if duration == 0. {
+        return u8::from(on) as f32;
     }
+    ui.ctx()
+        .animate_bool_with_time_and_easing(id, on, duration, emath::easing::quadratic_in_out)
+}
+fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
+    let label = s.into();
+    let response = interaction(ui, r, &label);
+    let active = tween(ui, response.id.with("on"), lit);
+    let hover = tween(ui, response.id.with("hover"), response.hovered());
+    let pressed = tween(
+        ui,
+        response.id.with("down"),
+        response.is_pointer_button_down_on(),
+    );
+    let gray = |v: f32| Color32::from_gray(v.round() as u8);
+    let stroke = if response.has_focus() {
+        Stroke::new(1.5_f32, WHITE)
+    } else {
+        Stroke::new(1_f32, gray(59. + 95. * active + 43. * hover))
+    };
+    ui.painter().rect(
+        r.shrink(1.4 * pressed),
+        (r.height() * 0.35) as u8,
+        gray(38. + 32. * active + 13. * hover - 9. * pressed),
+        stroke,
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(18.),
+        WHITE,
+    );
     response.clicked()
 }
 fn row(ui: &mut Ui, x: f32, y: f32, label: &str, value: impl Into<String>) -> bool {
@@ -105,6 +139,8 @@ fn clock(seconds: f32) -> String {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct App {
     demo: Demo,
+    #[serde(skip)]
+    motion: motion::Motion,
     tab: usize,
     selected: usize,
     draft: Option<Draft>,
@@ -112,8 +148,6 @@ struct App {
     #[serde(skip, default = "Instant::now")]
     start: Instant,
     notice: String,
-    #[serde(skip)]
-    stills: Vec<TextureHandle>,
     favorite_only: bool,
     query: String,
     live_tracks: [bool; 3],
@@ -152,18 +186,19 @@ impl App {
         }
         ctx.set_fonts(fonts);
         ctx.set_visuals(Visuals::dark());
+        ctx.style_mut(|s| s.animation_time = if motion::enabled() { 0.105 } else { 0. });
         let mut demo = Demo::default();
         demo.target(Source::Siege, true, Duration::ZERO);
         let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
         Self {
             demo,
+            motion: motion::Motion::default(),
             tab: 0,
             selected: 0,
             draft: None,
             settings: false,
             start: Instant::now(),
             notice: String::new(),
-            stills: (0..5).map(|i| art::still(ctx, i)).collect(),
             favorite_only: false,
             query: String::new(),
             live_tracks: [true; 3],
@@ -186,9 +221,7 @@ impl App {
         let mut view = if data.is_empty() {
             self
         } else {
-            let mut saved: Self = serde_json::from_slice(data)?;
-            saved.stills = self.stills;
-            saved
+            serde_json::from_slice(data)?
         };
         view.start = Instant::now() - elapsed;
         Ok(view)
@@ -246,36 +279,60 @@ impl App {
             _ => 15,
         };
     }
-    fn picture(&self, ui: &Ui, r: Rect, art: usize) {
-        let height = (16. / 9. / r.aspect_ratio()).min(1.);
-        let width = (r.aspect_ratio() * 9. / 16.).min(1.);
-        Image::new(&self.stills[art])
-            .uv(Rect::from_center_size(pos2(0.5, 0.5), vec2(width, height)))
-            .corner_radius(15)
-            .paint_at(ui, r);
-    }
-    fn header(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui, now: f64) {
         let p = ui.painter();
-        for pts in [
-            [(30., 15.), (60., 31.), (53., 63.)],
-            [(64., 30.), (85., 15.), (56., 63.)],
-        ] {
+        for pts in mark::FACETS {
             p.add(Shape::convex_polygon(
-                pts.map(|(x, y)| pos2(x, y)).to_vec(),
+                pts.map(|(x, y)| pos2(x + 25., y + 6.)).to_vec(),
                 WHITE,
                 Stroke::NONE,
             ));
         }
-        text(ui, 106., 40., "DEMO", 16., MUTED);
-        ui.painter()
-            .rect_filled(rect(374., 12., 652., 56.), 28, Color32::from_gray(24));
+        text(ui, 98., 38., "Vesper", 24., WHITE);
+        text(ui, 187., 41., "DEMO", 13., MUTED);
+        ui.painter().rect(
+            rect(374., 12., 652., 56.),
+            28,
+            Color32::from_gray(23),
+            Stroke::new(1_f32, Color32::from_gray(43)),
+            StrokeKind::Inside,
+        );
+        let tab_rect = |i: f32| rect(382. + 129. * i, 18., 120., 44.);
+        let indicator = if self.review.is_some()
+            || ui.style().animation_time == 0.
+            || !self.motion.initialized()
+        {
+            self.tab as f32
+        } else {
+            self.motion.indicator(now)
+        };
+        let alpha = tween(ui, ui.id().with("selection"), !self.settings);
+        ui.painter().rect(
+            tab_rect(indicator),
+            22,
+            Color32::from_gray(64).gamma_multiply(alpha),
+            Stroke::new(1_f32, Color32::from_gray(117).gamma_multiply(alpha)),
+            StrokeKind::Inside,
+        );
         for (i, label) in TABS.iter().enumerate() {
-            if button(
-                ui,
-                rect(382. + 129. * i as f32, 18., 120., 44.),
+            let r = tab_rect(i as f32);
+            let res = interaction(ui, r, label);
+            let hover = tween(ui, res.id.with("hover"), res.hovered());
+            let selected = (1. - (indicator - i as f32).abs()).max(0.) * alpha;
+            ui.painter()
+                .rect_filled(r, 22, Color32::from_white_alpha((16. * hover) as u8));
+            if res.has_focus() {
+                ui.painter()
+                    .rect_stroke(r, 22, Stroke::new(1.5_f32, WHITE), StrokeKind::Inside);
+            }
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
                 *label,
-                self.tab == i && !self.settings,
-            ) {
+                FontId::proportional(18.),
+                Color32::from_gray((185. + 62. * hover.max(selected)) as u8),
+            );
+            if res.clicked() {
                 self.go(i);
             }
         }
@@ -333,32 +390,33 @@ impl App {
     }
     fn home(&mut self, ui: &mut Ui) {
         let r = rect(24., 86., 872., 460.);
-        let latest = &self.demo.clips[0];
-        self.picture(ui, r, latest.art);
-        camera(ui, r, latest.scene, true);
-        ui.painter().rect_filled(
-            rect(45., 106., 123., 39.),
-            19,
-            Color32::from_black_alpha(175),
-        );
-        text(ui, 66., 125., "Latest clip", 18., WHITE);
-        text(ui, 55., 474., &latest.title, 30., WHITE);
-        text(
-            ui,
-            55.,
-            511.,
-            format!("Rainbow Six Siege    ·    {}", clock(latest.seconds)),
-            18.,
-            MUTED,
-        );
-        if button(ui, rect(670., 475., 198., 46.), "Open in Studio   ↗", false) {
-            self.selected = 0;
-            self.go(3)
-        }
-        if button(ui, rect(425., 279., 70., 64.), "▶", false) {
-            self.selected = 0;
-            self.go(3);
-            self.playing = true
+        media_slot(ui, r);
+        if let Some(latest) = self.demo.clips.first() {
+            camera(ui, r, latest.scene, true);
+            ui.painter().rect_filled(
+                rect(45., 106., 123., 39.),
+                19,
+                Color32::from_black_alpha(175),
+            );
+            text(ui, 66., 125., "Latest clip", 18., WHITE);
+            text(ui, 55., 474., &latest.title, 30., WHITE);
+            text(
+                ui,
+                55.,
+                511.,
+                format!("Rainbow Six Siege    ·    {}", clock(latest.seconds)),
+                18.,
+                MUTED,
+            );
+            if button(ui, rect(670., 475., 198., 46.), "Open in Studio   ↗", false) {
+                self.selected = 0;
+                self.go(3)
+            }
+            if button(ui, rect(425., 279., 70., 64.), "▶", false) {
+                self.selected = 0;
+                self.go(3);
+                self.playing = true
+            }
         }
         panel(ui, rect(916., 86., 460., 460.));
         text(ui, 944., 128., "Instant replay", 28., WHITE);
@@ -436,19 +494,27 @@ impl App {
         if button(ui, rect(1186., 566., 188., 42.), "View library   →", false) {
             self.go(1)
         }
-        for i in 1..self.demo.clips.len().min(5) {
+        for i in 1..5 {
             self.tile(ui, i, rect(24. + (i - 1) as f32 * 342., 626., 326., 125.));
         }
     }
     fn tile(&mut self, ui: &mut Ui, i: usize, r: Rect) {
-        let c = &self.demo.clips[i];
-        self.picture(ui, r, c.art);
-        let response = ui.interact(r, ui.id().with(("clip", c.id)), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &c.title));
-        if response.hovered() || response.has_focus() {
-            ui.painter()
-                .rect_stroke(r, 15, Stroke::new(2_f32, WHITE), StrokeKind::Inside);
-        }
+        media_slot(ui, r);
+        let Some(c) = self.demo.clips.get(i) else {
+            return;
+        };
+        let response = interaction(ui, r, &c.title);
+        let glow = tween(
+            ui,
+            response.id.with("tile"),
+            response.hovered() || response.has_focus(),
+        );
+        ui.painter().rect_stroke(
+            r,
+            16,
+            Stroke::new(1.5_f32, WHITE.gamma_multiply(glow)),
+            StrokeKind::Inside,
+        );
         text(ui, r.left() + 4., r.bottom() + 21., &c.title, 19., WHITE);
         right(
             ui,
@@ -496,7 +562,7 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect();
-        if ids.is_empty() {
+        if ids.is_empty() && (self.favorite_only || !self.query.is_empty()) {
             text(
                 ui,
                 30.,
@@ -513,17 +579,18 @@ impl App {
         {
             self.page += 1;
         }
-        for (j, &i) in ids.iter().skip(self.page * 6).take(6).enumerate() {
-            self.tile(
-                ui,
-                i,
-                rect(
-                    25. + (j % 3) as f32 * 456.,
-                    171. + (j / 3) as f32 * 308.,
-                    438.,
-                    242.,
-                ),
+        for j in 0..6 {
+            let slot = rect(
+                25. + (j % 3) as f32 * 456.,
+                171. + (j / 3) as f32 * 308.,
+                438.,
+                242.,
             );
+            if let Some(&i) = ids.get(self.page * 6 + j) {
+                self.tile(ui, i, slot);
+            } else if !self.favorite_only && self.query.is_empty() {
+                media_slot(ui, slot);
+            }
         }
     }
     fn preview(&mut self, ui: &mut Ui, output: Output) {
@@ -533,8 +600,8 @@ impl App {
             self.source()
         }
         let r = rect(38., 157., 844., 409.);
+        media_slot(ui, r);
         if self.demo.source == Source::Siege {
-            self.picture(ui, r, 0);
             camera(ui, r, self.demo.scene(output), self.demo.camera_connected);
         } else {
             text(
@@ -754,12 +821,26 @@ impl App {
     }
     fn studio(&mut self, ui: &mut Ui) {
         let i = self.selected;
-        let c = &self.demo.clips[i];
         let r = rect(24., 86., 872., 489.);
-        self.picture(ui, r, c.art);
-        camera(ui, r, c.scene, true);
-        let c = &mut self.demo.clips[i];
+        media_slot(ui, r);
         panel(ui, rect(24., 594., 872., 186.));
+        panel(ui, rect(916., 86., 460., 694.));
+        text(ui, 944., 130., "Studio", 28., WHITE);
+        let Some(c) = self.demo.clips.get_mut(i) else {
+            text(
+                ui,
+                944.,
+                199.,
+                "Save a clip with F8 to start editing.",
+                19.,
+                MUTED,
+            );
+            if button(ui, rect(944., 235., 403., 48.), "Open Library", false) {
+                self.go(1)
+            }
+            return;
+        };
+        camera(ui, r, c.scene, true);
         text(ui, 50., 634., &c.title, 25., WHITE);
         right(
             ui,
@@ -785,8 +866,6 @@ impl App {
             rect(203., 681., 650., 52.),
             Slider::new(&mut c.cursor, 0.0..=c.seconds).show_value(false),
         );
-        panel(ui, rect(916., 86., 460., 694.));
-        text(ui, 944., 130., "Studio", 28., WHITE);
         if button(
             ui,
             rect(1160., 110., 188., 43.),
@@ -951,7 +1030,7 @@ impl App {
             }
         }
         let r = rect(25., 89., 1024., 576.);
-        self.picture(ui, r, 0);
+        media_slot(ui, r);
         ui.painter().rect_stroke(
             r.shrink(27.),
             3,
@@ -1118,11 +1197,13 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ctx: &Context) {
         let now = Instant::now();
-        if self.playing && self.tab == 3 {
-            let clip = &mut self.demo.clips[self.selected];
+        if self.playing
+            && self.tab == 3
+            && let Some(clip) = self.demo.clips.get_mut(self.selected)
+        {
             clip.cursor = (clip.cursor + (now - self.last).as_secs_f32()).min(clip.seconds);
             self.playing = clip.cursor < clip.seconds;
-            ctx.request_repaint_after(Duration::from_millis(33));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.last = now;
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -1175,13 +1256,34 @@ impl App {
                 let design = rect(0., 0., 1400., 860.);
                 let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
                 shell.set_clip_rect(design);
-                let ui = &mut shell;
+                let time = ctx.input(|i| i.time);
+                let animated = self.review.is_none() && shell.style().animation_time > 0.;
+                let editing = self.draft.is_some();
+                if !editing {
+                    self.header(&mut shell, time);
+                }
+                let page = if editing {
+                    motion::Page::Editor
+                } else if self.settings {
+                    motion::Page::Settings
+                } else {
+                    motion::Page::Tab(self.tab)
+                };
+                let body = LayerId::new(Order::Middle, Id::new("page"));
+                ctx.set_transform_layer(body, emath::TSTransform::new(offset, scale));
+                let mut content = shell.new_child(
+                    UiBuilder::new()
+                        .id_salt(("body", self.tab, self.settings, editing))
+                        .layer_id(body)
+                        .max_rect(design),
+                );
+                content.set_clip_rect(design);
+                self.motion
+                    .begin(&mut content, page, self.tab, time, animated);
+                let ui = &mut content;
                 if let Some(d) = self.draft {
                     self.editor(ui, d);
-                    return;
-                }
-                self.header(ui);
-                if self.settings {
+                } else if self.settings {
                     self.preferences(ui)
                 } else {
                     match self.tab {
@@ -1192,7 +1294,12 @@ impl App {
                         _ => self.live(ui),
                     }
                 }
-                self.footer(ui);
+                if animated {
+                    self.motion.remember(ui, time);
+                }
+                if !editing {
+                    self.footer(&mut shell);
+                }
             });
     }
 }
@@ -1207,6 +1314,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_icon(IconData {
+                rgba: include_bytes!(concat!(env!("OUT_DIR"), "/vesper.rgba")).to_vec(),
+                width: 128,
+                height: 128,
+            })
             .with_inner_size([1400., 860.])
             .with_min_inner_size([960., 590.]),
         ..Default::default()

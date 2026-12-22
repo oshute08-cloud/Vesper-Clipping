@@ -7,22 +7,30 @@ Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`
 ```powershell
 .\vesper.ps1 doctor
 .\vesper.ps1 verify
-.\target\release\vesper-ui.exe
+.\target\release\Vesper.exe
 ```
 
 Open Home, cycle the buffer length and check the payload estimate. Siege is preselected. The game control cycles through lost, waiting and Siege. Ctrl+1 through Ctrl+5 switch pages. On Live, edit overlays, add and move the demo camera, press Escape, then repeat and Apply. Compare Capture. With the window focused, press F8 twice and open the newest Library tile. In Studio, mute Mic and queue a sample. The requested three seconds are capped at the clip duration. Minimise and restore. Close unloads the UI. Click the notification icon to restore or right-click to confirm Quit. Quit from Settings before rebuilding.
 
-The Rust egui/Glow shell is a provisional renderer. The five tabs use synthetic mountain stills, simulated meters, a playhead and in-memory clip and job state. No stream, camera, mic, game or file recording starts. Settings includes low-space and missing-camera simulations. The Windows tray owner keeps the session in memory across UI launches. Global hotkeys, single-instance coordination, real media, durable state, output leases, history preservation on source switches and Follow Focus remain future work. The current demo clears history on source loss. No implicit desktop fallback.
+The Rust egui/Glow shell is a provisional renderer. The five tabs start with blank media areas. Press F8 to create in-memory demo clips and then open one in Studio. Playback uses a simulated playhead. No stream, camera, mic, game or file recording starts. Settings includes low-space and missing-camera simulations. The Windows tray owner keeps the session in memory across UI launches. Global hotkeys, single-instance coordination, real media, durable state, output leases, history preservation on source switches and Follow Focus remain future work. The current demo clears history on source loss. No implicit desktop fallback.
 
 ## Evidence
 
-Local logs and screenshots stay out of Git. See `runs/machine.json`, `runs/review-verify.log`, `runs/bench.log`, and `runs/M1-20261222-141252/`. To regenerate screenshots, set VESPER_REVIEW_DIR to a fresh empty directory before launching the demo. Clear the variable afterwards. The app captures its own render target and exits.
+Local logs and screenshots stay out of Git. See `runs/machine.json`, `runs/visual-verify.log`, `runs/bench.log`, and `runs/M1-20261222-142935/`. To regenerate screenshots, set VESPER_REVIEW_DIR to a fresh empty directory before launching the demo. Clear the variable afterwards. The app captures its own render target and exits.
 
 - Git 2.56.1.windows.2, Rust MSVC 1.100.1, rustfmt, Clippy, Windows SDK 10.0.26100.0, Python 3.12.10, FFmpeg/ffprobe 2d91dece3c, PresentMon 2.6.1, WPR, WPA and xperf were found. Both Rust and D3D11 test executables linked and ran. The Visual Studio install supplied the performance tools.
 - Windows 11 26H2 build 26300.10251, Ryzen 7 5800X3D, RTX 4070 SUPER 610.88, Ultimate Performance, 2560 × 1440 at 240 Hz, DXGI color space 0, 10 bits, HDR10 inactive. Saved Siege configuration showed 239.97 Hz, 2560 × 1440, VSync 0 and FPSLimit 0. Game build, actual presentation mode, VRR, HAGS, thermal stability and paired off/off noise remain unverified.
 - FilmCraft 0.9.0, Video2X Qt6 and 120FPS method present. No preset changes or personal media tests. Editor compatibility and blur workflow still open.
-- Eight Rust tests, Clippy with warnings denied, release build, 23 probe-analysis tests and six kit tests passed. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. Earlier P05 and P06 results remain in the README.
+- Ten Rust tests, Clippy with warnings denied, release build, 23 probe-analysis tests and six kit tests passed. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. Earlier P05 and P06 results remain in the README.
 - Tested the UI with injected egui keyboard and pointer events at logical sizes corresponding to 1080p and 1440p at 100/125/150%. Native minimize/restore, close-to-tray and the restore callback worked. A posted mouse click timed out. Windows UI Automation successfully invoked Settings and Quit on the same test process. Physical multi-monitor DPI changes, manual keyboard-only navigation and longer lifecycle checks remain open.
+
+## Visual tuning
+
+Use `Vesper.exe` for the current review. The earlier `vesper-ui.exe` can remain on disk after an incremental build. The app header, executable, window and tray share the white V geometry. The executable carries nine icon sizes. Windows returned the V at 16 and 32 pixels for the live window.
+
+The tab indicator and page transition take 160 ms. Hover, press and toggle feedback take 105 ms. The demo follows the Windows client animation preference at launch. Keyboard shortcuts and clicks stay active while switching. Empty media slots are inert. Only F8 saves or the equivalent demo buttons add clips.
+
+The short lifecycle rerun in `runs/P23-20261222-143029-426.json` measured zero draws while static and minimised, with 1.98 MiB private working set in the tray. The five UI Automation tab changes each triggered 42–43 app draws including input and focus. These counts do not establish display frame times. The headless test also exercises 100 rapid switches with no clips and checks that repaints settle.
 
 ## P23 window lifetime
 

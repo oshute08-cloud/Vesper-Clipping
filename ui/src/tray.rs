@@ -197,7 +197,13 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     d.uID = 1;
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = RESTORE;
-    d.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    // Shared icon resource 1, generated from the same mark as the viewport.
+    d.hIcon = unsafe {
+        LoadIconW(
+            GetModuleHandleW(null_mut()),
+            std::ptr::without_provenance(1),
+        )
+    };
     for (p, c) in d
         .szTip
         .iter_mut()

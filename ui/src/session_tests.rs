@@ -25,7 +25,8 @@ fn restore_preserves_session_and_recreates_renderer() {
     assert_eq!(reopened.query, "Siege");
     assert!(!reopened.live_tracks[2]);
     assert!(!reopened.playing);
-    assert_eq!(reopened.stills.len(), 5);
+    assert_eq!(reopened.demo.clips.len(), 1);
+    assert_eq!(reopened.demo.clips[0].title, "Siege replay #01");
     assert_eq!(reopened.demo.clips[reopened.selected].cursor, 1.25);
     assert_eq!(reopened.demo.jobs[0].clip, 1);
     assert!(!reopened.demo.jobs[0].tracks[1]);
@@ -44,4 +45,38 @@ fn invalid_snapshot_does_not_silently_reset() {
             .restore(b"{", Duration::ZERO)
             .is_err()
     );
+}
+
+#[test]
+fn empty_session_navigates_rapidly_and_settles() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx);
+    app.review = None;
+    app.toggle();
+    ctx.style_mut(|s| s.animation_time = 0.105);
+    let draw = |app: &mut App, t| {
+        let raw = RawInput {
+            time: Some(t),
+            screen_rect: Some(rect(0., 0., 1400., 860.)),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| app.draw(ctx))
+    };
+    let initial = draw(&mut app, 0.);
+    for n in 1..=100 {
+        app.go(n % 5);
+        let output = draw(&mut app, n as f64 * 0.025);
+        assert!(output.shapes.len() < 5 * initial.shapes.len());
+    }
+    assert!(app.demo.clips.is_empty());
+    assert!(app.demo.jobs.is_empty());
+    for time in [2.8, 2.9, 3.] {
+        draw(&mut app, time);
+    }
+    let idle = draw(&mut app, 3.1);
+    assert_eq!(
+        idle.viewport_output[&ViewportId::ROOT].repaint_delay,
+        Duration::MAX
+    );
+    assert_eq!(app.motion.indicator(3.1), 0.);
 }

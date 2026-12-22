@@ -45,7 +45,6 @@ pub struct Clip {
     pub scene: Scene,
     pub favorite: bool,
     pub cursor: f32,
-    pub art: usize,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Sample {
@@ -70,26 +69,6 @@ pub struct Demo {
 }
 impl Default for Demo {
     fn default() -> Self {
-        let clips = [
-            "Clubhouse clutch",
-            "Ascent ace",
-            "Double tap",
-            "Oregon 1v3",
-            "Match point",
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, title)| Clip {
-            id: u64::MAX - i as u64,
-            title: title.into(),
-            seconds: [60., 24., 17., 36., 60.][i],
-            tracks: [true; 3],
-            scene: Scene::default(),
-            favorite: false,
-            cursor: 0.,
-            art: i,
-        })
-        .collect();
         Self {
             replay: Replay::default(),
             profile: Profile::default(),
@@ -98,7 +77,7 @@ impl Default for Demo {
             low_space: false,
             camera_connected: true,
             tracks: [true; 3],
-            clips,
+            clips: Vec::new(),
             jobs: Vec::new(),
             scenes: [Scene::default(); 2],
             revisions: [0; 2],
@@ -167,7 +146,6 @@ impl Demo {
                 scene,
                 favorite: false,
                 cursor: 0.,
-                art: 0,
             },
         );
         Ok(id)

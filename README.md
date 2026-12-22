@@ -29,4 +29,4 @@ Windows 11 26H2 build 26300.10251, RTX 4070 SUPER driver 610.88. FFmpeg git 2d91
 
 ## Next steps
 
-Run **verify**, then open **target/release/vesper-ui.exe**. Follow [the demo walkthrough and motion test](CHECKPOINT.md). Keep M2 gated on owner review and the remaining performance tests.
+Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough and motion test](CHECKPOINT.md). Keep M2 gated on owner review and the remaining performance tests.
