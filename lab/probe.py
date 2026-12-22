@@ -10,6 +10,7 @@ from measure import measure, packet_grid
 from timing import analyse_wgc
 from selection import analyse_selection
 from levels import analyse_stripes
+from geometry import analyse_geometry
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -36,7 +37,9 @@ def run(args):
     ids = folder / 'ids.bin'
     duration = args.seconds + (4 + args.warmup + int(args.paced) if args.preset or args.wgc else 0)
     source_cmd = [counter, str(args.hz), str(duration), trace]
-    if args.inspect:
+    if args.geometry:
+        source_cmd.extend(['--geometry', str(args.geometry)])
+    elif args.inspect:
         source_cmd.append('--levels')
     with sp.Popen(source_cmd, stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW, text=True) as src:
@@ -61,7 +64,9 @@ def run(args):
                        str(args.buffers), str(args.interval), folder / 'wgc.csv']
             if args.convert:
                 command.append('--convert')
-            if args.paced:
+            if args.geometry:
+                command.append('--geometry')
+            elif args.paced:
                 command.append('--inspect' if args.inspect else '--paced')
             meta = json.loads(sp.check_output(command, timeout=duration + 5))
             (folder / 'session.json').write_text(json.dumps(meta, indent=2))
@@ -107,6 +112,10 @@ def run(args):
         report['selection'] = analyse_selection(folder, meta)
     if args.inspect:
         report['stripes'] = analyse_stripes(folder, args.hz, meta['frequency'])
+    if args.geometry:
+        if (meta['width'], meta['height']) != (args.geometry, 1440):
+            raise RuntimeError('WGC visible crop differs from requested geometry')
+        report['geometry'] = analyse_geometry((folder / 'geometry.nv12').read_bytes(), args.geometry)
     if args.preset:
         probe = [ff.with_name('ffprobe.exe'), '-v', 'error', '-select_streams', 'v:0',
                  '-show_entries', 'stream=time_base,width,height,codec_name,has_b_frames:packet=pts,dts,duration',
@@ -133,6 +142,8 @@ if __name__ == '__main__':
     conversion.add_argument('--paced', action='store_true', help='WGC 120 Hz deadline selection after 1 s warm-up')
     parser.add_argument('--inspect', action='store_true',
                         help='read small test strips for ID and color checks, only with --wgc --paced')
+    parser.add_argument('--geometry', type=int, choices=[1920, 2293, 2560],
+                        help='P18 input width at 1440p, read the final synthetic NV12 frame with --inspect')
     parser.add_argument('--nv12', action='store_true')
     parser.add_argument('--warmup', type=int, choices=range(0, 6), default=0,
                         help='seconds to acquire before the start of the full output interval')
@@ -141,6 +152,8 @@ if __name__ == '__main__':
     parser.add_argument('--duplicate', action=argparse.BooleanOptionalAction, default=True,
                         help='allow gfxcapture to repeat a frame before FFmpeg CFR pacing')
     options = parser.parse_args()
+    if options.geometry and not options.inspect:
+        parser.error('--geometry requires --wgc --paced --inspect')
     if options.inspect and not options.paced:
         parser.error('--inspect requires --wgc --paced')
     if options.wgc and options.seconds < 2:

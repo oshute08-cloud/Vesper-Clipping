@@ -130,6 +130,24 @@ py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 30000 --buffers 
 py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 30000 --buffers 2 --paced --inspect
 ```
 
+## P18 stretched SDR geometry
+
+The synthetic source paints four corner patches, a central cross and a moving ID. Each five-second run uses the entire visible crop stretched to 1920 × 1080. The odd source has one replicated right column in owned BGRA storage. Only the visible width enters the transform. The geometry diagnostic stages a single final NV12 frame outside the sampling loop. It checks corner levels to two code values, reticle centre to one pixel, span to two pixels, and the red edge in luma and chroma.
+
+| Run suffix | Source | Reticle span in pixels | Centre offset | Red luma and chroma bounds |
+|---|---|---|---|---|
+| 141503-400405 | 2560 × 1440 | 36 × 36 | 0, 0 | 48 × 48 |
+| 141513-855998 | 1920 × 1440 | 48 × 36 | 0, 0 | 64 × 48 |
+| 141524-277596 | 2293 × 1440 | 42 × 36 | 0, 0 | 54 × 48 |
+
+Each trial returned 600 distinct IDs with zero misses and matching corner values through the outermost pixels. The wider cross in the last two rows reflects the requested stretch. These checks cover the synthetic target on this driver. Other aspect policies, fine chroma phase, preview parity, HDR and game HUD quality remain untested.
+
+```powershell
+foreach ($width in 2560,1920,2293) {
+    py -3.12 -B lab\probe.py --hz 240 --seconds 5 --wgc --interval 30000 --buffers 2 --paced --inspect --geometry $width
+}
+```
+
 ## Before M2
 
 Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Compare the WGC clock with WASAPI, measure GPU costs and test the native NVENC handoff with bounded slots before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.

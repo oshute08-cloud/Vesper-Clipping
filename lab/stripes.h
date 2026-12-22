@@ -13,6 +13,7 @@ class StripeReader {
     };
     winrt::com_ptr<ID3D11DeviceContext> context;
     std::array<Entry,8> ring;
+    Texture geometry;
     std::vector<Reading> records;
     size_t index = 0;
     bool collect(Entry& entry) {
@@ -60,6 +61,16 @@ public:
         entry.slot = slot;
         index = (index + 1) % ring.size();
     }
+    void stageGeometry(winrt::com_ptr<ID3D11Device> const& device, ID3D11Texture2D* output) {
+        // One final diagnostic frame, outside the deadline loop.
+        D3D11_TEXTURE2D_DESC t{};
+        output->GetDesc(&t);
+        t.Usage = D3D11_USAGE_STAGING;
+        t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        t.BindFlags = 0;
+        winrt::check_hresult(device->CreateTexture2D(&t, nullptr, geometry.put()));
+        context->CopyResource(geometry.get(), output);
+    }
     void write(const std::filesystem::path& dir) {
         // The batch completion event has already signalled.
         for (size_t i=0; i<ring.size(); ++i)
@@ -76,5 +87,18 @@ public:
             fprintf(out, "\n");
         }
         if (fclose(out)) throw std::runtime_error("Could not finalize stripe trace");
+        if (geometry) {
+            D3D11_MAPPED_SUBRESOURCE data{};
+            winrt::check_hresult(context->Map(geometry.get(), 0, D3D11_MAP_READ, 0, &data));
+            const auto base = static_cast<const unsigned char*>(data.pData);
+            bool ok = !_wfopen_s(&out, (dir/L"geometry.nv12").c_str(), L"wbx");
+            if (ok) {
+                for (unsigned i=0; i<1080+540 && ok; ++i)
+                    ok = fwrite(base + i*data.RowPitch, 1, 1920, out) == 1920;
+                if (fclose(out)) ok = false;
+            }
+            context->Unmap(geometry.get(), 0);
+            if (!ok) throw std::runtime_error("Cannot write diagnostic geometry frame");
+        }
     }
 };

@@ -16,12 +16,15 @@ static void check(HRESULT hr) {
 }
 struct Row { int slot; Tick deadline, before, after; HRESULT hr; };
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4 && (argc != 5 || wcscmp(argv[4], L"--levels") != 0)) return 1;
+    const bool geometry = argc == 6 && wcscmp(argv[4], L"--geometry") == 0;
+    if (!geometry && argc != 4 && (argc != 5 || wcscmp(argv[4], L"--levels") != 0)) return 1;
     const int hz = _wtoi(argv[1]), seconds = _wtoi(argv[2]);
     if ((hz != 120 && hz != 240) || seconds < 1 || seconds > 240) return 1;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const int w = GetSystemMetrics(SM_CXSCREEN)>=2240 && GetSystemMetrics(SM_CYSCREEN)>=1260 ? 2240 : 1280;
-    const int h = w*9/16;
+    const int w = geometry ? _wtoi(argv[5]) :
+        (GetSystemMetrics(SM_CXSCREEN)>=2240 && GetSystemMetrics(SM_CYSCREEN)>=1260 ? 2240 : 1280);
+    const int h = geometry ? 1440 : w*9/16;
+    if (geometry && w != 2560 && w != 2293 && w != 1920) return 1;
     const auto instance = GetModuleHandle(nullptr);
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = instance;
     wc.lpszClassName = L"VesperMotionSource";
@@ -82,18 +85,36 @@ int wmain(int argc, wchar_t** argv) {
         ctx->ClearRenderTargetView(view.Get(),bg);
         const int x=slot*11%(w-48);
         D3D11_RECT bar{x,0,x+48,h}; ctx->ClearView(view.Get(),amber,&bar,1);
-        if (argc == 5) {
+        if (argc >= 5) {
             const float swatches[][4] = {{1,0,0,1}, {0,1,0,1}, {0,0,1,1},
                 {0.05f,0.05f,0.05f,1}, {0.5f,0.5f,0.5f,1}, {0.95f,0.95f,0.95f,1}};
             for (int i=0; i<6; ++i) {
                 D3D11_RECT patch{i*w/6,h/5,(i+1)*w/6,h*3/10};
                 ctx->ClearView(view.Get(),swatches[i],&patch,1);
             }
+            if (geometry) {
+                // Keep the moving bar away from the measured red boundary.
+                D3D11_RECT surround{0,0,112,112};
+                ctx->ClearView(view.Get(),bg,&surround,1);
+                D3D11_RECT corners[] = {{0,0,64,64}, {w-64,0,w,64},
+                    {0,h-64,64,h}, {w-64,h-64,w,h}};
+                for (int i=0; i<4; ++i)
+                    ctx->ClearView(view.Get(),i==3 ? white : swatches[i],&corners[i],1);
+            }
         }
         unsigned bits=unsigned(slot)|((std::popcount(unsigned(slot))%2)<<16)|((slot%hz==0)<<17)|(1<<18);
         for(int i=0;i<20;++i) {
             D3D11_RECT rect{i*w/20,h*2/5,(i+1)*w/20,h*3/5};
             ctx->ClearView(view.Get(),(bits>>i)&1?white:black,&rect,1);
+        }
+        if (geometry) {
+            // Between the two middle ID samples. Keep the reticle symmetric
+            // about the source centre, including a centre pixel for odd width.
+            D3D11_RECT field{w/2-42,h/2-42,(w+1)/2+42,h/2+42};
+            D3D11_RECT cross[] = {{w/2-3,h/2-24,(w+1)/2+3,h/2+24},
+                                  {w/2-24,h/2-3,(w+1)/2+24,h/2+3}};
+            ctx->ClearView(view.Get(),black,&field,1);
+            ctx->ClearView(view.Get(),white,cross,2);
         }
         Tick before=now(); HRESULT hr=swap->Present(0,0);
         trace.push_back({slot,start+slot*f/hz,before,now(),hr});

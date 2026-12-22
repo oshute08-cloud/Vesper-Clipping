@@ -25,7 +25,9 @@ public:
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         desc.InputFrameRate = desc.OutputFrameRate = {120, 1};
-        desc.InputWidth = width;
+        // Replicate a final odd column in owned RGB storage. The transform
+        // uses the original visible crop, never the capture pool padding.
+        desc.InputWidth = width + (width & 1);
         desc.InputHeight = height;
         desc.OutputWidth = 1920;
         desc.OutputHeight = 1080;
@@ -40,7 +42,7 @@ public:
         if (!supported) throw std::runtime_error("No BGRA to NV12 Rec.709 conversion");
         check_hresult(vd->CreateVideoProcessor(formats.get(), 0, processor.put()));
         D3D11_TEXTURE2D_DESC texture{};
-        texture.Width = width;
+        texture.Width = desc.InputWidth;
         texture.Height = height;
         texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
         texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -83,6 +85,11 @@ public:
             actual.Format != DXGI_FORMAT_B8G8R8A8_UNORM || actual.SampleDesc.Count != 1)
             throw std::runtime_error("Unexpected WGC texture");
         context->CopySubresourceRegion(input.at(index).get(), 0, 0, 0, 0, surface.get(), 0, &box);
+        if (box.right & 1) {
+            auto edge = box;
+            edge.left = box.right - 1;
+            context->CopySubresourceRegion(input.at(index).get(), 0, box.right, 0, 0, surface.get(), 0, &edge);
+        }
     }
 
     void submit(unsigned index) {

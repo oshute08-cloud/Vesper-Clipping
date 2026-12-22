@@ -1,4 +1,4 @@
-// P07-P15 lab window. Only --inspect reads back diagnostic strips.
+// P07-P18 lab window. Readback is restricted to opt-in synthetic diagnostics.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -41,7 +41,8 @@ static void verify(HWND window, DWORD pid) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
-    const bool inspect = argc == 8 && wcscmp(argv[7], L"--inspect") == 0;
+    const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
+    const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
     const bool paced = inspect || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
     if (argc != 7 && (argc != 8 || (!paced && wcscmp(argv[7], L"--convert") != 0))) return 1;
     const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
@@ -146,7 +147,9 @@ int wmain(int argc, wchar_t** argv) try {
         }
     }
     subscription.revoke();
+    if (geometry) stripes->stageGeometry(d3d, conversion->convertedTexture());
     const unsigned converted = conversion ? conversion->finish() : 0;
+    if (geometry && converted == 0) throw std::runtime_error("No converted geometry sample");
     session.Close();
     pool.Close();
     if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
