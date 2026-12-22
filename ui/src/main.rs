@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[cfg(test)]
+mod keyboard_tests;
 mod mark;
 mod motion;
 #[cfg(test)]
@@ -17,6 +19,27 @@ const LINE: Color32 = Color32::from_gray(60);
 const TABS: [&str; 5] = ["Home", "Library", "Capture", "Studio", "Live"];
 const TRACKS: [&str; 3] = ["Game", "Mic", "Discord"];
 const RATES: [u16; 5] = [30, 60, 120, 144, 240];
+
+// egui 0.31 transforms painting and hit testing, but leaves AccessKit nodes in
+// design coordinates. Mirror the active layer, including page motion, once
+// per subtree. The root already handles the monitor's pixels per point.
+fn accessible_layer(ctx: &Context, layer: LayerId, name: &str, draw: impl FnOnce()) {
+    let id = layer.id.with(name);
+    let t = ctx.layer_transform_to_global(layer).unwrap_or_default();
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_role(accesskit::Role::GenericContainer);
+        node.set_transform(accesskit::Affine::new([
+            t.scaling.into(),
+            0.,
+            0.,
+            t.scaling.into(),
+            t.translation.x.into(),
+            t.translation.y.into(),
+        ]));
+    });
+    ctx.with_accessibility_parent(id, draw);
+}
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
@@ -167,6 +190,8 @@ struct App {
     pending: bool,
     #[serde(skip)]
     quit: bool,
+    #[serde(skip)]
+    confirm_stop: bool,
     #[cfg(windows)]
     #[serde(skip)]
     draws: Option<usize>,
@@ -190,6 +215,17 @@ impl App {
         let mut demo = Demo::default();
         demo.target(Source::Siege, true, Duration::ZERO);
         let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
+        if review.is_some() {
+            // Exercise rasterisation at different pixel densities without
+            // touching Windows display settings or the interactive demo.
+            let scale = match std::env::var("VESPER_REVIEW_SCALE").as_deref() {
+                Ok("125") => 1.25,
+                Ok("150") => 1.5,
+                _ => 1.,
+            };
+            ctx.set_zoom_factor(scale / ctx.native_pixels_per_point().unwrap_or(1.));
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
         Self {
             demo,
             motion: motion::Motion::default(),
@@ -212,6 +248,7 @@ impl App {
             step: 0,
             pending: false,
             quit: false,
+            confirm_stop: false,
             #[cfg(windows)]
             draws: None,
         }
@@ -1001,8 +1038,52 @@ impl App {
             },
             false,
         ) {
-            self.quit = true;
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            if self.recording {
+                self.confirm_stop = true;
+            } else {
+                self.quit_demo(ui.ctx());
+            }
+        }
+    }
+    fn quit_demo(&mut self, ctx: &Context) {
+        self.recording = false;
+        self.confirm_stop = false;
+        self.quit = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+    fn stop_dialog(&mut self, ctx: &Context) {
+        let frame = Frame::popup(&ctx.style())
+            .corner_radius(18)
+            .inner_margin(24)
+            .fill(Color32::from_gray(25));
+        let dialog = Modal::new(Id::new("confirm-stop"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(160))
+            .show(ctx, |ui| {
+                ui.set_width(385.);
+                ui.label(RichText::new("Stop recording and quit?").size(23.).color(WHITE));
+                ui.add_space(10.);
+                let warning = "Quitting stops the simulated recording and clears all demo clips, edits and queued samples.";
+                ui.label(RichText::new(warning).size(16.).color(MUTED));
+                ui.add_space(22.);
+                ui.horizontal(|ui| {
+                    let keep = Button::new(RichText::new("Keep open").size(17.)).corner_radius(14);
+                    let cancel = ui.add_sized([175.,42.], keep);
+                    if ui.memory(|m| m.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        self.confirm_stop = false;
+                    }
+                    let stop = Button::new(RichText::new("Stop and quit").size(17.))
+                        .fill(Color32::from_gray(64)).corner_radius(14);
+                    if ui.add_sized([198.,42.], stop).clicked() {
+                        self.quit_demo(ctx);
+                    }
+                });
+            });
+        if dialog.should_close() {
+            self.confirm_stop = false;
         }
     }
     fn editor(&mut self, ui: &mut Ui, mut d: Draft) {
@@ -1130,6 +1211,13 @@ impl App {
                 })
             });
             if let Some(img) = shot {
+                if self.step == 0 {
+                    std::fs::write(
+                        dir.join("pixels-per-point.txt"),
+                        ctx.pixels_per_point().to_string(),
+                    )
+                    .expect("write review scale");
+                }
                 let bytes: Vec<_> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
                 image::save_buffer(
                     dir.join(format!("{}.png", names[self.step])),
@@ -1206,27 +1294,29 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.last = now;
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.draft = None;
             self.settings = false;
             self.notice.clear();
         }
-        if ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    Event::Key {
-                        key: Key::F8,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
+        if !self.confirm_stop
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::F8,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
             })
-        }) {
+        {
             self.save()
         }
-        if self.draft.is_none() {
+        if self.draft.is_none() && !self.confirm_stop {
             for (j, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
                 .into_iter()
                 .enumerate()
@@ -1260,7 +1350,7 @@ impl App {
                 let animated = self.review.is_none() && shell.style().animation_time > 0.;
                 let editing = self.draft.is_some();
                 if !editing {
-                    self.header(&mut shell, time);
+                    accessible_layer(ctx, layer, "header", || self.header(&mut shell, time));
                 }
                 let page = if editing {
                     motion::Page::Editor
@@ -1280,27 +1370,32 @@ impl App {
                 content.set_clip_rect(design);
                 self.motion
                     .begin(&mut content, page, self.tab, time, animated);
-                let ui = &mut content;
-                if let Some(d) = self.draft {
-                    self.editor(ui, d);
-                } else if self.settings {
-                    self.preferences(ui)
-                } else {
-                    match self.tab {
-                        0 => self.home(ui),
-                        1 => self.library(ui),
-                        2 => self.capture(ui),
-                        3 => self.studio(ui),
-                        _ => self.live(ui),
+                accessible_layer(ctx, body, "content", || {
+                    let ui = &mut content;
+                    if let Some(d) = self.draft {
+                        self.editor(ui, d);
+                    } else if self.settings {
+                        self.preferences(ui)
+                    } else {
+                        match self.tab {
+                            0 => self.home(ui),
+                            1 => self.library(ui),
+                            2 => self.capture(ui),
+                            3 => self.studio(ui),
+                            _ => self.live(ui),
+                        }
                     }
-                }
+                });
                 if animated {
-                    self.motion.remember(ui, time);
+                    self.motion.remember(&content, time);
                 }
                 if !editing {
-                    self.footer(&mut shell);
+                    accessible_layer(ctx, layer, "footer", || self.footer(&mut shell));
                 }
             });
+        if self.confirm_stop {
+            self.stop_dialog(ctx);
+        }
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
