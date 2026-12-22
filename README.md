@@ -1,6 +1,6 @@
 # Vesper
 
-Windows x64 clipping software. The M1 native demo and independent M0/M1 motion probe are ready for review. See [the checkpoint](CHECKPOINT.md) for post-restart results, limitations and reproduction commands. The production recorder is pending.
+Windows x64 clipping software. Open [the M1 review](M1-REVIEW.md) for the demo walkthrough, screenshot commands, native NVENC trials and open decisions. See [the checkpoint](CHECKPOINT.md) for the initial setup, fixture and capture comparisons. The production recorder is pending.
 
 ## Resume locally
 
@@ -29,4 +29,4 @@ Windows 11 26H2 build 26300.10251, RTX 4070 SUPER driver 610.88. FFmpeg git 2d91
 
 ## Next steps
 
-Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough and motion test](CHECKPOINT.md). Keep M2 gated on owner review and the remaining performance tests.
+Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough](M1-REVIEW.md#ui-review). Keep M2 gated on owner review and the remaining performance tests.

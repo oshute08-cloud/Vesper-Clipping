@@ -21,8 +21,8 @@ Local logs and screenshots stay out of Git. See `runs/machine.json`, `runs/visua
 - Git 2.56.1.windows.2, Rust MSVC 1.100.1, rustfmt, Clippy, Windows SDK 10.0.26100.0, Python 3.12.10, FFmpeg/ffprobe 2d91dece3c, PresentMon 2.6.1, WPR, WPA and xperf were found. Both Rust and D3D11 test executables linked and ran. The Visual Studio install supplied the performance tools.
 - Windows 11 26H2 build 26300.10251, Ryzen 7 5800X3D, RTX 4070 SUPER 610.88, Ultimate Performance, 2560 × 1440 at 240 Hz, DXGI color space 0, 10 bits, HDR10 inactive. Saved Siege configuration showed 239.97 Hz, 2560 × 1440, VSync 0 and FPSLimit 0. Game build, actual presentation mode, VRR, HAGS, thermal stability and paired off/off noise remain unverified.
 - FilmCraft 0.9.0, Video2X Qt6 and 120FPS method present. No preset changes or personal media tests. Editor compatibility and blur workflow still open.
-- Ten Rust tests, Clippy with warnings denied, release build, 23 probe-analysis tests and six kit tests passed. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. Earlier P05 and P06 results remain in the README.
-- Tested the UI with injected egui keyboard and pointer events at logical sizes corresponding to 1080p and 1440p at 100/125/150%. Native minimize/restore, close-to-tray and the restore callback worked. A posted mouse click timed out. Windows UI Automation successfully invoked Settings and Quit on the same test process. Physical multi-monitor DPI changes, manual keyboard-only navigation and longer lifecycle checks remain open.
+- The latest verification in `runs/m1-native-verify.log` passed 15 Rust tests, Clippy with warnings denied, the release build, 31 probe-analysis tests and six kit tests. The fixture decoded 720 video frames with no grid errors and three AAC tracks. Earlier fixture-to-null P3/P1/P5 elapsed times were 1.270/0.876/2.525 seconds. P05 and P06 results remain in the README.
+- Tested the UI with injected egui keyboard and pointer events at logical sizes corresponding to 1080p and 1440p at 100/125/150%. Native minimize/restore, close-to-tray and the restore callback worked. A posted mouse click timed out. Windows UI Automation later passed all four monitors at 96 DPI. The keyboard path covers two saves, Library, Studio, mic mute, queue, cancellation and the quit confirmation. Real mixed-DPI changes, manual review and longer lifecycle checks remain open.
 
 ## Visual tuning
 
@@ -164,6 +164,10 @@ At `runs/P03-20261222-141754-295888`, the device reported 3,072,000 position uni
 
 The simultaneous run submitted all 3,600 conversions. The p99 selection age was 8.478 ms, above the stretch goal. A silent output clock cannot establish capture packet alignment, lip sync, long-term drift or device recovery.
 
+## M1 native encoder follow-up
+
+See [M1 review](M1-REVIEW.md) for the review steps, four-display check, 24 new screenshots and native encoder results. UI commit `59848fd` includes the accessibility coordinate fix. Lab commit `2c5b87c` includes the selected-window WGC → D3D11 → NVENC path and its trace auditor. The P1 six-slot video processor candidate delivered 7,200 unique frames in each of four synthetic minutes at 1080p120. P3 and P5 had consecutive misses in some runs. Inspect `runs/m1-native.csv` for successful and failed cadence trials.
+
 ## Before M2
 
-Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate capture packet timing with a controlled audio fixture, measure GPU costs and test the native NVENC handoff with bounded slots before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.
+Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate capture packet timing with a controlled audio fixture. Measure video-processor GPU cost and real motion quality before selecting a production path. Keep Live offline and require explicit opt-in for any desktop scope.
