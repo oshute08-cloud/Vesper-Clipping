@@ -2,18 +2,18 @@
 use crate::{Profile, Replay};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Waiting,
     Siege,
     Lost,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Output {
     Capture,
     Live,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Scene {
     pub camera: bool,
     pub x: f32,
@@ -30,13 +30,13 @@ impl Default for Scene {
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub output: Output,
     pub scene: Scene,
     revision: u64,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Clip {
     pub id: u64,
     pub title: String,
@@ -47,12 +47,14 @@ pub struct Clip {
     pub cursor: f32,
     pub art: usize,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Sample {
     pub clip: u64,
     pub tracks: [bool; 3],
     pub seconds: f32,
     pub start: f32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Demo {
     replay: Replay,
     pub profile: Profile,

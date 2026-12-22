@@ -2,7 +2,7 @@
 pub mod demo;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub seconds: u16,
     pub video_kbps: u32,
@@ -30,7 +30,7 @@ pub struct SaveRequest {
     pub end: Duration,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Replay {
     armed_at: Option<Duration>,
     next_id: u64,

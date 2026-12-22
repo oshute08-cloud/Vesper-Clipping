@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod art;
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(windows)]
 mod tray;
@@ -98,30 +100,42 @@ fn camera(ui: &Ui, r: Rect, s: Scene, connected: bool) -> Rect {
 fn clock(seconds: f32) -> String {
     format!("{:02}:{:02}", seconds as i32 / 60, seconds as i32 % 60)
 }
+// Only the model and navigation cross the inherited pipes. The new view
+// recreates GPU resources and starts with preview playback paused.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct App {
     demo: Demo,
     tab: usize,
     selected: usize,
     draft: Option<Draft>,
     settings: bool,
+    #[serde(skip, default = "Instant::now")]
     start: Instant,
     notice: String,
+    #[serde(skip)]
     stills: Vec<TextureHandle>,
     favorite_only: bool,
     query: String,
     live_tracks: [bool; 3],
     fps: usize,
     recording: bool,
+    #[serde(skip)]
     playing: bool,
+    #[serde(skip, default = "Instant::now")]
     last: Instant,
     collapsed: bool,
     page: usize,
+    #[serde(skip)]
     review: Option<std::path::PathBuf>,
+    #[serde(skip)]
     step: usize,
+    #[serde(skip)]
     pending: bool,
+    #[serde(skip)]
     quit: bool,
     #[cfg(windows)]
-    tray: Option<tray::Tray>,
+    #[serde(skip)]
+    draws: Option<usize>,
 }
 impl App {
     fn new(ctx: &Context) -> Self {
@@ -164,8 +178,20 @@ impl App {
             pending: false,
             quit: false,
             #[cfg(windows)]
-            tray: None,
+            draws: None,
         }
+    }
+    #[cfg(any(windows, test))]
+    fn restore(self, data: &[u8], elapsed: Duration) -> serde_json::Result<Self> {
+        let mut view = if data.is_empty() {
+            self
+        } else {
+            let mut saved: Self = serde_json::from_slice(data)?;
+            saved.stills = self.stills;
+            saved
+        };
+        view.start = Instant::now() - elapsed;
+        Ok(view)
     }
     fn go(&mut self, tab: usize) {
         self.tab = tab;
@@ -879,7 +905,7 @@ impl App {
             ui,
             63.,
             592.,
-            "Closing hides this demo in the tray. Quitting clears all demo clips and edits.",
+            "Close to tray keeps your demo session. Quitting clears all demo clips and edits.",
             19.,
             MUTED,
         );
@@ -1064,25 +1090,29 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        if self.quit {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.quit || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            self.last = Instant::now();
             return;
         }
         #[cfg(windows)]
-        {
-            if self.tray.is_none() {
-                self.tray = tray::Tray::new(frame);
-            }
-            if ctx.input(|i| i.viewport().close_requested())
-                && self.review.is_none()
-                && self.tray.as_ref().is_some_and(|t| t.hide())
-            {
-                self.playing = false;
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                return;
-            }
+        if let Some(count) = &mut self.draws {
+            *count += 1;
+            tray::report_draws(_frame, *count);
         }
         self.draw(ctx);
+    }
+
+    #[cfg(windows)]
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if !self.quit && self.review.is_none() {
+            use std::io::Write;
+            let data = serde_json::to_vec(self).expect("serialize demo");
+            std::io::stdout()
+                .lock()
+                .write_all(&data)
+                .expect("send demo to tray");
+        }
     }
 }
 impl App {
@@ -1166,7 +1196,15 @@ impl App {
             });
     }
 }
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let session = if std::env::var_os("VESPER_REVIEW_DIR").is_some() {
+        None
+    } else if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--demo-view")) {
+        Some(tray::Session::read()?)
+    } else {
+        return Ok(tray::run()?);
+    };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1400., 860.])
@@ -1176,6 +1214,16 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Vesper  ·  Demo",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
-    )
+        Box::new(move |cc| {
+            let app = App::new(&cc.egui_ctx);
+            #[cfg(windows)]
+            if let Some(session) = session {
+                let mut app = app.restore(&session.data, session.started.elapsed())?;
+                app.draws = session.measure.then_some(0);
+                return Ok(Box::new(app));
+            }
+            Ok(Box::new(app))
+        }),
+    )?;
+    Ok(())
 }
