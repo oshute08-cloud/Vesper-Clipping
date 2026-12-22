@@ -21,6 +21,16 @@ def packet_grid(probe, seconds):
                 expected_packet_count=len(packets) == seconds * 120)
 
 
+def decode_stripe(raw, hz):
+    if len(raw) != 20:
+        raise ValueError('Incomplete stripe')
+    bits = [v >= 128 for v in raw]
+    slot = sum(1 << j for j, on in enumerate(bits[:16]) if on)
+    if sum(bits[:17]) % 2 or bits[17] != (slot % hz == 0) or bits[18:] != [True, False]:
+        return None
+    return slot
+
+
 def measure(folder, seconds, hz, capture_seconds):
     with (folder / 'trace.csv').open() as f:
         rows = list(csv.DictReader(f))
@@ -56,9 +66,8 @@ def measure(folder, seconds, hz, capture_seconds):
     streak = longest = 0
     repeat_positions = []
     for i in range(0,len(raw),20):
-        bits = [v >= 128 for v in raw[i:i+20]]
-        slot = sum(1 << j for j,on in enumerate(bits[:16]) if on)
-        if sum(bits[:17])%2 or bits[17] != (slot%hz == 0) or bits[18:] != [True, False]:
+        slot = decode_stripe(raw[i:i+20], hz)
+        if slot is None:
             invalid += 1
             previous = None
             streak = 0

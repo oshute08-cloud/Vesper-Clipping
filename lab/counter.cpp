@@ -16,7 +16,7 @@ static void check(HRESULT hr) {
 }
 struct Row { int slot; Tick deadline, before, after; HRESULT hr; };
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4) return 1;
+    if (argc != 4 && (argc != 5 || wcscmp(argv[4], L"--levels") != 0)) return 1;
     const int hz = _wtoi(argv[1]), seconds = _wtoi(argv[2]);
     if ((hz != 120 && hz != 240) || seconds < 1 || seconds > 240) return 1;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -82,6 +82,14 @@ int wmain(int argc, wchar_t** argv) {
         ctx->ClearRenderTargetView(view.Get(),bg);
         const int x=slot*11%(w-48);
         D3D11_RECT bar{x,0,x+48,h}; ctx->ClearView(view.Get(),amber,&bar,1);
+        if (argc == 5) {
+            const float swatches[][4] = {{1,0,0,1}, {0,1,0,1}, {0,0,1,1},
+                {0.05f,0.05f,0.05f,1}, {0.5f,0.5f,0.5f,1}, {0.95f,0.95f,0.95f,1}};
+            for (int i=0; i<6; ++i) {
+                D3D11_RECT patch{i*w/6,h/5,(i+1)*w/6,h*3/10};
+                ctx->ClearView(view.Get(),swatches[i],&patch,1);
+            }
+        }
         unsigned bits=unsigned(slot)|((std::popcount(unsigned(slot))%2)<<16)|((slot%hz==0)<<17)|(1<<18);
         for(int i=0;i<20;++i) {
             D3D11_RECT rect{i*w/20,h*2/5,(i+1)*w/20,h*3/5};

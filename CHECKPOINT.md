@@ -90,6 +90,30 @@ py -3.12 -B lab\probe.py --hz 240 --seconds 8 --wgc --interval 41667 --buffers 2
 py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 41667 --buffers 2 --convert
 ```
 
+## Deadline-based native conversion
+
+The earlier 7,189 count measured occupied arrival buckets. A frame can arrive ahead of its WGC timestamp. Grouping by arrival lost opportunities and did not establish whether an output slot actually had an eligible picture. Keep that implementation as the `--convert` control. The new `--paced` trial uses a high-resolution timer plus capture events, one second of pre-roll and 120 deadlines per second derived from the QPC origin.
+
+Two owned BGRA surfaces hold the candidate for the next deadline and one lookahead candidate. Incoming frames overwrite older choices for the same deadline. Only the newest eligible image is converted. The owner releases each WGC frame immediately after copying. Excess source copies are a cost to measure. No fallback to the desktop or duplicate blit is allowed. A late wake skips elapsed slots. A single completion event verifies the batch. The selection trace measures CPU submission times, not GPU completion latency.
+
+| Run suffix | Requested interval | Conversions | Misses | p99 selection age |
+|---|---:|---:|---:|---:|
+| 135321-563656 | 4.17 ms | 7,195 | 5 | 8.112 ms |
+| 135516-910203 | 3 ms | 7,200 | 0 | 8.146 ms |
+| 135731-565059, diagnostic | 3 ms | 7,200 | 0 | 8.287 ms |
+| 135837-203058 | 3 ms | 7,200 | 0 | 7.729 ms |
+| 135942-753278 | 3 ms | 7,200 | 0 | 8.486 ms |
+
+All trials used two WGC buffers and a 240 Hz source with no skipped source slots. Independent replay of the traces found five isolated deadlines with no new eligible input at 4.17 ms. See `cadence.json` for the first run and `summary.json` for subsequent runs. The three regular 3 ms trials met the miss budget. One exceeded the 8.33 ms p99 age goal. Use 3 ms as a candidate on this machine. These are short synthetic tests, with no Siege measurements.
+
+The opt-in `--inspect` trial samples two 1920 × 2 strips through a bounded, nonblocking staging ring. The 60-second diagnostic returned all 7,200 distinct IDs from successful source submissions with no parity, guard, chronology or readback failures. Black and white were 16 and 235. Six RGB patches mapped to studio-range Rec.709 within one code value. The measured p99 from the counter's Present call start to selection was 17.57 ms, distinct from WGC stamp age. This verifies the native NV12 output before any encoding. The existing FFmpeg NVENC tests use a separate path.
+
+```powershell
+.\lab\build-counter.ps1
+py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 30000 --buffers 2 --paced
+py -3.12 -B lab\probe.py --hz 240 --seconds 60 --wgc --interval 30000 --buffers 2 --paced --inspect
+```
+
 ## Before M2
 
-Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate the WGC clock against WASAPI and check native conversion output levels, NVENC handoff and bounded frame selection before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.
+Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Compare the WGC clock with WASAPI, measure GPU costs and test the native NVENC handoff with bounded slots before adding a replay ring. The FFmpeg test does not expose per-stage QPC timings or prove a zero-copy path. Keep Live offline and require explicit opt-in for any desktop scope.

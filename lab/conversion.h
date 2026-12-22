@@ -1,20 +1,23 @@
 #pragma once
 #include <d3d11_1.h>
+#include <array>
 
-// Optional P15 compatibility test. One owned BGRA copy, then VideoProcessorBlt.
+// One owned input in the acquisition control. The paced path adds a lookahead slot.
 // The same immediate context orders all accesses. No encoder or concurrent reader.
 class Conversion {
     winrt::com_ptr<ID3D11VideoContext1> video;
     winrt::com_ptr<ID3D11DeviceContext> context;
     winrt::com_ptr<ID3D11VideoProcessor> processor;
-    winrt::com_ptr<ID3D11Texture2D> input, output;
-    winrt::com_ptr<ID3D11VideoProcessorInputView> src;
+    std::array<winrt::com_ptr<ID3D11Texture2D>, 2> input;
+    winrt::com_ptr<ID3D11Texture2D> output;
+    std::array<winrt::com_ptr<ID3D11VideoProcessorInputView>, 2> src;
     winrt::com_ptr<ID3D11VideoProcessorOutputView> dst;
     winrt::com_ptr<ID3D11Query> complete;
     D3D11_BOX box{};
     unsigned submitted = 0;
 public:
-    Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height) {
+    ID3D11Texture2D* convertedTexture() const { return output.get(); }
+    Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced) {
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
@@ -43,14 +46,16 @@ public:
         texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         texture.Usage = D3D11_USAGE_DEFAULT;
         texture.BindFlags = D3D11_BIND_RENDER_TARGET;
-        check_hresult(device->CreateTexture2D(&texture, nullptr, input.put()));
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < (paced ? 2 : 1); ++i) {
+            check_hresult(device->CreateTexture2D(&texture, nullptr, input[i].put()));
+            check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
+        }
         texture.Width = 1920;
         texture.Height = 1080;
         texture.Format = DXGI_FORMAT_NV12;
         check_hresult(device->CreateTexture2D(&texture, nullptr, output.put()));
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
-        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        check_hresult(vd->CreateVideoProcessorInputView(input.get(), formats.get(), &in, src.put()));
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
         out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         check_hresult(vd->CreateVideoProcessorOutputView(output.get(), formats.get(), &out, dst.put()));
@@ -68,7 +73,7 @@ public:
         check_hresult(device->CreateQuery(&query, complete.put()));
     }
 
-    void submit(cap::Direct3D11CaptureFrame const& frame) {
+    void copy(cap::Direct3D11CaptureFrame const& frame, unsigned index) {
         auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         winrt::com_ptr<ID3D11Texture2D> surface;
         winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), surface.put_void()));
@@ -77,10 +82,13 @@ public:
         if (actual.Width < box.right || actual.Height < box.bottom ||
             actual.Format != DXGI_FORMAT_B8G8R8A8_UNORM || actual.SampleDesc.Count != 1)
             throw std::runtime_error("Unexpected WGC texture");
-        context->CopySubresourceRegion(input.get(), 0, 0, 0, 0, surface.get(), 0, &box);
+        context->CopySubresourceRegion(input.at(index).get(), 0, 0, 0, 0, surface.get(), 0, &box);
+    }
+
+    void submit(unsigned index) {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = src.get();
+        stream.pInputSurface = src.at(index).get();
         winrt::check_hresult(video->VideoProcessorBlt(processor.get(), dst.get(), submitted, 1, &stream));
         ++submitted;
     }

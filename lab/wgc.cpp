@@ -1,4 +1,4 @@
-// P07-P10 and P15. Only the lab's own window. No pixels leave the GPU.
+// P07-P15 lab window. Only --inspect reads back diagnostic strips.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -24,6 +24,8 @@ static Tick now() {
     QueryPerformanceCounter(&t);
     return t.QuadPart;
 }
+#include "stripes.h"
+#include "deadlines.h"
 struct Signal {
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::atomic<Tick> latest{0};
@@ -39,12 +41,14 @@ static void verify(HWND window, DWORD pid) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
-    if (argc != 7 && (argc != 8 || wcscmp(argv[7], L"--convert") != 0)) return 1;
+    const bool inspect = argc == 8 && wcscmp(argv[7], L"--inspect") == 0;
+    const bool paced = inspect || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
+    if (argc != 7 && (argc != 8 || (!paced && wcscmp(argv[7], L"--convert") != 0))) return 1;
     const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
     const DWORD pid = wcstoul(argv[2], nullptr, 10);
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
     if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
-        (interval != 0 && interval != 41667 && interval != 83333)) return 1;
+        (interval != 0 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
     verify(window, pid);
     winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
@@ -73,7 +77,9 @@ int wmain(int argc, wchar_t** argv) try {
                                                  winrt::put_abi(item)));
     const auto size = item.Size();
     std::unique_ptr<Conversion> conversion;
-    if (argc == 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height);
+    if (argc == 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced);
+    std::unique_ptr<StripeReader> stripes;
+    if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
     Tick last_bucket = -1;
     auto pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
         inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -98,16 +104,22 @@ int wmain(int argc, wchar_t** argv) try {
     QueryPerformanceFrequency(&freq);
     const Tick f = freq.QuadPart;
     std::vector<Sample> samples;
-    const size_t capacity = (seconds + 1) * 1000;
+    const size_t capacity = (seconds + 2) * 1000;
     samples.reserve(capacity);
     verify(window, pid);
     session.StartCapture();
-    const Tick start = now(), end = start + seconds*f;
-    HANDLE events[]{source.get(), signal->event.get()};
-    while (now() < end) {
-        const DWORD result = WaitForMultipleObjects(2, events, FALSE, 100);
+    const Tick start = now(), end = start + (seconds + int(paced))*f;
+    std::unique_ptr<DeadlinePicker> picker;
+    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds);
+    HANDLE events[]{source.get(), paced ? picker->event() : signal->event.get(), signal->event.get()};
+    while (now() < end && (!picker || !picker->done())) {
+        const DWORD result = WaitForMultipleObjects(paced ? 3 : 2, events, FALSE, 100);
         if (result == WAIT_TIMEOUT) continue;
-        if (result != WAIT_OBJECT_0+1) throw std::runtime_error("Counter stopped or wait failed");
+        if (paced && result == WAIT_OBJECT_0+1) {
+            picker->wake(*conversion, stripes.get());
+            continue;
+        }
+        if (result != WAIT_OBJECT_0+(paced ? 2 : 1)) throw std::runtime_error("Counter stopped or wait failed");
         const auto notified = signal->latest.load();
         verify(window, pid);
         for (int i=0; i<count; ++i) {
@@ -120,8 +132,11 @@ int wmain(int argc, wchar_t** argv) try {
                 throw std::runtime_error("Source resized");
             // A load probe only. Submit at most once per acquisition bucket.
             const Tick bucket = ((acquired - start + 1)*120 - 1)/f;
-            if (conversion && acquired < end && bucket > last_bucket) {
-                conversion->submit(frame);
+            if (picker && acquired < end) {
+                picker->receive(*conversion, frame, samples.size(), stamp, acquired);
+            } else if (conversion && acquired < end && bucket > last_bucket) {
+                conversion->copy(frame, 0);
+                conversion->submit(0);
                 last_bucket = bucket;
             }
             frame.Close();
@@ -134,6 +149,7 @@ int wmain(int argc, wchar_t** argv) try {
     const unsigned converted = conversion ? conversion->finish() : 0;
     session.Close();
     pool.Close();
+    if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
     if (samples.empty()) throw std::runtime_error("No frames");
     FILE* out = nullptr;
     if (_wfopen_s(&out, argv[6], L"wx")) throw std::runtime_error("Trace exists or cannot be opened");
@@ -141,7 +157,9 @@ int wmain(int argc, wchar_t** argv) try {
     for (auto row : samples)
         fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
     if (fclose(out)) return 3;
-    printf("{\"pid\":%lu,\"hwnd\":%llu,\"frequency\":%lld,\"start\":%lld,\"end\":%lld,"
+    printf("{");
+    if (picker) picker->write(std::filesystem::path(argv[6]).parent_path());
+    printf("\"pid\":%lu,\"hwnd\":%llu,\"frequency\":%lld,\"start\":%lld,\"end\":%lld,"
            "\"buffers\":%d,\"requested_100ns\":%d,\"applied_100ns\":%lld,"
            "\"luid\":\"%lx:%lx\",\"width\":%d,\"height\":%d,\"converted\":%u}\n",
            pid, reinterpret_cast<unsigned long long>(window), f, start, end, count, interval, applied,

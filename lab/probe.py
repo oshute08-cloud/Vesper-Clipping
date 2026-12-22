@@ -8,6 +8,8 @@ import re
 import subprocess as sp
 from measure import measure, packet_grid
 from timing import analyse_wgc
+from selection import analyse_selection
+from levels import analyse_stripes
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -32,8 +34,11 @@ def run(args):
     trace = folder / 'trace.csv'
     clip = folder / 'motion.mp4'
     ids = folder / 'ids.bin'
-    duration = args.seconds + (4 + args.warmup if args.preset or args.wgc else 0)
-    with sp.Popen([counter, str(args.hz), str(duration), trace], stdout=sp.PIPE,
+    duration = args.seconds + (4 + args.warmup + int(args.paced) if args.preset or args.wgc else 0)
+    source_cmd = [counter, str(args.hz), str(duration), trace]
+    if args.inspect:
+        source_cmd.append('--levels')
+    with sp.Popen(source_cmd, stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW, text=True) as src:
         info = []
         for line in src.stdout:
@@ -56,6 +61,8 @@ def run(args):
                        str(args.buffers), str(args.interval), folder / 'wgc.csv']
             if args.convert:
                 command.append('--convert')
+            if args.paced:
+                command.append('--inspect' if args.inspect else '--paced')
             meta = json.loads(sp.check_output(command, timeout=duration + 5))
             (folder / 'session.json').write_text(json.dumps(meta, indent=2))
             if f"luid={meta['luid']}\n" not in ''.join(info):
@@ -96,6 +103,10 @@ def run(args):
     report['options'] = vars(args)
     if args.wgc:
         report['wgc'] = analyse_wgc(folder / 'wgc.csv', meta)
+    if args.paced:
+        report['selection'] = analyse_selection(folder, meta)
+    if args.inspect:
+        report['stripes'] = analyse_stripes(folder, args.hz, meta['frequency'])
     if args.preset:
         probe = [ff.with_name('ffprobe.exe'), '-v', 'error', '-select_streams', 'v:0',
                  '-show_entries', 'stream=time_base,width,height,codec_name,has_b_frames:packet=pts,dts,duration',
@@ -114,10 +125,14 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--preset', choices=['p1', 'p3', 'p5'])
     mode.add_argument('--wgc', action='store_true', help='native acquisition trace without encoding')
-    parser.add_argument('--interval', type=int, choices=[0, 41667, 83333], default=0,
+    parser.add_argument('--interval', type=int, choices=[0, 30000, 41667, 83333], default=0,
                         help='WGC only, 100 ns units. Zero leaves the OS default.')
     parser.add_argument('--buffers', type=int, choices=[2, 3], default=2)
-    parser.add_argument('--convert', action='store_true', help='WGC GPU copy and NV12 blit test')
+    conversion = parser.add_mutually_exclusive_group()
+    conversion.add_argument('--convert', action='store_true', help='WGC GPU copy and NV12 blit test')
+    conversion.add_argument('--paced', action='store_true', help='WGC 120 Hz deadline selection after 1 s warm-up')
+    parser.add_argument('--inspect', action='store_true',
+                        help='read small test strips for ID and color checks, only with --wgc --paced')
     parser.add_argument('--nv12', action='store_true')
     parser.add_argument('--warmup', type=int, choices=range(0, 6), default=0,
                         help='seconds to acquire before the start of the full output interval')
@@ -126,10 +141,12 @@ if __name__ == '__main__':
     parser.add_argument('--duplicate', action=argparse.BooleanOptionalAction, default=True,
                         help='allow gfxcapture to repeat a frame before FFmpeg CFR pacing')
     options = parser.parse_args()
+    if options.inspect and not options.paced:
+        parser.error('--inspect requires --wgc --paced')
     if options.wgc and options.seconds < 2:
         parser.error('WGC requires at least 2 seconds including one second of warm-up')
-    if not options.wgc and (options.interval or options.buffers != 2 or options.convert):
-        parser.error('--interval, --buffers and --convert are native WGC settings')
+    if not options.wgc and (options.interval or options.buffers != 2 or options.convert or options.paced):
+        parser.error('--interval, --buffers, --paced and --convert are native WGC settings')
     if not options.preset and (options.warmup or options.nv12 or options.limit != 120 or not options.duplicate):
         parser.error('Encoder options require --preset')
     run(options)
