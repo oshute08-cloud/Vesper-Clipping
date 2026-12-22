@@ -1,5 +1,6 @@
-//! M1 session owner. While the view is closed only the serialized demo and
+//! M1 session owner. While the view is closed only the demo state and
 //! a blocking Win32 message loop remain. No files or listening IPC endpoint.
+use super::App;
 use std::{
     io::{self, Read, Write},
     mem::{size_of, zeroed},
@@ -17,6 +18,7 @@ use windows_sys::{
 };
 
 const RESTORE: u32 = WM_APP + 41;
+const SHOW_MENU: u32 = WM_APP + 42;
 const CLASS: *const u16 = w!("VesperDemoTray");
 pub struct Session {
     pub data: Vec<u8>,
@@ -90,10 +92,12 @@ pub fn run() -> io::Result<()> {
         if result.stdout.is_empty() {
             return Ok(()); // Explicit Quit
         }
-        snapshot = result.stdout;
-        if !tray.wait_for_restore()? {
+        let mut state: App = serde_json::from_slice(&result.stdout)?;
+        state.start = start;
+        if !tray.wait_for_restore(&mut state)? {
             return Ok(());
         }
+        snapshot = serde_json::to_vec(&state)?;
     }
 }
 
@@ -116,7 +120,7 @@ impl Tray {
         }
     }
 
-    fn wait_for_restore(&self) -> io::Result<bool> {
+    fn wait_for_restore(&self, state: &mut App) -> io::Result<bool> {
         unsafe {
             let hwnd = CreateWindowExW(
                 0,
@@ -159,6 +163,34 @@ impl Tray {
                     {
                         break;
                     }
+                    if msg.hwnd == hwnd && msg.message == SHOW_MENU {
+                        let choice = match Menu::new(state) {
+                            Ok(menu) => menu.show(hwnd),
+                            Err(_) => break, // Restore if Windows cannot create a menu.
+                        };
+                        match act(state, choice) {
+                            Outcome::Stay => continue,
+                            Outcome::Open => break,
+                            Outcome::ConfirmQuit => {
+                                let warning = if state.recording {
+                                    w!("Stop the simulated recording and clear this demo session?")
+                                } else {
+                                    w!("Quit Vesper and clear this demo session?")
+                                };
+                                if MessageBoxW(
+                                    hwnd,
+                                    warning,
+                                    w!("Vesper"),
+                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                                ) == IDYES
+                                {
+                                    restore = Ok(false);
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     DispatchMessageW(&msg);
                 }
                 Shell_NotifyIconW(NIM_DELETE, &icon);
@@ -174,15 +206,10 @@ unsafe extern "system" fn callback(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         if msg == RESTORE && w == 1 {
             if l as u32 == WM_LBUTTONUP {
                 PostQuitMessage(1);
-            } else if l as u32 == WM_RBUTTONUP
-                && MessageBoxW(
-                    h,
-                    w!("Quit Vesper and clear this demo session?"),
-                    w!("Vesper"),
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                ) == IDYES
-            {
-                PostQuitMessage(0);
+            } else if l as u32 == WM_RBUTTONUP {
+                // Handle selection outside the window procedure so the menu's
+                // nested message loop never borrows the session reentrantly.
+                PostMessageW(h, SHOW_MENU, 0, 0);
             }
             return 0;
         }
@@ -207,9 +234,197 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     for (p, c) in d
         .szTip
         .iter_mut()
-        .zip("Vesper demo · Click to restore · Right-click to quit".encode_utf16())
+        .zip("Vesper demo · Click to restore · Right-click for options".encode_utf16())
     {
         *p = c;
     }
     d
+}
+
+const OPEN: i32 = 1;
+const SAVE: i32 = 2;
+const REPLAY: i32 = 3;
+const STOP: i32 = 4;
+const LIBRARY: i32 = 5;
+const CAPTURE: i32 = 6;
+const SETTINGS: i32 = 7;
+const QUIT: i32 = 8;
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Stay,
+    Open,
+    ConfirmQuit,
+}
+
+fn act(state: &mut App, choice: i32) -> Outcome {
+    match choice {
+        OPEN => return Outcome::Open,
+        QUIT => return Outcome::ConfirmQuit,
+        REPLAY => state.toggle(),
+        STOP if state.recording => {
+            state.recording = false;
+            state.notice = "Demo stopped".into();
+        }
+        SAVE | LIBRARY | CAPTURE | SETTINGS if state.draft.is_none() => {
+            match choice {
+                SAVE => {
+                    state.go(1);
+                    state.save();
+                }
+                LIBRARY => state.go(1),
+                CAPTURE => state.go(2),
+                _ => state.settings = true,
+            }
+            return Outcome::Open;
+        }
+        _ => {} // Escape, outside click, or unavailable command.
+    }
+    Outcome::Stay
+}
+
+struct Menu(HMENU);
+
+impl Menu {
+    fn new(state: &App) -> io::Result<Self> {
+        let handle = unsafe { CreatePopupMenu() };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let menu = Self(handle);
+        let nav = state.draft.is_none();
+        let history = state.demo.available(state.start.elapsed());
+        menu.add(
+            OPEN,
+            if nav {
+                "&Open Vesper"
+            } else {
+                "&Resume overlay edit"
+            },
+            true,
+        )?;
+        menu.separator()?;
+        menu.add(
+            SAVE,
+            "&Save demo clip and open Library",
+            nav && !history.is_zero() && !state.demo.low_space,
+        )?;
+        menu.add(
+            REPLAY,
+            if state.demo.enabled {
+                "Turn off demo re&play"
+            } else {
+                "Turn on demo re&play"
+            },
+            true,
+        )?;
+        if state.recording {
+            menu.add(STOP, "S&top demo recording", true)?;
+        }
+        menu.separator()?;
+        menu.add(LIBRARY, "&Library", nav)?;
+        menu.add(CAPTURE, "&Capture", nav)?;
+        menu.add(SETTINGS, "S&ettings", nav)?;
+        menu.separator()?;
+        menu.add(QUIT, "&Quit Vesper…", true)?;
+        unsafe {
+            SetMenuDefaultItem(handle, OPEN as u32, 0);
+        }
+        Ok(menu)
+    }
+    fn add(&self, id: i32, label: &str, enabled: bool) -> io::Result<()> {
+        let text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        let flags = if enabled {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        if unsafe { AppendMenuW(self.0, flags, id as usize, text.as_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn separator(&self) -> io::Result<()> {
+        if unsafe { AppendMenuW(self.0, MF_SEPARATOR, 0, std::ptr::null()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn show(&self, hwnd: HWND) -> i32 {
+        unsafe {
+            let mut pos = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pos) == 0 {
+                return 0;
+            }
+            SetForegroundWindow(hwnd);
+            let choice = TrackPopupMenu(
+                self.0,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
+                pos.x,
+                pos.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            choice
+        }
+    }
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyMenu(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Output;
+    use eframe::egui::Context;
+
+    #[test]
+    fn tray_changes_survive_restore_and_dismiss_does_nothing() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.start -= Duration::from_secs(5);
+        app.recording = true;
+        assert_eq!(act(&mut app, 0), Outcome::Stay);
+        assert_eq!(act(&mut app, QUIT), Outcome::ConfirmQuit);
+        assert!(app.recording && app.demo.enabled);
+        assert_eq!(act(&mut app, STOP), Outcome::Stay);
+        assert!(!app.recording);
+        assert_eq!(act(&mut app, SAVE), Outcome::Open);
+        let snapshot = serde_json::to_vec(&app).unwrap();
+        let mut view = App::new(&ctx)
+            .restore(&snapshot, Duration::from_secs(6))
+            .unwrap();
+        assert_eq!(view.tab, 1);
+        assert_eq!(view.demo.clips.len(), 1);
+        assert_eq!(act(&mut view, REPLAY), Outcome::Stay);
+        assert!(!view.demo.enabled);
+        assert_eq!(act(&mut view, REPLAY), Outcome::Stay);
+        assert!(view.demo.enabled);
+        assert_eq!(act(&mut view, SETTINGS), Outcome::Open);
+        assert!(view.settings);
+        assert_eq!(act(&mut view, CAPTURE), Outcome::Open);
+        assert!(!view.settings);
+        assert_eq!(view.tab, 2);
+        assert_eq!(act(&mut view, LIBRARY), Outcome::Open);
+        assert_eq!(view.tab, 1);
+    }
+
+    #[test]
+    fn tray_does_not_discard_drafts() {
+        let mut app = App::new(&Context::default());
+        app.draft = Some(app.demo.edit(Output::Live));
+        for command in [SAVE, LIBRARY, CAPTURE, SETTINGS] {
+            assert_eq!(act(&mut app, command), Outcome::Stay);
+        }
+        assert_eq!(act(&mut app, OPEN), Outcome::Open);
+        assert_eq!(app.draft.unwrap().output, Output::Live);
+    }
 }

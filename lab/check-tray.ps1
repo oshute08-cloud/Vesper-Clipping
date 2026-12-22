@@ -1,7 +1,7 @@
 # P23 smoke test. Only operates on the fresh Vesper process tree launched here.
 [CmdletBinding()]
 param([ValidateRange(1,30)][int]$Seconds=3, [ValidateRange(1,100)][int]$Cycles=3,
-      [switch]$Displays)
+      [switch]$Displays, [switch]$Menu)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
@@ -16,6 +16,22 @@ public static class VesperWindowCheck {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] public static extern IntPtr GetPropW(IntPtr h,string name);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls,string name);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string cls,string name);
+    public static IntPtr NextPopup(IntPtr after) { return FindWindowExW(IntPtr.Zero,after,"#32768",null); }
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
+    [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetMenuStringW(IntPtr menu,uint id,System.Text.StringBuilder text,int length,uint flags);
+    public static string[] PopupLabels(IntPtr popup) {
+        IntPtr menu;
+        if (SendMessageTimeoutW(popup,0x1e1,IntPtr.Zero,IntPtr.Zero,2,500,out menu)==IntPtr.Zero) return new string[0];
+        var result=new string[Math.Max(0,GetMenuItemCount(menu))];
+        for (uint i=0;i<result.Length;i++) {
+            var label=new System.Text.StringBuilder(120);
+            GetMenuStringW(menu,i,label,120,0x400);
+            result[i]=label.ToString();
+        }
+        return result;
+    }
 }
 '@
 $exe=(Resolve-Path "$PSScriptRoot\..\target\release\Vesper.exe").Path
@@ -77,6 +93,33 @@ function Invoke-VesperReviewButton([string]$Name,[switch]$CheckOnly){
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 650
 }
+function Invoke-VesperMenuItem([string]$Name) {
+    [uint32]$owner=0
+    [void][VesperWindowCheck]::GetWindowThreadProcessId($tray,[ref]$owner)
+    if($owner -ne $root.Id -or $root.HasExited){throw 'Tray test process changed'}
+    if(![VesperWindowCheck]::PostMessageW($tray,0x8029,1,0x205)){throw 'Tray right-click failed'}
+    for($i=0;$i -lt 30;$i++){
+        Start-Sleep -Milliseconds 100
+        $popup=[IntPtr]::Zero
+        do {
+            $popup=[VesperWindowCheck]::NextPopup($popup)
+            if($popup -eq [IntPtr]::Zero){break}
+            [void][VesperWindowCheck]::GetWindowThreadProcessId($popup,[ref]$owner)
+            if($owner -ne $root.Id){continue}
+            $names=[VesperWindowCheck]::PopupLabels($popup)
+            $item=$names | Where-Object {$_.Replace('&','') -eq $Name} | Select-Object -First 1
+            if($item){
+                Write-Host "Vesper menu ($Name) $($names -join ', ')"
+                if($item -notmatch '&([a-z])'){throw 'No keyboard accelerator'}
+                $key=[int][char]$Matches[1].ToUpperInvariant()
+                if(![VesperWindowCheck]::PostMessageW($tray,0x100,$key,1)){throw 'Menu shortcut failed'}
+                Start-Sleep -Milliseconds 450
+                return
+            }
+        } while($popup -ne [IntPtr]::Zero)
+    }
+    throw "Missing tray option $Name. Found $($names -join ', ')"
+}
 $view=Get-VesperCheckWindow
 $handle=$view.MainWindowHandle
 Start-Sleep -Seconds 1
@@ -98,9 +141,26 @@ for($cycle=1;$cycle -le $Cycles;$cycle++){
     [uint32]$owner=0
     [void][VesperWindowCheck]::GetWindowThreadProcessId($tray,[ref]$owner)
     if($owner -ne $root.Id){throw 'Unexpected tray owner'}
-    if(![VesperWindowCheck]::PostMessageW($tray,0x8029,1,0x202)){throw 'Tray restore failed'}
+    if($Menu -and $cycle -eq 1){
+        try {
+            Invoke-VesperMenuItem 'Turn off demo replay'
+            Invoke-VesperMenuItem 'Turn on demo replay'
+            Invoke-VesperMenuItem 'Save demo clip and open Library'
+        } catch {
+            [void][VesperWindowCheck]::PostMessageW($tray,0x001F,0,0)
+            [void][VesperWindowCheck]::PostMessageW($tray,0x8029,1,0x202)
+            $view=Get-VesperCheckWindow
+            Invoke-VesperReviewButton 'Settings'
+            Invoke-VesperReviewButton 'Quit demo'
+            throw
+        }
+    } elseif(![VesperWindowCheck]::PostMessageW($tray,0x8029,1,0x202)){throw 'Tray restore failed'}
     $view=Get-VesperCheckWindow
     $handle=$view.MainWindowHandle
+    if($Menu -and $cycle -eq 1){
+        Invoke-VesperReviewButton 'Siege replay #01' -CheckOnly
+        Invoke-VesperReviewButton 'Capture'
+    }
     Invoke-VesperReviewButton ('144 fps     '+[char]0x203A) -CheckOnly
     $results+=Measure-VesperPhase 'Restored'
 }

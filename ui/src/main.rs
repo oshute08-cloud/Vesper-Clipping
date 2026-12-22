@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+mod density;
+mod glass;
 #[cfg(test)]
 mod hover_tests;
 #[cfg(test)]
@@ -12,6 +14,7 @@ mod tests;
 #[cfg(windows)]
 mod tray;
 use eframe::egui::*;
+use glass::{Surface, surface};
 use std::time::{Duration, Instant};
 use vesper_core::demo::{Demo, Draft, Output, Scene, Source};
 
@@ -64,22 +67,10 @@ fn right(ui: &Ui, x: f32, y: f32, s: impl ToString, n: f32, c: Color32) {
     );
 }
 fn panel(ui: &Ui, r: Rect) {
-    ui.painter().rect(
-        r,
-        19,
-        Color32::from_gray(25),
-        Stroke::new(1_f32, Color32::from_gray(65)),
-        StrokeKind::Inside,
-    );
+    surface(ui, r, 20, Surface::Panel);
 }
 fn media_slot(ui: &Ui, r: Rect) {
-    ui.painter().rect(
-        r,
-        16,
-        Color32::from_gray(18),
-        Stroke::new(1_f32, Color32::from_gray(43)),
-        StrokeKind::Inside,
-    );
+    surface(ui, r, 18, Surface::Well);
 }
 fn interaction(ui: &Ui, r: Rect, label: &str) -> Response {
     let id = ui.id().with((r.min.x as i32, r.min.y as i32));
@@ -98,7 +89,9 @@ fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
         .animate_bool_with_time_and_easing(id, on, duration, emath::easing::quadratic_in_out)
 }
 fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
-    let label = s.into();
+    draw_button(ui, r, s.into(), lit, false)
+}
+fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) -> bool {
     let response = interaction(ui, r, &label);
     let active = tween(ui, response.id.with("on"), lit);
     let hover = tween(ui, response.id.with("hover"), response.hovered());
@@ -107,26 +100,72 @@ fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
         response.id.with("down"),
         response.is_pointer_button_down_on(),
     );
-    let gray = |v: f32| Color32::from_gray(v.round() as u8);
-    let stroke = if response.has_focus() {
-        Stroke::new(1.5_f32, WHITE)
+    let r = r.shrink(1.4 * pressed);
+    let radius = (r.height() * 0.41) as u8;
+    surface(
+        ui,
+        r,
+        radius,
+        if primary {
+            Surface::Pearl
+        } else {
+            Surface::Control(active)
+        },
+    );
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        radius,
+        Color32::from_white_alpha((hover * if primary { 80. } else { 16. }) as u8),
+    );
+    p.rect_filled(r, radius, Color32::from_black_alpha((pressed * 28.) as u8));
+    if response.has_focus() {
+        p.rect_stroke(
+            r.expand(2.),
+            radius + 2,
+            Stroke::new(1.5_f32, WHITE),
+            StrokeKind::Outside,
+        );
+    }
+    if primary {
+        let ink = Color32::from_gray(22);
+        let key = Rect::from_center_size(r.right_center() - vec2(42., 0.), vec2(44., 29.));
+        p.rect(
+            key,
+            8,
+            Color32::from_black_alpha(12),
+            Stroke::new(1_f32, Color32::from_black_alpha(49)),
+            StrokeKind::Inside,
+        );
+        p.text(
+            key.center(),
+            Align2::CENTER_CENTER,
+            "F8",
+            FontId::proportional(16.),
+            ink,
+        );
+        let center = r.left_center() + vec2(32., 0.);
+        p.circle_stroke(center, 9., Stroke::new(1.7_f32, ink));
+        p.line(
+            vec![center - vec2(0., 5.), center, center + vec2(4., 2.)],
+            Stroke::new(1.6_f32, ink),
+        );
+        p.text(
+            r.left_center() + vec2(55., 0.),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(19.),
+            ink,
+        );
     } else {
-        Stroke::new(1_f32, gray(59. + 95. * active + 43. * hover))
-    };
-    ui.painter().rect(
-        r.shrink(1.4 * pressed),
-        (r.height() * 0.35) as u8,
-        gray(38. + 32. * active + 13. * hover - 9. * pressed),
-        stroke,
-        StrokeKind::Inside,
-    );
-    ui.painter().text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(18.),
-        WHITE,
-    );
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(18.),
+            WHITE,
+        );
+    }
     response.clicked()
 }
 fn row(ui: &mut Ui, x: f32, y: f32, label: &str, value: impl Into<String>) -> bool {
@@ -166,6 +205,8 @@ struct App {
     demo: Demo,
     #[serde(skip)]
     motion: motion::Motion,
+    #[serde(skip)]
+    density: density::Density,
     tab: usize,
     selected: usize,
     draft: Option<Draft>,
@@ -217,7 +258,7 @@ impl App {
         let mut demo = Demo::default();
         demo.target(Source::Siege, true, Duration::ZERO);
         let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
-        if review.is_some() {
+        if review.is_some() && std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_none() {
             // Exercise rasterisation at different pixel densities without
             // touching Windows display settings or the interactive demo.
             let scale = match std::env::var("VESPER_REVIEW_SCALE").as_deref() {
@@ -231,6 +272,7 @@ impl App {
         Self {
             demo,
             motion: motion::Motion::default(),
+            density: density::Density::default(),
             tab: 0,
             selected: 0,
             draft: None,
@@ -329,13 +371,7 @@ impl App {
         }
         text(ui, 98., 38., "Vesper", 24., WHITE);
         text(ui, 187., 41., "DEMO", 13., MUTED);
-        ui.painter().rect(
-            rect(374., 12., 652., 56.),
-            28,
-            Color32::from_gray(23),
-            Stroke::new(1_f32, Color32::from_gray(43)),
-            StrokeKind::Inside,
-        );
+        surface(ui, rect(374., 12., 652., 56.), 28, Surface::Well);
         let tab_rect = |i: f32| rect(382. + 129. * i, 18., 120., 44.);
         let indicator = if self.review.is_some()
             || ui.style().animation_time == 0.
@@ -346,13 +382,12 @@ impl App {
             self.motion.indicator(now)
         };
         let alpha = tween(ui, ui.id().with("selection"), !self.settings);
-        ui.painter().rect(
-            tab_rect(indicator),
-            22,
-            Color32::from_gray(64).gamma_multiply(alpha),
-            Stroke::new(1_f32, Color32::from_gray(117).gamma_multiply(alpha)),
-            StrokeKind::Inside,
-        );
+        if alpha > 0. {
+            ui.scope(|ui| {
+                ui.set_opacity(alpha);
+                surface(ui, tab_rect(indicator), 22, Surface::Lens);
+            });
+        }
         for (i, label) in TABS.iter().enumerate() {
             let r = tab_rect(i as f32);
             let res = interaction(ui, r, label);
@@ -506,13 +541,14 @@ impl App {
         ) {
             self.go(2)
         }
-        if button(
+        if draw_button(
             ui,
             rect(944., 396., 404., 57.),
             format!(
-                "Save last {:.1} s                         F8",
+                "Save last {:.1} s",
                 self.demo.available(self.start.elapsed()).as_secs_f32()
             ),
+            true,
             true,
         ) {
             self.save()
@@ -1022,6 +1058,7 @@ impl App {
             "Esc                 Discard draft or close settings",
             "Tab                 Move keyboard focus",
             "Space             Activate focused button",
+            "F11                 Toggle fullscreen",
         ]
         .iter()
         .enumerate()
@@ -1278,6 +1315,45 @@ impl eframe::App for App {
             *count += 1;
             tray::report_draws(_frame, *count);
         }
+        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.review.is_none()
+            && !self.confirm_stop
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::F11,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+            })
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
+        }
+        if self.review.is_none() || std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_some() {
+            if self.review.is_some() && !full {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                ctx.request_repaint();
+                if self.start.elapsed() > Duration::from_secs(5) {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                return;
+            }
+            if self.density.fit(ctx) {
+                // A different font atlas invalidates cached page glyph UVs.
+                self.motion = motion::Motion::default();
+            }
+            if self.review.is_some()
+                && (!self.density.ready() || self.start.elapsed() < Duration::from_millis(350))
+            {
+                ctx.request_repaint();
+                return;
+            }
+        }
         self.draw(ctx);
     }
 
@@ -1349,8 +1425,9 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_gray(8)))
             .show(ctx, |ui| {
+                glass::background(ui);
                 let screen = ui.max_rect();
-                let scale = (screen.width() / 1400.).min(screen.height() / 860.);
+                let scale = density::fit_scale(screen.size());
                 let offset = screen.center().to_vec2() - vec2(700., 430.) * scale;
                 let layer = LayerId::new(Order::Middle, Id::new("shell"));
                 ctx.set_transform_layer(layer, emath::TSTransform::new(offset, scale));

@@ -14,6 +14,8 @@ Run `.\target\release\Vesper.exe` from the checkout. The shell simulates local a
 | Press F8 twice after warm-up begins | Two independent saves use the available history and appear newest first. F8 works while the demo has focus. Loss of source, replay off and low space cannot create a ready clip. |
 | Open the newest Library tile, mute Mic and queue a sample | Studio snapshots the selected clip, audio mix and playhead, limiting duration to the shorter of three seconds and available media. Cancel removes the queued job. |
 | Close and restore from the white V tray icon | The UI exits. The tray retains the in-memory session and recreates the view with playback paused. |
+| Right-click the tray icon | Open Vesper, save a demo clip to Library, switch demo replay on or off, stop a simulated recording, open Library, Capture or Settings, or confirm Quit. While editing, Resume preserves the draft and shortcuts that would discard it are disabled. |
+| Press F11 or maximise and restore | Text adapts to the physical window resolution. F11 toggles borderless fullscreen. |
 | Record on Home, then choose **Stop demo and quit** in Settings | **Keep open** and Escape preserve the session. F8 and page shortcuts are blocked while confirming. **Stop and quit** exits and discards the session. |
 
 `.\lab\check-tray.ps1 -Cycles 1 -Seconds 2 -Displays` checks a fresh process tree. In `runs/Displays-20261222-193809-764.json`, Windows UI Automation found all 18 Capture buttons inside the window on 3440 × 1440, both 2560 × 1440 monitors and the portrait 1080 × 1920 display. The first portrait check had exposed unscaled accessibility coordinates. The fix applies the same transform as the painted controls, including the page animation. All physical monitors reported 96 DPI. Mixed-DPI migration still requires a hardware check.
@@ -21,6 +23,14 @@ Run `.\target\release\Vesper.exe` from the checkout. The shell simulates local a
 In `runs/P23-20261222-193815-788.json` the static and minimised windows drew zero frames over two seconds each. Tray-only private working set was 1.99 MiB, with 2.75 MiB committed. Restore retained the test's 144 fps selection. Static private working set was 63.50 MiB. These are short samples. The 42–43 app draws per tab change include input and focus updates.
 
 Run `.\lab\review-ui.ps1` for the demo's own five tab screenshots, two editor drafts and Settings. The 24 PNGs in `runs/M1-20261222-194244-398/{100,125,150}/` use egui pixel densities of 1, 1.25 and 1.5 on the same 1400 × 860 surface. The separate input and accessibility tests exercise 1080p and 1440p with each scale. No Windows display settings are changed.
+
+## Fullscreen and tray update
+
+The renderer now sizes the font atlas to the physical pixels available per design point. A large change takes effect on the next frame. Smaller changes settle after 80 ms so a resize drag can reuse the previous atlas. The renderer discards cached transition glyphs on a density change. The graphite surfaces use cached lighting gradients, translucent fills, rounded vector edges and soft shadows. The effect stays within the app and never samples the desktop.
+
+Run `.\lab\review-ui.ps1 -Fullscreen` to capture only Vesper's render surface. The eight images in `runs/M1-20261222-202235-238/Fullscreen/` measured 2560 × 1440 at 1.6744186 pixels per design point. The 24 density comparisons in `runs/M1-20261222-202236-349/` use the fixed review surface. The 4K and mixed-scale resizing tests use simulated viewport inputs.
+
+Run `.\lab\check-tray.ps1 -Cycles 2 -Seconds 1 -Menu -Displays` to exercise a fresh demo. The test opened the Windows menu, verified its replay command changed after use, enabled replay again and saved a clip that appeared in Library. Left-click restore retained the 144 fps selection. All four monitors exposed 18 Capture buttons in bounds. Neither the static nor minimised view drew any frames in the one-second samples. The tray measured 2.00–2.21 MiB private working set. See `runs/Displays-20261222-202215-908.json` and `runs/P23-20261222-202221-908.json`.
 
 ## Reproduce the capture probe
 
