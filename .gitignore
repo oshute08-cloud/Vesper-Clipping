@@ -1,0 +1,15 @@
+/target/
+/.tools/
+/runs/
+*.etl
+*.mp4
+*.mkv
+*.mov
+*.exe
+*.7z
+*.msix
+.env*
+*.pfx
+*.key
+.vs/
+__pycache__/
