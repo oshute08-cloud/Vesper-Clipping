@@ -386,6 +386,9 @@ impl Recorder {
         .into();
     }
     pub fn poll(&mut self) {
+        self.refresh_state(false);
+    }
+    fn refresh_state(&mut self, meters: bool) {
         if let Some((hwnd, pid, born)) = self.identity {
             self.chosen = identify(hwnd as HWND).filter(|w| w.pid == pid && w.born == born);
             if self.chosen.is_none() {
@@ -400,7 +403,7 @@ impl Recorder {
             return;
         }
         let folder = self.folder();
-        if let Ok(meters) = fs::read_to_string(folder.join("levels")) {
+        if meters && let Ok(meters) = fs::read_to_string(folder.join("levels")) {
             for (level, value) in self.levels.iter_mut().zip(meters.split_whitespace()) {
                 *level = value.parse::<i16>().unwrap_or(-1).clamp(-2, 100);
             }
@@ -492,7 +495,7 @@ impl Recorder {
         }
         self.saved = count;
     }
-    pub fn tick(&mut self, ctx: &Context) {
+    pub fn tick(&mut self, ctx: &Context, capture_visible: bool) {
         if let Some((when, _)) = &self.feedback {
             if when.elapsed() > Duration::from_secs(5) {
                 self.feedback = None;
@@ -501,14 +504,20 @@ impl Recorder {
             }
         }
         if self.active || self.identity.is_some() {
-            if self
-                .last_read
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
-            {
-                self.poll();
+            let meters =
+                capture_visible && self.active && self.routes.0.iter().any(|&enabled| enabled);
+            let interval = Duration::from_millis(if meters || self.active && !self.armed {
+                200
+            } else if self.active {
+                500
+            } else {
+                1000
+            });
+            if self.last_read.is_none_or(|t| t.elapsed() >= interval) {
+                self.refresh_state(meters);
                 self.last_read = Some(Instant::now());
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(interval.saturating_sub(self.last_read.unwrap().elapsed()));
         }
     }
     pub fn hide_preview(&mut self) {

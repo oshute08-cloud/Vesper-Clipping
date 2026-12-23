@@ -23,6 +23,21 @@ class AudioTests(unittest.TestCase):
         t.append(1_200_000_000, 1, 1, b'ijkl'*480)
         self.assertEqual(len(t.packets),1)
 
+    def test_native_peak_and_legacy_reader(self):
+        from types import SimpleNamespace
+        pcm = struct.pack('<hh', -32768, 5)
+        for version, extra in [(b'PCM1', b''), (b'PCM2', struct.pack('<Q',32768))]:
+            t = sound.Track('Game')
+            packet = struct.pack('<QQII', 10000000,0,1,0)+extra+pcm
+            t.read(SimpleNamespace(stdout=io.BytesIO(version+packet)))
+            self.assertEqual(t.peak,32768)
+            self.assertEqual(t.cut(48000,1),(pcm,0))
+            t.live = True
+            audio = sound.Audio()
+            audio.tracks.append(t)
+            self.assertEqual(audio.meters(),'100 -2 -2')
+            self.assertEqual(audio.meters(),'0 -2 -2')
+
     def test_disabled_routes_do_not_activate(self):
         from unittest.mock import patch
         with patch.dict('os.environ', {'VESPER_AUDIO':''}), patch.object(sp,'Popen') as popen:

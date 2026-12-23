@@ -25,7 +25,7 @@ class Track:
         self.peak = 0
         self.buffered = 0
 
-    def append(self, stamp, position, flags, data):
+    def append(self, stamp, position, flags, data, peak=None):
         # Audio timestamps use QPC in 100 ns units. Ignore packets the
         # endpoint explicitly labels untrustworthy instead of shifting time.
         if not stamp or flags & 4:
@@ -51,26 +51,32 @@ class Track:
             self.buffered += len(data)
             while self.packets and (self.packets[0][0] < start-self.retention*RATE or self.buffered>self.retention*RATE*4):
                 self.buffered -= len(self.packets.popleft()[2])
-        samples = memoryview(data).cast('h')
-        self.peak = max(self.peak, max(samples), -min(samples))
+            if peak is None:  # Compatibility with PCM1 helpers.
+                samples = memoryview(data).cast('h')
+                peak = max(max(samples), -min(samples))
+            self.peak = max(self.peak, peak)
 
     def read(self, child):
         with child.stdout as source:
-            if source.read(4) != b'PCM1':
+            version = source.read(4)
+            if version not in (b'PCM1', b'PCM2'):
                 return
+            packet = struct.Struct('<QQIIQ' if version == b'PCM2' else '<QQII')
             self.opened = self.live = True
             try:
                 while True:
-                    header = source.read(24)
-                    if len(header) != 24:
+                    header = source.read(packet.size)
+                    if len(header) != packet.size:
                         break
-                    stamp, position, frames, flags = struct.unpack('<QQII', header)
+                    stamp, position, frames, flags, *peak = packet.unpack(header)
+                    if peak and peak[0] > 32768:
+                        break
                     if not 0 < frames <= RATE:
                         break
                     pcm = source.read(frames*4)
                     if len(pcm) != frames*4:
                         break
-                    self.append(stamp, position, flags, pcm)
+                    self.append(stamp, position, flags, pcm, *peak)
             finally:
                 self.live = False
 
@@ -129,8 +135,9 @@ class Audio:
             if not track:
                 values.append(-2)
             else:
-                values.append(min(100, track.peak*100//32768) if track.live else -1)
-                track.peak = 0
+                with track.lock:
+                    values.append(min(100, track.peak*100//32768) if track.live else -1)
+                    track.peak = 0
         return ' '.join(map(str, values))
 
     def snapshot(self, first, last, origin, freq, fps=120):

@@ -1,0 +1,23 @@
+# Capture performance trial
+
+The 23 December 2026 desktop trial used a 2240 × 1260 synthetic motion counter paced at 240 Hz. Vesper was open on Capture at 1080p120, 40 Mbps, 60 seconds, game audio only. The game was also open. No elevated trace session was used.
+
+| Replay | Preview | Measured seconds | Counter fps | p99 return interval (ms) | GPU % | Encoder % | Working set (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | Off | 19.65 | 239.80 | 4.765 | 46.57 | 0 | 134.41 |
+| On | Off | 25.55 | 239.73 | 4.696 | 50.96 | 11.48 | 227.70 |
+| On | On | 30.49 | 234.92 | 9.731 | 52.44 | 11.72 | 232.51 |
+| Off | On | 12.74 | 240.00 | 4.796 | 48.00 | 0 | 135.69 |
+
+The recorder emitted 8,292 packets for 8,292 slots, with 20 repeated input frames, zero recovered slots and zero encoder starvation. Recording lasted 69.1 seconds. No save was requested during this trial. A separate 60 fps recording test saved 85 frames with zero timing errors and 68,000 game audio samples without padding.
+
+The counter measures successful Present returns. A paced source can hide loss of headroom. The simultaneous preview and capture interval showed clustered misses. Repeat with reversed ordering and a matched foreground game workload before attributing the difference to the preview. GPU and encoder utilization are device-wide. Memory and CPU include the main release Vesper processes, wgc and audio helpers, excluding the Python bridge. The low complexity synthetic source compresses unusually well.
+
+## Repeat
+
+1. Open the main release, keep Capture visible and disable preview. Use the default profile and game audio only.
+2. Run `.\lab\profile-capture.ps1 -Seconds 115` from the checkout in PowerShell 7 with nvidia-smi available. Choose only the Vesper motion counter in the window picker.
+3. Leave replay off for approximately 25 seconds, start replay, then enable preview after 30 more seconds. Stop replay after a further 35 seconds. Keep the same window position throughout.
+4. After the counter exits, run `python -B lab/profile_capture.py runs/capture-<timestamp>` using the printed directory. Inspect the matching replay.json for encoder errors. The script infers state from worker lifetime and the persisted preview preference. It discards four initial samples and two trailing samples per state. Keep the selected source visible throughout.
+
+Local evidence is in `runs/capture-20261223-162430-994`, `runs/window-1798043096428422900` and `runs/window-1798042985908134000`.

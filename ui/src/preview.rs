@@ -8,6 +8,7 @@ use windows_sys::Win32::{
 pub struct Preview {
     key: (usize, usize),
     thumbnail: isize,
+    destination: Option<[i32; 4]>,
 }
 impl Drop for Preview {
     fn drop(&mut self) {
@@ -31,9 +32,14 @@ impl Preview {
                 if DwmRegisterThumbnail(owner as HWND, source as HWND, &mut thumbnail) < 0 {
                     return false;
                 }
-                *slot = Some(Self { key, thumbnail });
+                *slot = Some(Self {
+                    key,
+                    thumbnail,
+                    destination: None,
+                });
             }
-            let handle = slot.as_ref().unwrap().thumbnail;
+            let preview = slot.as_mut().unwrap();
+            let handle = preview.thumbnail;
             let mut size = SIZE { cx: 0, cy: 0 };
             if DwmQueryThumbnailSourceSize(handle, &mut size) < 0 || size.cx <= 0 || size.cy <= 0 {
                 *slot = None;
@@ -48,13 +54,19 @@ impl Preview {
             let source = vec2(size.cx as f32, size.cy as f32);
             let fit = (area.width() / source.x).min(area.height() / source.y);
             let r = Rect::from_center_size(area.center(), source * fit);
+            let destination =
+                [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
+            if preview.destination == Some(destination) {
+                return true;
+            }
+            let [left, top, right, bottom] = destination;
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
                 rcDestination: RECT {
-                    left: (r.left() * scale).round() as i32,
-                    top: (r.top() * scale).round() as i32,
-                    right: (r.right() * scale).round() as i32,
-                    bottom: (r.bottom() * scale).round() as i32,
+                    left,
+                    top,
+                    right,
+                    bottom,
                 },
                 opacity: 255,
                 fVisible: 1,
@@ -64,6 +76,7 @@ impl Preview {
                 *slot = None;
                 return false;
             }
+            preview.destination = Some(destination);
         }
         true
     }

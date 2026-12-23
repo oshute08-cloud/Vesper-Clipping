@@ -107,9 +107,9 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
     ComPtr<IAudioCaptureClient> reader;
     check(client->GetService(IID_PPV_ARGS(&reader)));
     HANDLE handles[]={host.get(),bridge.get(),event.get(),source.get()};
-    std::vector<BYTE> block(48000*4);
+    std::vector<int16_t> block(48000*2);
     check(client->Start());
-    if (fwrite("PCM1",1,4,stdout)!=4 || fflush(stdout)) throw E_FAIL;
+    if (fwrite("PCM2",1,4,stdout)!=4 || fflush(stdout)) throw E_FAIL;
     for (;;) {
         DWORD result=WaitForMultipleObjects(source?4:3,handles,FALSE,500);
         if (result==WAIT_TIMEOUT) continue;
@@ -123,14 +123,23 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
             UINT64 position{},qpc{};
             check(reader->GetBuffer(&data,&frames,&status,&position,&qpc));
             size_t bytes=size_t(frames)*4;
-            if (bytes<=block.size()) {
+            if (frames<=block.size()/2) {
                 if (status&AUDCLNT_BUFFERFLAGS_SILENT) memset(block.data(),0,bytes);
                 else if (data) memcpy(block.data(),data,bytes);
-                else status|=AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR;
+                else { memset(block.data(),0,bytes); status|=AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR; }
             }
             check(reader->ReleaseBuffer(frames));
-            if (bytes>block.size()||!frames) throw E_FAIL;
-            UINT64 header[]={qpc,position,UINT64(frames)|(UINT64(status)<<32)};
+            if (frames>block.size()/2||!frames) throw E_FAIL;
+            // Pass one absolute peak per packet. Widen before negating -32768.
+            int peak=0;
+            if (!(status&AUDCLNT_BUFFERFLAGS_SILENT)) {
+                for (size_t i=0; i<2*size_t(frames); ++i) {
+                    const int value=block[i];
+                    const int magnitude=value<0 ? -value : value;
+                    if (magnitude>peak) peak=magnitude;
+                }
+            }
+            UINT64 header[]={qpc,position,UINT64(frames)|(UINT64(status)<<32),UINT64(peak)};
             if (fwrite(header,1,sizeof(header),stdout)!=sizeof(header)||
                 fwrite(block.data(),1,bytes,stdout)!=bytes||fflush(stdout)) throw E_FAIL;
         }

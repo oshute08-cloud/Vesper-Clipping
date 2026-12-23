@@ -91,7 +91,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     def control(child):
         polls = 0
         previous = None
-        while not done.wait(.04):
+        # Desktop save and stop events wake the native worker directly.
+        while not done.wait(.16 if owner else .04):
             try:
                 if (folder / 'stop').exists():
                     child.stdin.write(b'Q')
@@ -99,7 +100,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     return
                 if owner:
                     polls += 1
-                    if polls % 4 == 0 and audio.tracks:
+                    if audio.tracks:
                         levels = audio.meters()
                         if levels != previous:
                             try:
@@ -109,7 +110,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                                 previous = levels
                             except OSError:
                                 pass
-                    if polls % 25 == 0:
+                    if polls % 6 == 0:
                         status.flush()
                     continue
                 (folder / 'save').unlink()

@@ -210,6 +210,7 @@ int wmain(int argc, wchar_t** argv) try {
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     bool announced = false;
     bool stopping = false;
+    Tick nextControlCheck = start;
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     while (now() < end && (!picker || !picker->done())) {
         const DWORD result = keys
@@ -220,7 +221,10 @@ int wmain(int argc, wchar_t** argv) try {
             if (continuous && result==WAIT_OBJECT_0+5) { stopping=true; keys->release(); }
             if (continuous && result==WAIT_OBJECT_0+6 && !stopping)
                 keys->request(*sink,start+f,f,picker->limit());
-            if (selected) {
+            // Desktop events wake the wait directly. The bridge pipe is
+            // only a fallback and a liveness check in continuous mode.
+            if (selected && (!continuous || now() >= nextControlCheck)) {
+                nextControlCheck = now()+f/20;
                 DWORD bytes{};
                 if (!PeekNamedPipe(control,nullptr,0,nullptr,&bytes,nullptr)) break;
                 if (bytes) {
@@ -231,6 +235,8 @@ int wmain(int argc, wchar_t** argv) try {
                     if (command == 'S' && !PostThreadMessageW(GetCurrentThreadId(),WM_HOTKEY,0x5653,MAKELPARAM(0,VK_F8)))
                         winrt::throw_last_error();
                 }
+            }
+            if (selected) {
                 if (!announced && now() >= start+f) {
                     fprintf(stderr,"ARMED\n");
                     announced = true;

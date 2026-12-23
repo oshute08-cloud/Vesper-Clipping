@@ -1948,7 +1948,10 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ctx: &Context) {
         #[cfg(windows)]
-        self.recorder.tick(ctx);
+        self.recorder.tick(
+            ctx,
+            self.tab == 2 && !self.settings && !self.confirm_stop && !self.recorder.controls,
+        );
         #[cfg(windows)]
         if self.shelf.is_some() {
             if let Some(path) = self.recorder.play.take() {
@@ -2012,7 +2015,12 @@ impl App {
                 }
             }
         }
-        if self.demo.enabled
+        #[cfg(windows)]
+        let demo_visible = self.shelf.is_none();
+        #[cfg(not(windows))]
+        let demo_visible = true;
+        if demo_visible
+            && self.demo.enabled
             && self.demo.source == Source::Siege
             && self.demo.available(self.start.elapsed()).as_secs()
                 < u64::from(self.demo.profile.seconds)
