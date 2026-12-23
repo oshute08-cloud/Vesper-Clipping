@@ -1951,6 +1951,7 @@ impl App {
         self.recorder.tick(
             ctx,
             self.tab == 2 && !self.settings && !self.confirm_stop && !self.recorder.controls,
+            self.shelf.as_ref().map_or(0, |lib| lib.owner),
         );
         #[cfg(windows)]
         if self.shelf.is_some() {

@@ -1,12 +1,14 @@
 """Desktop replay bridge. One explicit window, no display fallback."""
 import argparse
 import csv
+import ctypes as ct
 import json
 import os
 from pathlib import Path
 import re
 import subprocess as sp
 import threading
+import time
 from sound import Audio
 
 from replay import ROOT, BIN, HIDDEN, receive, receive_live, measure_saves
@@ -35,6 +37,41 @@ class StatusFile:
             self.pending = None
 
 
+# These conditions are transient. Identity, hotkey and storage failures are terminal.
+INTERRUPTIONS = {
+    'Source resized': 'resize', 'Selected window unavailable': 'hidden',
+    'Selected window too small': 'small', 'Source frame timeout': 'frames',
+    'Capture deadline missed': 'deadline', 'Source stalled or encoder busy': 'gap',
+}
+
+
+def wait_for_window(folder, owner, hwnd, pid, delay):
+    # A stopped tray must never restart recording. The native worker also
+    # validates the process creation time before opening WGC on each attempt.
+    kernel, user = ct.windll.kernel32, ct.windll.user32
+    kernel.OpenProcess.restype = ct.c_void_p
+    handle = kernel.OpenProcess(0x100000, False, owner)
+    if not handle:
+        return False
+    window = ct.c_void_p(hwnd)
+    until = time.monotonic()+delay
+    try:
+        while not (folder/'stop').exists():
+            if kernel.WaitForSingleObject(ct.c_void_p(handle), 0) != 258:
+                return False
+            current = ct.c_ulong()
+            user.GetWindowThreadProcessId(window, ct.byref(current))
+            if current.value != pid:
+                raise RuntimeError('Selected window closed')
+            visible, minimized = user.IsWindowVisible(window), user.IsIconic(window)
+            if time.monotonic() >= until and visible and not minimized:
+                return True
+            time.sleep(.2)
+        return False
+    finally:
+        kernel.CloseHandle(ct.c_void_p(handle))
+
+
 def record(folder, hwnd, pid, born, seconds=120, owner=None):
     fps, mbps, history = (120, 40, 60)
     if owner:
@@ -42,7 +79,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         if (fps not in (30,60,120,144,240) or mbps not in (25,40,60)
                 or history not in (15,30,60,120) or history*mbps > 3600):
             raise ValueError('Unsupported replay profile')
-    audio = Audio(history)
+    interruption = None
+    attempts = consecutive = 0
     status = StatusFile(folder)
     lock = threading.Lock()
     latest = ''
@@ -62,7 +100,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 latest = message[6:]
             if message in ('hotkey', 'source', 'gap'):
                 reason = message
-            if message in ('armed', 'stopping'):
+            if message in ('armed', 'stopping', 'recovering'):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
@@ -70,6 +108,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
             status.flush(state)
 
     def listen(child):
+        nonlocal interruption
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
             if msg == 'ARMED':
@@ -80,13 +119,15 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 event('request ' + msg.split()[2])
             elif msg.startswith(('F8 unavailable', 'Shortcut unavailable')):
                 event('hotkey')
+            elif owner and msg in INTERRUPTIONS:
+                interruption = INTERRUPTIONS[msg]
+                event('recovering')
             elif msg in ('Source resized', 'Window identity lost', 'Selected window unavailable',
                          'Selected process changed', 'Selected window too small'):
                 event('source')
             elif msg in ('Source stalled or encoder busy', 'Capture deadline missed'):
                 event('gap')
 
-    done = threading.Event()
 
     def control(child):
         polls = 0
@@ -129,38 +170,72 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                '6', '1', '0', 'cs16', 'f8', str(born)]
     if owner:
         command.extend(map(str, (owner, fps, mbps, history)))
-    with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
-                  creationflags=HIDDEN) as child:
-        threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
-        watchdog = threading.Timer(seconds+65, child.kill)
-        if not owner:
-            watchdog.start()
-        for thread in threads:
-            thread.start()
-        try:
-            if owner:
-                audio.start(BIN / 'audio.exe', pid, born, child.pid)
-                destination = os.environ.get('VESPER_CLIP_DIR')
-                report = receive_live(child.stdout, Path(destination) if destination else folder,
-                                      event, session=folder.name[7:] if destination else None, audio=audio,
-                                      fps=fps, history=history)
-                report.update(fps=fps, mbps=mbps, history=history)
-            else:
-                report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
-            if child.wait(timeout=10):
-                raise RuntimeError('Capture failed')
-        finally:
-            done.set()
-            audio.close()
-            child.stdout.close()
-            try:
-                child.wait(timeout=10)
-            except sp.TimeoutExpired:
-                child.kill()
-                child.wait()
-            watchdog.cancel()
+
+    def run_once():
+        with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
+                      creationflags=HIDDEN) as child:
+            threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
+            watchdog = threading.Timer(seconds+65, child.kill)
+            if not owner:
+                watchdog.start()
             for thread in threads:
-                thread.join()
+                thread.start()
+            try:
+                if owner:
+                    audio.start(BIN / 'audio.exe', pid, born, child.pid)
+                    destination = os.environ.get('VESPER_CLIP_DIR')
+                    report = receive_live(child.stdout, Path(destination) if destination else folder,
+                                          event, session=session if destination or attempts else None, audio=audio,
+                                          fps=fps, history=history)
+                    report.update(fps=fps, mbps=mbps, history=history)
+                else:
+                    report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
+                if child.wait(timeout=10):
+                    raise RuntimeError('Capture failed')
+            finally:
+                done.set()
+                audio.close()
+                child.stdout.close()
+                try:
+                    child.wait(timeout=10)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                watchdog.cancel()
+                for thread in threads:
+                    thread.join()
+        return report
+
+    while True:
+        done = threading.Event()
+        audio = Audio(history)
+        interruption = None
+        started = time.monotonic()
+        # Slot numbers reset after reconnection. Use a fresh numeric file ID.
+        session = folder.name[7:] if not attempts else str(time.time_ns())
+        try:
+            report = run_once()
+            report['reconnections'] = attempts
+            break
+        except (ValueError, RuntimeError, EOFError, OSError):
+            if not owner or not interruption or phase == 'stopping':
+                raise
+            attempts += 1
+            consecutive = 1 if time.monotonic()-started > 15 else min(5,consecutive+1)
+            try:
+                (folder/'recovery.json').write_text(json.dumps(dict(
+                    count=attempts, last=interruption, saved=saved, at=time.time())))
+            except OSError:
+                pass
+            event('recovering')
+            try:
+                resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1))
+            except RuntimeError:
+                event('source')
+                raise
+            if not resume or (folder/'stop').exists():
+                event('ended')
+                return
     if not owner:
         with (folder / 'encode.csv').open() as trace:
             measure_saves(report['native'], report['clips'], csv.DictReader(trace))

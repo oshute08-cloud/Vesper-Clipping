@@ -15,7 +15,7 @@ unsafe extern "C" {
         height: *mut u32,
         duration: *mut f64,
     ) -> i32;
-    fn vesper_open(owner: usize, path: *const u16) -> *mut c_void;
+    fn vesper_open(owner: usize, path: *const u16, tracks: u32) -> *mut c_void;
     fn vesper_close(p: *mut c_void);
     fn vesper_place(p: *mut c_void, x: i32, y: i32, w: i32, h: i32);
     fn vesper_state(p: *mut c_void, position: *mut f64, duration: *mut f64) -> i32;
@@ -72,7 +72,56 @@ pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
     )
 }
 
+// Only apply Vesper's stream layout to files with a verified Mix followed
+// by known isolated audio tracks. Leave ordinary imported videos alone.
+fn audio_tracks(path: &Path) -> Option<Vec<String>> {
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new(recorder::root().join(".tools/ffprobe.exe"))
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-show_entries",
+            "stream=index,codec_type:stream_tags=handler_name",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let streams = data["streams"].as_array()?;
+    if !(4..=5).contains(&streams.len()) || streams[0]["codec_type"] != "video" {
+        return None;
+    }
+    let mut tracks = Vec::new();
+    for (i, s) in streams.iter().enumerate().skip(1) {
+        let label = s["tags"]["handler_name"].as_str()?;
+        if s["index"] != i
+            || s["codec_type"] != "audio"
+            || !(if i == 1 {
+                label == "Mix"
+            } else {
+                TRACKS.contains(&label)
+            })
+        {
+            return None;
+        }
+        tracks.push(label.to_owned());
+    }
+    Some(tracks)
+}
+
 pub struct Player {
+    tracks: Vec<String>,
+    selected: usize,
     handle: NonNull<c_void>,
     bounds: [i32; 4],
     pub path: PathBuf,
@@ -99,9 +148,19 @@ impl Player {
         if !path.is_file() || !path.is_absolute() {
             return None;
         }
-        let handle = NonNull::new(unsafe { vesper_open(owner, wide(&path).as_ptr()) })?;
+        let mut tracks = audio_tracks(&path).unwrap_or_default();
+        let open = |count| NonNull::new(unsafe { vesper_open(owner, wide(&path).as_ptr(), count) });
+        let handle = open(tracks.len() as u32).or_else(|| {
+            if tracks.is_empty() {
+                return None;
+            }
+            tracks.clear();
+            open(0)
+        })?;
         Some(Self {
             handle,
+            tracks,
+            selected: 0,
             path,
             bounds: [0; 4],
             position: 0.,
@@ -123,6 +182,29 @@ impl Player {
     fn command(&mut self, action: i32, value: f64) -> bool {
         self.error = unsafe { vesper_control(self.handle.as_ptr(), action, value) } == 0;
         !self.error
+    }
+    fn cycle_audio(&mut self) {
+        let next = (self.selected + 1) % self.tracks.len();
+        let playing = self.state == 2;
+        let position = self.position;
+        if self.command(6, next as f64) {
+            self.selected = next;
+            self.seek(position);
+            if self.muted || !playing {
+                self.command(3, 1.);
+            }
+            self.command(1, 0.);
+            if !playing {
+                self.command(0, 0.);
+                self.seek(position);
+                if !self.muted {
+                    self.command(3, 0.);
+                }
+            }
+            if self.rate != 1 && !self.command(4, [0.5, 1., 1.5, 2.][self.rate]) {
+                self.rate = 1;
+            }
+        }
     }
     fn seek(&mut self, seconds: f64) {
         self.command(2, seconds.clamp(0., (self.duration - 0.01).max(0.)));
@@ -185,7 +267,7 @@ impl Player {
             || (!hide
                 && button(
                     ui,
-                    rect(602. + dx * 0.5, 733. + dy, 178., 44.),
+                    rect(562. + dx * 0.5, 733. + dy, 150., 44.),
                     if full {
                         "Exit fullscreen"
                     } else {
@@ -313,6 +395,17 @@ impl Player {
             19.,
             WHITE,
         );
+        if !self.tracks.is_empty()
+            && button(
+                ui,
+                rect(724. + dx * 0.5, y, 169., 44.),
+                format!("Audio   {}  ›", self.tracks[self.selected]),
+                false,
+            )
+            && !blocked
+        {
+            self.cycle_audio();
+        }
         if self.state == 3 && button(ui, rect(905. + dx, y, 154., 44.), "Next frame", false) {
             self.command(5, 0.);
         }
@@ -402,11 +495,35 @@ mod tests {
         wait(&mut movie, |m| {
             m.state == 2 && m.position > 0.3 && m.duration > 10.
         });
+        if std::env::var_os("VESPER_MULTITRACK_TEST").is_some() {
+            assert_eq!(movie.tracks, ["Mix", "Game", "Mic", "Discord"]);
+            let selected = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 8, 0.) };
+            println!("Windows initial audio mask {}", unsafe {
+                vesper_control(movie.handle.as_ptr(), 7, 0.)
+            });
+            assert_eq!(selected(&movie), 0);
+            movie.cycle_audio();
+            wait(&mut movie, |m| m.state == 2 && m.position > 0.55);
+            assert_eq!(selected(&movie), 1);
+        }
         assert!(movie.command(0, 0.));
         wait(&mut movie, |m| m.state == 3);
         movie.seek(8.);
         assert!(!movie.error);
         wait(&mut movie, |m| (7.9..8.2).contains(&m.position));
+        if std::env::var_os("VESPER_MULTITRACK_TEST").is_some() {
+            for index in [2, 3, 0] {
+                movie.cycle_audio();
+                std::thread::sleep(Duration::from_millis(150));
+                wait(&mut movie, |m| {
+                    m.state == 3 && (7.9..8.2).contains(&m.position)
+                });
+                assert_eq!(
+                    unsafe { vesper_control(movie.handle.as_ptr(), 8, 0.) },
+                    index
+                );
+            }
+        }
         assert!(movie.command(1, 0.));
         wait(&mut movie, |m| m.state == 2 && m.position > 8.3);
         let ctx = Context::default();

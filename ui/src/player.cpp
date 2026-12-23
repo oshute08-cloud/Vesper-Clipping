@@ -19,7 +19,18 @@ struct Player {
     Apartment apartment;
     HWND surface{};
     ComPtr<IMFPMediaPlayer> media;
+    ComPtr<IMFPMediaItem> item;
+    DWORD tracks{};
+    int initial=0;
+    bool select(DWORD track) {
+        if (!item || track>=tracks) return false;
+        for (DWORD i=0;i<tracks;++i) {
+            if (FAILED(item->SetStreamSelection(i+1,i==track))) return false;
+        }
+        return SUCCEEDED(media->SetMediaItem(item.Get()));
+    }
     ~Player() {
+        item.Reset();
         if (media) { media->Shutdown(); media.Reset(); }
         if (IsWindow(surface)) DestroyWindow(surface);
     }
@@ -87,13 +98,30 @@ int vesper_thumbnail(const wchar_t* path, unsigned char* pixels, unsigned int* w
 
 // Media Foundation presents directly to a child of the current Vesper window.
 // Only the window thread creates, controls and destroys this object.
-Player* vesper_open(HWND owner, const wchar_t* path) {
+Player* vesper_open(HWND owner, const wchar_t* path, unsigned tracks) {
     if (!IsWindow(owner)) return nullptr;
     auto* p = new(std::nothrow) Player;
     if (!p) return nullptr;
     p->surface = CreateWindowExW(0,L"STATIC",nullptr,WS_CHILD|WS_DISABLED|SS_BLACKRECT,
         0,0,640,360,owner,nullptr,GetModuleHandleW(nullptr),nullptr);
-    if (!p->surface || FAILED(MFPCreateMediaPlayer(path,TRUE,0,nullptr,p->surface,&p->media))) {
+    if (!p->surface || FAILED(MFPCreateMediaPlayer(tracks?nullptr:path,!tracks,0,nullptr,p->surface,&p->media))) {
+        delete p;
+        return nullptr;
+    }
+    if (tracks) {
+        DWORD count{};
+        if (FAILED(p->media->CreateMediaItemFromURL(path,TRUE,0,&p->item)) ||
+            FAILED(p->item->GetNumberOfStreams(&count)) || count!=tracks+1) {
+            delete p;
+            return nullptr;
+        }
+        p->tracks=tracks;
+        for (DWORD i=0;i<tracks;++i) {
+            BOOL enabled{};
+            if (SUCCEEDED(p->item->GetStreamSelection(i+1,&enabled)) && enabled) p->initial|=1<<i;
+        }
+    }
+    if (tracks && (!p->select(0) || FAILED(p->media->Play()))) {
         delete p;
         return nullptr;
     }
@@ -128,6 +156,19 @@ int vesper_control(Player* p, int action, double value) {
         case 3: return SUCCEEDED(media->SetMute(value!=0));
         case 4: return SUCCEEDED(media->SetRate(static_cast<float>(value)));
         case 5: return SUCCEEDED(media->FrameStep());
+        case 6: return p->select(static_cast<DWORD>(value));
+        case 7: return p->initial;
+        case 8: {
+            ComPtr<IMFPMediaItem> item;
+            if (FAILED(media->GetMediaItem(&item)) || !item) return -1;
+            int selected=-1;
+            for (DWORD i=0;i<p->tracks;++i) {
+                BOOL enabled{};
+                if (FAILED(item->GetStreamSelection(i+1,&enabled))) return -1;
+                if (enabled) { if (selected!=-1) return -1; selected=int(i); }
+            }
+            return selected;
+        }
         default: return 0;
     }
 }

@@ -72,3 +72,9 @@ class AudioTests(unittest.TestCase):
                 for j,hz in enumerate((440,880,1320),1):
                     level=abs(sum(s*math.sin(2*math.pi*i*hz/48000) for i,s in enumerate(samples)))/2400
                     self.assertEqual(level>1000,index in (0,j),(index,hz,level))
+                    if index == 0 and j == 1:
+                        game = level
+                    if index == 0 and j == 3:
+                        self.assertAlmostEqual(level/game, .5, delta=.06)
+                    if index == j == 3:
+                        self.assertGreater(level, 3300)

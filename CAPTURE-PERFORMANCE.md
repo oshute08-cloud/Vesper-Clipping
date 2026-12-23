@@ -13,6 +13,14 @@ The recorder emitted 8,292 packets for 8,292 slots, with 20 repeated input frame
 
 The counter measures successful Present returns. A paced source can hide loss of headroom. The simultaneous preview and capture interval showed clustered misses. Repeat with reversed ordering and a matched foreground game workload before attributing the difference to the preview. GPU and encoder utilization are device-wide. Memory and CPU include the main release Vesper processes, wgc and audio helpers, excluding the Python bridge. The low complexity synthetic source compresses unusually well.
 
+## Stationary Siege run and follow-up
+
+Before the reconnect and independent preview visibility changes, the 2560 × 1440 aiming-lane session `window-1798048467596863800` ran for 332.60 seconds at 1080p120. It produced 39,912 encoded slots, including 4,163 repeats and no encoder starvation. The totals include time with the game in the background. The video pool allocated 307,888,128 bytes. Two game-audio replays passed full decode and packet grid validation, with zero padded audio samples. Dispatch-to-ready took 3.193 and 3.136 seconds. Run `python -B lab/check_soak.py <replay.json> <clip-folder>` for a comparable run with at least two full clips.
+
+The foreground HUD showed 142–145 fps across six baseline readings and 134–145 fps across recording spot checks. These sparse readings include the cost of observing the window. Standard-user PresentMon access was denied. They cannot establish frame-time percentiles or a causal FPS difference.
+
+The final recovery test `window-1798058850802559500` used a synthetic presentation stall followed by a window minimise/restore. It completed two reconnects and three saves. The preview uses a separate visibility check while registered so a blocked UI repaint need not keep the thumbnail visible. The desktop geometry check passed on Siege, but the updated background visibility behavior still needs a foreground game retest.
+
 ## Repeat
 
 1. Open the main release, keep Capture visible and disable preview. Use the default profile and game audio only.

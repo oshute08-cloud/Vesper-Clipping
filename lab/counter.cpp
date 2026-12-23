@@ -17,7 +17,8 @@ static void check(HRESULT hr) {
 struct Row { int slot; Tick deadline, before, after; HRESULT hr; };
 int wmain(int argc, wchar_t** argv) {
     const bool geometry = argc == 6 && wcscmp(argv[4], L"--geometry") == 0;
-    if (!geometry && argc != 4 && (argc != 5 || wcscmp(argv[4], L"--levels") != 0)) return 1;
+    const bool interruption = argc==5 && !wcscmp(argv[4],L"--interruption");
+    if (!interruption && !geometry && argc != 4 && (argc != 5 || wcscmp(argv[4], L"--levels") != 0)) return 1;
     const int hz = _wtoi(argv[1]), seconds = _wtoi(argv[2]);
     if ((hz != 120 && hz != 240) || seconds < 1 || seconds > 240) return 1;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -30,7 +31,7 @@ int wmain(int argc, wchar_t** argv) {
     wc.lpszClassName = L"VesperMotionSource";
     if (!RegisterClassW(&wc)) return 2;
     HWND window = CreateWindowExW(WS_EX_NOACTIVATE,wc.lpszClassName,L"Vesper motion counter",
-        WS_POPUP,0,0,w,h,nullptr,nullptr,instance,nullptr);
+        interruption ? WS_OVERLAPPEDWINDOW : WS_POPUP,0,0,w,h,nullptr,nullptr,instance,nullptr);
     if(!window) return 2;
     DXGI_SWAP_CHAIN_DESC desc{};
     desc.BufferDesc.Width=w; desc.BufferDesc.Height=h;
@@ -66,7 +67,22 @@ int wmain(int argc, wchar_t** argv) {
     if(!timer) return 4;
     printf("hwnd=%llu frequency=%lld\n",reinterpret_cast<unsigned long long>(window),f); fflush(stdout);
     const Tick start=now();
+    bool interrupted=false, minimized=false;
     for(int slot=0;slot<hz*seconds;++slot) {
+        // A synthetic presentation outage without destroying the selected window.
+        if (interruption && !interrupted && slot>=hz*5) { interrupted=true; Sleep(2400); }
+        if (interruption && !minimized && slot>=hz*12) {
+            minimized=true;
+            ShowWindow(window,SW_SHOWMINNOACTIVE);
+            const Tick resume=now()+f*26/10;
+            while(now()<resume) {
+                MSG message{};
+                while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&message);
+                Sleep(10);
+            }
+            ShowWindow(window,SW_RESTORE);
+            if (IsIconic(window)) return 6;
+        }
         MSG msg{};
         while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&msg);
         if(!IsWindow(window)) break;

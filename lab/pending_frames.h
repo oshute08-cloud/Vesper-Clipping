@@ -5,6 +5,10 @@
 #include <utility>
 
 namespace replay {
+// Bound continuous catch-up by elapsed time across every supported frame rate.
+constexpr bool canCatchUp(int64_t lag, int64_t hz) {
+    return lag >= 0 && lag*4 <= hz;
+}
 struct Pending {
     int64_t stamp, acquired;
     size_t sample;

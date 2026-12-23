@@ -218,7 +218,11 @@ def inputs(tracks):
         names = list(tracks)
         if len(names)>1:
             sources = ''.join(f'[{i}:a]' for i in range(1,len(names)+1))
-            args += ['-filter_complex', sources+f'amix=inputs={len(names)}:normalize=0,alimiter=latency=1[mix]']
+            # Keep isolated tracks untouched. Leave room for game sounds when
+            # voice chat is present in the default mix.
+            weights = ' '.join('0.5' if n == 'Discord' and 'Game' in names else '1' for n in names)
+            args += ['-filter_complex', sources+f"amix=inputs={len(names)}:weights='{weights}':normalize=0,"
+                     "alimiter=latency=1[mix]"]
             maps = ['-map', '[mix]'] + maps
             names.insert(0, 'Mix')
         for i, name in enumerate(names):

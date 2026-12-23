@@ -103,7 +103,7 @@ fn windows() -> Vec<Window> {
     result
 }
 
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -170,6 +170,8 @@ pub(super) struct Recorder {
     pub profile: Profile,
     #[serde(skip)]
     preview: Option<preview::Preview>,
+    #[serde(skip)]
+    covered: bool,
     routes: Routes,
     #[serde(skip)]
     levels: [i16; 3],
@@ -362,6 +364,9 @@ impl Recorder {
         if !self.active || (!stop && !self.armed) {
             return;
         }
+        // A native event only reaches a running worker. Persist Stop across
+        // the gap between a failed capture and its replacement.
+        let cancelled = stop && fs::write(self.folder().join("stop"), []).is_ok();
         let action = if stop { "stop" } else { "save" };
         let name: Vec<u16> = format!("Local\\Vesper-window-{}-{action}\0", self.id)
             .encode_utf16()
@@ -376,7 +381,7 @@ impl Recorder {
                 ok
             }
         };
-        self.status = if !sent && (!stop || fs::write(self.folder().join("stop"), []).is_err()) {
+        self.status = if !sent && !cancelled {
             "Command unavailable. Check capture."
         } else if stop {
             "Stopping…"
@@ -454,6 +459,11 @@ impl Recorder {
                         count = 0;
                     }
                 }
+                "recovering" => {
+                    self.armed = false;
+                    self.levels = [-2; 3];
+                    self.status = "Reconnecting to game · Replay will refill".into();
+                }
                 "armed" => {
                     self.armed = true;
                     self.status = "Buffering selected window".into();
@@ -495,7 +505,12 @@ impl Recorder {
         }
         self.saved = count;
     }
-    pub fn tick(&mut self, ctx: &Context, capture_visible: bool) {
+    pub fn tick(&mut self, ctx: &Context, capture_visible: bool, owner: usize) {
+        self.covered = capture_visible
+            && self
+                .chosen
+                .as_ref()
+                .is_some_and(|w| preview::covered(owner, w.handle));
         if let Some((when, _)) = &self.feedback {
             if when.elapsed() > Duration::from_secs(5) {
                 self.feedback = None;
@@ -504,8 +519,10 @@ impl Recorder {
             }
         }
         if self.active || self.identity.is_some() {
-            let meters =
-                capture_visible && self.active && self.routes.0.iter().any(|&enabled| enabled);
+            let meters = capture_visible
+                && !self.covered
+                && self.active
+                && self.routes.0.iter().any(|&enabled| enabled);
             let interval = Duration::from_millis(if meters || self.active && !self.armed {
                 200
             } else if self.active {
@@ -629,6 +646,8 @@ impl Recorder {
             ui.painter().rect_filled(area, 16, Color32::from_gray(8));
             let hint = if !self.profile.preview {
                 "Preview off"
+            } else if self.covered {
+                "Preview paused while covered"
             } else if let Some(w) = &self.chosen {
                 if blocked
                     || self.controls
@@ -752,6 +771,8 @@ impl Recorder {
             390.,
             if self.armed {
                 "Buffering"
+            } else if self.status.starts_with("Reconnecting") && self.active {
+                "Reconnecting"
             } else if self.active {
                 "Busy"
             } else {
@@ -978,6 +999,87 @@ mod tests {
         assert!(!view.active && !view.armed);
         assert_eq!(view.saved, 1);
         assert!(view.status.contains("Window"));
+    }
+
+    #[test]
+    fn recovering_preserves_saved_clips_and_disables_save() {
+        let mut r = Recorder {
+            active: true,
+            armed: true,
+            ..Default::default()
+        };
+        r.apply("live 1 Vesper-123-4.mp4\nrecovering\n");
+        assert!(r.active && !r.armed && r.latest_path().is_some());
+        r.apply("live 1 Vesper-123-4.mp4\narmed\n");
+        assert!(r.active && r.armed && r.saved == 1);
+    }
+
+    #[test]
+    #[ignore = "Windows desktop, synthetic interruption, NVENC and game-only audio"]
+    fn interruption_roundtrip() {
+        let trace = root()
+            .join("runs")
+            .join(format!("interruption-{}.csv", nonce()));
+        let mut counter = Command::new(root().join("target/release/counter.exe"))
+            .args(["120", "24"])
+            .arg(trace)
+            .arg("--interruption")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let mut r = Recorder {
+            chosen: windows().into_iter().find(|w| w.pid == counter.id()),
+            hotkey: hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap(),
+            destination: Some(
+                root()
+                    .join("runs")
+                    .join(format!("recovery-clips-{}", nonce())),
+            ),
+            ..Default::default()
+        };
+        fs::create_dir(r.destination.as_ref().unwrap()).unwrap();
+        r.start().unwrap();
+        println!("Testing {:?}", r.folder());
+        let start = Instant::now();
+        let mut requested = 0;
+        let mut reconnecting = false;
+        let mut minimized = false;
+        while r.active && start.elapsed() < Duration::from_secs(21) {
+            std::thread::sleep(Duration::from_millis(75));
+            r.poll();
+            reconnecting |= r.status.starts_with("Reconnecting");
+            if r.armed && requested == r.saved && (requested == 0 || requested == 1 && reconnecting)
+            {
+                std::thread::sleep(Duration::from_millis(550));
+                r.command(false);
+                requested += 1;
+            }
+            minimized |= r.saved == 2 && r.status.starts_with("Reconnecting") && r.chosen.is_none();
+            if minimized && r.armed && requested == 2 {
+                std::thread::sleep(Duration::from_millis(550));
+                r.command(false);
+                requested += 1;
+            }
+            if r.saved == 3 && r.armed {
+                r.command(true);
+            }
+        }
+        if r.active {
+            r.command(true);
+        }
+        assert!(counter.wait().unwrap().success());
+        println!("{} clips, status {}", r.saved, r.status);
+        assert!(
+            reconnecting && minimized && r.saved == 3 && !r.active && r.status == "Session ended"
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(r.folder().join("replay.json")).unwrap()).unwrap();
+        assert!(report["reconnections"].as_u64().unwrap() >= 2);
+        assert_eq!(report["clips"][0]["grid_errors"], 0);
+        assert_eq!(report["clips"][0]["tracks"], serde_json::json!(["Game"]));
+        assert_eq!(fs::read_dir(r.destination.unwrap()).unwrap().count(), 3);
     }
 
     #[test]

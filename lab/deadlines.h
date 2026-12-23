@@ -17,7 +17,7 @@ class DeadlinePicker {
     int previous = -1;
     bool repeat;
     const bool trace;
-    unsigned recovered = 0;
+    unsigned recovered = 0, pressureRetries = 0;
     unsigned repeats = 0;
     replay::Inputs candidates;
     std::vector<Choice> choices;
@@ -28,10 +28,10 @@ class DeadlinePicker {
     Tick stampLimit(Tick due) const {
         return due/frequency*10000000 + due%frequency*10000000/frequency;
     }
-    void arm() {
+    void arm(Tick minimum100ns=1) {
         if (!timer || next == slots) return;
         LARGE_INTEGER delay;
-        delay.QuadPart = -std::max<Tick>(1, (deadline(next)-now())*10000000/frequency);
+        delay.QuadPart = -std::max<Tick>(minimum100ns, (deadline(next)-now())*10000000/frequency);
         if (!SetWaitableTimer(timer.get(), &delay, 0, nullptr, nullptr, FALSE))
             winrt::throw_last_error();
     }
@@ -83,12 +83,19 @@ public:
         Tick current = ((t-origin+1)*rate-1)/frequency;
         // After brief scheduler delays submit the outstanding slots in order.
         // Each slot still uses its own eligibility cutoff. Never compress time.
-        if (!trace && current>next && current-next<=3) {
+        if (!trace && current>next && replay::canCatchUp(current-next,rate)) {
             current=next;
-            ++recovered;
         }
         if (repeat && current != next) throw std::runtime_error("Capture deadline missed");
         if (current >= slots) { next = slots; return; }
+        // When the GPU queue fills during catch-up, yield to the completion
+        // event and retry this exact slot. Never consume its candidate early.
+        if (!trace && encoder && !encoder->available()) {
+            ++pressureRetries;
+            arm(10000);
+            return;
+        }
+        if (!trace && t>=deadline(next+1)) ++recovered;
         const Tick due = deadline(current);
         int best = -1, spare = -1;
         for (int i=0; i<(repeat ? 3 : 2); ++i) {
@@ -106,13 +113,13 @@ public:
         // In selected-window mode retain the last GPU input for slower games.
         // A pending future candidate overwrites its texture, so never reuse it.
         if (repeat && best < 0 && previous >= 0 && !candidates[previous] &&
-            stampLimit(due)-lastStamp < 5000000 && encoder && encoder->available()) {
+            stampLimit(due)-lastStamp < (trace ? 5000000 : 10000000) && encoder && (!trace || encoder->available())) {
             gpu.submit(static_cast<unsigned>(previous),encoder->index());
             encoder->encode(current);
             ++repeats;
             row = -2;
         }
-        if (best >= 0 && (!encoder || encoder->available())) {
+        if (best >= 0 && (!encoder || !trace || encoder->available())) {
             previous = best;
             gpu.submit(static_cast<unsigned>(best),encoder ? encoder->index() : 0);
             if (encoder) encoder->encode(current);
@@ -120,7 +127,7 @@ public:
             row = static_cast<long long>(candidates[best]->sample);
             lastStamp = candidates[best]->stamp;
         }
-        if (repeat && row == -1) throw std::runtime_error("Source stalled or encoder busy");
+        if (repeat && row == -1) throw std::runtime_error(trace ? "Source stalled or encoder busy" : "Source frame timeout");
         if (trace) choices.push_back({current, due, t, now(), row});
         for (auto& c : candidates)
             if (c && c->stamp <= lastStamp) c.reset();
@@ -131,6 +138,7 @@ public:
     void write(const std::filesystem::path& dir) const {
         if (repeat) printf("\"repeated_frames\":%u,",repeats);
         if (!trace) {
+            printf("\"pressure_retries\":%u,",pressureRetries);
             printf("\"origin\":%lld,\"slots\":%lld,\"recovered_slots\":%u,",origin,next,recovered);
             return;
         }
