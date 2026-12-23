@@ -97,7 +97,7 @@ int wmain(int argc, wchar_t** argv) try {
     const DWORD pid = wcstoul(argv[2], nullptr, 10);
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
     if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
-        (interval != 0 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
+        (interval != 0 && interval != 10000 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
     verify(window, pid, selected);
     winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
@@ -136,7 +136,7 @@ int wmain(int argc, wchar_t** argv) try {
     const Footprint baseline(adapter.get());
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0);
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*120);

@@ -1,4 +1,5 @@
 #include "replay.h"
+#include "pending_frames.h"
 #include <cassert>
 #include <fstream>
 #include <iostream>
@@ -103,6 +104,18 @@ void fixture(const char* folder) {
 }
 
 int main(int argc, char** argv) {
+    // Real arrival pattern at slot 772. Two early future stamps surround
+    // the timer wake. The previous texture and sample 655 must both survive.
+    Inputs pending{};
+    pending[1] = Pending{-60889,-100677,655};
+    pending[2] = Pending{22452,-18250,656};
+    assert(destination(pending,0,true,0,0)==2);
+    pending[2] = Pending{-500,1,656};
+    assert(destination(pending,0,true,0,0)==2);
+    pending[2] = Pending{-500,-1,656};
+    assert(destination(pending,0,false,0,0)==1);
+    pending[2].reset();
+    assert(destination(pending,0,false,0,0)==2);
     constexpr Slot frequency = 10000000;
     for (Slot k=0; k<14400; ++k) {
         const auto due = k*frequency/120;

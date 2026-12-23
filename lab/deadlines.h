@@ -2,14 +2,11 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include "pending_frames.h"
 
 // Every deadline is derived from the same QPC origin. A frame qualifies only
 // when both the WGC stamp and the actual dequeue time have passed.
 class DeadlinePicker {
-    struct Candidate {
-        Tick stamp, acquired;
-        size_t sample;
-    };
     struct Choice {
         Tick slot, due, selected, returned;
         long long sample;
@@ -20,7 +17,7 @@ class DeadlinePicker {
     int previous = -1;
     bool repeat;
     unsigned repeats = 0;
-    std::array<std::optional<Candidate>, 2> candidates;
+    replay::Inputs candidates;
     std::vector<Choice> choices;
     winrt::handle timer;
     unsigned copies = 0, replaced = 0, tooFar = 0;
@@ -52,8 +49,7 @@ public:
 
     void receive(Conversion& gpu, cap::Direct3D11CaptureFrame const& frame,
                  size_t sample, Tick stamp, Tick acquired) {
-        // One owned copy for the next deadline and at most one for the one after.
-        // The wrapped index is not reused until the earlier deadline is retired.
+        // Lab mode uses two fixed slots. Selected windows can queue a spare.
         if (stamp <= lastStamp || done()) return;
         Tick k = next;
         if (stamp > stampLimit(deadline(k)) || acquired > deadline(k)) ++k;
@@ -62,20 +58,14 @@ public:
             return;
         }
         auto index = static_cast<unsigned>(k % 2);
-        if (repeat && previous >= 0) {
-            // Keep the last presented input intact unless both future slots are needed.
-            const auto other = 1u-static_cast<unsigned>(previous);
-            if (!candidates[other] || (candidates[other]->acquired <= deadline(next) &&
-                candidates[other]->stamp <= stampLimit(deadline(next))) == (k == next))
-                index = other;
-            else index = static_cast<unsigned>(previous);
-        }
+        if (repeat) index = replay::destination(candidates, previous, k>next,
+                                               deadline(next), stampLimit(deadline(next)));
         auto& dest = candidates[index];
         if (dest && dest->stamp >= stamp) return;
         if (dest) ++replaced;
         gpu.copy(frame, index);
         ++copies;
-        dest = Candidate{stamp, acquired, sample};
+        dest = replay::Pending{stamp, acquired, sample};
     }
 
     void wake(Conversion& gpu, StripeReader* stripes, NvEncoder* encoder) {
@@ -90,12 +80,18 @@ public:
         if (repeat && current != next) throw std::runtime_error("Capture deadline missed");
         if (current >= slots) { next = slots; return; }
         const Tick due = deadline(current);
-        int best = -1;
-        for (int i=0; i<2; ++i) {
+        int best = -1, spare = -1;
+        for (int i=0; i<(repeat ? 3 : 2); ++i) {
             const auto& c = candidates[i];
-            if (c && c->stamp > lastStamp && c->acquired <= due && c->stamp <= stampLimit(due)
-                && (best < 0 || c->stamp > candidates[best]->stamp)) best = i;
+            if (!c || c->stamp<=lastStamp || c->acquired>due || c->stamp>stampLimit(due)) continue;
+            if (best<0 || c->stamp>candidates[best]->stamp) { spare=best; best=i; }
+            else if (spare<0 || c->stamp>candidates[spare]->stamp) spare=i;
         }
+        // Smooth short delivery bursts only when the older image is still
+        // less than 8 ms old at selection. Lab mode always picks the newest.
+        if (repeat && spare>=0 && stampLimit(t)-candidates[spare]->stamp<80000
+            && encoder && !encoder->marked(current))
+            best=spare;
         long long row = -1;
         // In selected-window mode retain the last GPU input for slower games.
         // A pending future candidate overwrites its texture, so never reuse it.

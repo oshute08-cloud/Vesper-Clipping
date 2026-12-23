@@ -67,6 +67,7 @@ public:
         worker = std::thread([this]{ drain(); });
     }
     ~Pipe() { join(); }
+    bool marked(Slot slot) const { return !marks.empty() && marks.front()==slot; }
     // Called on the same owner as append, before dispatching a deadline.
     // Reserve one transfer now, then wait for its exact NVENC completion.
     std::string_view request(Slot slot, Slot count) {

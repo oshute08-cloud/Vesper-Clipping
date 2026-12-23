@@ -284,6 +284,7 @@ public:
         return false;
     }
     unsigned index() const { return submitted%count; }
+    bool marked(Tick slot) const { return sink && sink->marked(slot); }
     void encode(Tick slot) {
         auto& s = ring[index()];
         if (s.mapped || s.ready.load()) throw std::runtime_error("Slot still busy");

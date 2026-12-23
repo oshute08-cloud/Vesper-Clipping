@@ -13,6 +13,28 @@ The selected path checks HWND, PID and process creation time. Titles and picker 
 
 Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers F8. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. Physical F8, live gameplay, sustained low-rate sources and independent tray operation still need manual validation.
 
+## Siege shooting range
+
+On 23 December 2026 the on-device test used the 2560×1440 Rainbow Six window in the stationary aiming lane. The corrected UI executable is `target\release\Vesper-M2-controls.exe`. The older Vesper-M2.exe can still be running separately. The Capture controls popup, separate player window and correct Explorer session folder were all observed. F8 was sent through Computer Use with the game in focus. Only video from the selected window went to the recorder.
+
+Use `py -3.12 -B lab\window_report.py runs\window-<session> --start 60 --seconds 60` to audit the second minute. Each run produces 7,200 output slots in this interval. The report separates distinct WGC input timestamps from intentional repeats. It checks input eligibility, packet order, encoder completion and the newest eligible frame at each saved endpoint. These counts cannot measure game FPS or prove visual uniqueness.
+
+The initial session 1797994397295037300 received about 29 WGC frames/s while the game was in the background. Use the foreground portion only for the comparison. The first two full saves took 1.996 and 1.840 seconds. PresentMon denied unprivileged trace access. There is no matched game overhead measurement.
+
+The 1 ms experiment 1797994649463096800 did not improve delivery. The selected mode therefore retains the 2 ms interval. It now has one additional GPU input so two pending frames can survive a short burst. The older candidate is used only when less than 8 ms old at selection and never at a save mark. A first attempt in 1797994841308204000 allowed two future arrivals to evict the only eligible frame. The offline checker rejected slot 772. The native regression test reproduces this arrival order.
+
+The following measurements use the second minute of each stationary session with Siege in the foreground. They are single observations. Background load was not controlled. The 1 ms trial also included an offline decode during part of this interval.
+
+| Session | WGC setting | Arrivals/s | Fresh inputs/s | Repeats / 7,200 | Fresh age p99 | All frames age p99 | Deadline to encoded p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1797994397295037300 | Original 2 ms | 137.67 | 113.53 | 388 | 8.66 ms | 13.89 ms | 16.94 ms |
+| 1797994649463096800 | Original 1 ms | 136.62 | 111.85 | 489 | 8.71 ms | 13.40 ms | 18.13 ms |
+| 1797995073178496100 | Buffered 2 ms | 137.57 | 116.80 | 192 | 11.40 ms | 13.45 ms | 17.88 ms |
+
+The buffered variant reduced repeats by 50.5% in this comparison. It costs an extra BGRA input texture and increases the age of fresh inputs that would otherwise have been discarded and followed by a repeat. The 8 ms threshold controls when to retain a newer frame for later use. It cannot bound the age of that frame when no newer input arrives. The fresh age target of 8.33 ms at p99 remains open. Check a moving route before generalizing this result.
+
+The final session completed all 14,400 output slots with zero NVENC starvation. The compressed page pool allocated 308,019,200 bytes. F8 published replay-9068.mp4 in 1.817 s, including 0.995 s validation. The 302,584,532-byte file lasted 60.575 s including IDR alignment. FFmpeg decoded all 7,269 frames with strict error handling. The grid and newest eligible endpoint checks passed. This proves the local video path only. Audio, continuous sessions, matched game frame-time costs and remaining M2 fault tests are still open.
+
 ## F8 saves
 
 After building, run `py -3.12 -B lab\replay.py --seconds 30 --f8` to register global F8 temporarily for this synthetic session. Press F8 after warm-up. The console reports admission and then file readiness separately. No press means no clip. A conflicting hotkey owner causes a clear startup error. Registration ends when the capture loop exits or after 128 requests.

@@ -160,7 +160,7 @@ if __name__ == '__main__':
     mode.add_argument('--wgc', action='store_true', help='native selected-window trace, optionally with --nvenc')
     parser.add_argument('--silent-clock', action='store_true',
                         help='compare WGC and shared WASAPI render clocks with silent output only')
-    parser.add_argument('--interval', type=int, choices=[0, 20000, 30000, 41667, 83333], default=0,
+    parser.add_argument('--interval', type=int, choices=[0, 10000, 20000, 30000, 41667, 83333], default=0,
                         help='WGC only, 100 ns units. Zero leaves the OS default.')
     parser.add_argument('--buffers', type=int, choices=[2, 3], default=2)
     conversion = parser.add_mutually_exclusive_group()

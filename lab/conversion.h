@@ -9,9 +9,9 @@ class Conversion {
     winrt::com_ptr<ID3D11VideoContext1> video;
     winrt::com_ptr<ID3D11DeviceContext> context;
     winrt::com_ptr<ID3D11VideoProcessor> processor;
-    std::array<winrt::com_ptr<ID3D11Texture2D>, 2> input;
+    std::array<winrt::com_ptr<ID3D11Texture2D>, 3> input;
     std::array<winrt::com_ptr<ID3D11Texture2D>, 8> output;
-    std::array<winrt::com_ptr<ID3D11VideoProcessorInputView>, 2> src;
+    std::array<winrt::com_ptr<ID3D11VideoProcessorInputView>, 3> src;
     std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, 8> dst;
     winrt::com_ptr<ID3D11Query> complete;
     D3D11_BOX box{};
@@ -29,7 +29,7 @@ public:
     }
 #endif
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
-               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0) {
+               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false) {
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
@@ -69,7 +69,7 @@ public:
         texture.BindFlags = scale ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_RENDER_TARGET;
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        for (int i = 0; i < (paced ? 2 : 1); ++i) {
+        for (int i = 0; i < (buffered ? 3 : paced ? 2 : 1); ++i) {
             check_hresult(device->CreateTexture2D(&texture, nullptr, input[i].put()));
             if (scale) scale->input(device.get(),i,input[i].get());
             else check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));

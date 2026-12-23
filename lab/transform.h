@@ -2,11 +2,11 @@
 #include <d3dcompiler.h>
 
 // P15/P16. This variant has exactly one writer for each luma sample and
-// UV pair. The two SRVs contain only the visible, even-width counter crop.
+// UV pair. Each SRV contains only the visible, even-width crop.
 class FusedScale {
     winrt::com_ptr<ID3D11ComputeShader> shader;
     winrt::com_ptr<ID3D11SamplerState> sampler;
-    std::array<winrt::com_ptr<ID3D11ShaderResourceView>,2> source;
+    std::array<winrt::com_ptr<ID3D11ShaderResourceView>,3> source;
     std::array<winrt::com_ptr<ID3D11UnorderedAccessView>,8> y, uv;
     unsigned groupWidth;
 public:
