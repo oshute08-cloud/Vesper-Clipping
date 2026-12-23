@@ -9,6 +9,24 @@ import replay
 
 
 class ReplayWriter(unittest.TestCase):
+    def test_f8_receipts(self):
+        native = dict(frequency=10000000, origin=100, hotkeys=[
+            dict(id=1, qpc=99, ack_qpc=101, slot=-1, status='warming'),
+            dict(id=2, qpc=83433, ack_qpc=83443, slot=1, status='accepted'),
+            dict(id=3, qpc=83434, ack_qpc=83450, slot=2, status='busy')])
+        replay.check_receipts(native, [dict(last=1)])
+        self.assertEqual(native['hotkeys'][1]['admission_ms'], .001)
+        with self.assertRaises(ValueError):
+            replay.check_receipts(native, [])
+        native['hotkeys'][1]['slot'] = 2
+        with self.assertRaises(ValueError):
+            replay.check_receipts(native, [dict(last=2)])
+
+    def test_no_key_session(self):
+        source = io.BytesIO(b'END 65536 65536\n{"origin":100,"frequency":10000000,"hotkeys":[]}')
+        self.assertEqual(replay.receive(source, self.folder, None, 262144)['clips'], [])
+        self.assertEqual(list(self.folder.iterdir()), [])
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)

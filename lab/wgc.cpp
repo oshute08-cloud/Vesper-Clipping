@@ -27,6 +27,7 @@ static Tick now() {
 }
 #include "stripes.h"
 #include "nvenc.h"
+#include "replay_keys.h"
 #include "deadlines.h"
 struct Signal {
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
@@ -156,6 +157,9 @@ int wmain(int argc, wchar_t** argv) try {
     const size_t capacity = (seconds + 2) * 1000;
     samples.reserve(capacity);
     verify(window, pid);
+    std::unique_ptr<replay::SaveKeys> keys;
+    if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
+        keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0);
     session.StartCapture();
     const Tick start = now(), end = start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
@@ -165,7 +169,13 @@ int wmain(int argc, wchar_t** argv) try {
                     encoder ? encoder->event() : nullptr};
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     while (now() < end && (!picker || !picker->done())) {
-        const DWORD result = WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
+        const DWORD result = keys
+            ? MsgWaitForMultipleObjectsEx(4,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
+            : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
+        if (keys) {
+            keys->poll(*sink,start+f,f,seconds*120);
+            if (result == WAIT_OBJECT_0+4) continue;
+        }
         if (result == WAIT_TIMEOUT) { ++timeouts; continue; }
         if (native && result == WAIT_OBJECT_0+3) {
             encoder->collect();
@@ -206,6 +216,7 @@ int wmain(int argc, wchar_t** argv) try {
             if (acquired < end) samples.push_back({stamp, notified, acquired, released});
         }
     }
+    if (keys) keys->release();
     subscription.revoke();
     const Footprint captured(adapter.get());
     if (encoder) encoder->finish(dir);
@@ -225,6 +236,7 @@ int wmain(int argc, wchar_t** argv) try {
         fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
     if (fclose(out)) return 3;
     printf("{");
+    if (keys) keys->report();
     printf("\"timer_wakes\":%u,\"frame_wakes\":%u,\"wait_timeouts\":%u,",timerWakes,frameWakes,timeouts);
     if (conversion) conversion->report();
     if (encoder) encoder->report();

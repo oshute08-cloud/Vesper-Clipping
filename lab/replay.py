@@ -91,28 +91,53 @@ def mux(source, size, path, frames, batch=262144):
             temp.unlink(missing_ok=True)
 
 
+def check_receipts(native, clips):
+    frequency = native['frequency']
+    origin = native['origin']
+    accepted = []
+    for i, event in enumerate(native['hotkeys'], 1):
+        elapsed = event['qpc'] - origin
+        expected = -1 if elapsed < 0 else (elapsed*120 + frequency-1)//frequency
+        if event['id'] != i or event['slot'] != expected or event['ack_qpc'] < event['qpc']:
+            raise ValueError('Invalid F8 timestamp or sequence')
+        event['admission_ms'] = (event['ack_qpc'] - event['qpc'])*1000/frequency
+        if event['status'] == 'accepted':
+            accepted.append(event['slot'])
+    if accepted != [clip['last'] for clip in clips]:
+        raise ValueError('F8 acknowledgements do not match saved clips')
+
+
 def receive(source, folder, marks, batch):
     clips = []
-    for mark in marks:
+    while True:
         header = source.readline(128)
+        end = re.fullmatch(rb'END (\d+) (\d+)\n', header)
+        if end:
+            break
         match = re.fullmatch(rb'CLIP (\d+) (\d+) (\d+)\n', header)
         if not match:
-            raise ValueError(f'Missing replay at slot {mark}')
+            raise ValueError('Incomplete replay stream')
         first, last, size = map(int, match.groups())
+        if (len(clips) >= 128 or last >= 14400 or (clips and last <= clips[-1]['last'])
+                or (marks is not None and len(clips) >= len(marks))):
+            raise ValueError('Unexpected replay sequence')
+        mark = last if marks is None else marks[len(clips)]
         if (first != max(0, mark+1-7200)//120*120 or last != mark
                 or not 0 < size <= 480000000):
             raise ValueError('Unexpected save range')
         report = mux(source, size, folder / f'replay-{mark}.mp4', last-first+1, batch)
         clips.append(dict(report, first=first, last=last, bytes=size))
         print('Ready', clips[-1], flush=True)
-    end = re.fullmatch(rb'END (\d+) (\d+)\n', source.readline(128))
-    if not end:
+    if marks is not None and len(clips) != len(marks):
         raise ValueError('Incomplete replay session')
     allocated, live = map(int, end.groups())
-    return dict(clips=clips, allocated=allocated, live=live, native=json.load(source))
+    native = json.load(source)
+    if marks is None:
+        check_receipts(native, clips)
+    return dict(clips=clips, allocated=allocated, live=live, native=native)
 
 
-def run(seconds, marks, batch):
+def run(seconds, marks, batch, mode=None):
     folder = ROOT / 'runs' / datetime.now().strftime('M2-%Y%m%d-%H%M%S-%f')
     folder.mkdir(parents=True)
     print(folder, flush=True)
@@ -126,12 +151,15 @@ def run(seconds, marks, batch):
             raise RuntimeError('Synthetic counter unavailable')
         time.sleep(1)
         command = [BIN / 'wgc.exe', match[1], str(counter.pid), str(seconds), '2', '20000',
-                   folder / 'wgc.csv', '--replay', '6', '1', '0', 'cs16', ','.join(map(str, marks))]
+                   folder / 'wgc.csv', '--replay', '6', '1', '0', 'cs16', mode or ','.join(map(str, marks))]
         with sp.Popen(command, stdout=sp.PIPE, creationflags=HIDDEN) as capture:
             watchdog = threading.Timer(seconds+65, capture.kill)
             watchdog.start()
             try:
-                report = receive(capture.stdout, folder, marks, batch)
+                report = receive(capture.stdout, folder, None if mode else marks, batch)
+                report['mode'] = mode or 'scheduled'
+                if mode == 'test-f8' and len(report['clips']) != 2:
+                    raise RuntimeError('Expected two simulated F8 saves')
                 if capture.wait(timeout=5) or report['native']['converted'] != seconds*120:
                     raise RuntimeError('Incomplete native session')
             finally:
@@ -144,10 +172,18 @@ def run(seconds, marks, batch):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, default=5)
-    parser.add_argument('--marks', type=int, nargs='+', default=[239, 269])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--marks', type=int, nargs='+', default=[239, 269])
+    group.add_argument('--f8', dest='mode', action='store_const', const='f8',
+                       help='Temporarily register global F8 while capturing only the synthetic window')
+    group.add_argument('--test-f8', dest='mode', action='store_const', const='test-f8',
+                       help='Send two local test messages without registering a global key')
     parser.add_argument('--batch', type=int, choices=[262144, 1048576], default=262144)
     args = parser.parse_args()
-    if not (1 <= args.seconds <= 120 and args.marks == sorted(set(args.marks))
+    if args.mode:
+        if not 2 <= args.seconds <= 120:
+            parser.error('Use 2–120 seconds for F8 mode')
+    elif not (1 <= args.seconds <= 120 and args.marks == sorted(set(args.marks))
             and 0 <= args.marks[0] <= args.marks[-1] < args.seconds*120 and len(args.marks) <= 32):
         parser.error('Specify 1–120 seconds and up to 32 increasing slot numbers in that range')
-    run(args.seconds, args.marks, args.batch)
+    run(args.seconds, args.marks, args.batch, args.mode)

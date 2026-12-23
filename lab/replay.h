@@ -13,6 +13,21 @@ constexpr size_t reserveBytes = 32000000;
 constexpr size_t pageBudget = 480000000; // leave 32 MB outside payload for tables and staging
 constexpr unsigned fps = 120;
 
+// First output deadline at or after the QPC mark, using the same integer
+// clock as DeadlinePicker. Inputs are bounded by the 120-second lab session.
+inline Slot coveringSlot(Slot elapsed, Slot frequency) {
+    if (elapsed < 0 || frequency <= 0) return -1;
+    return (elapsed*fps + frequency-1)/frequency;
+}
+
+inline const char* admission(Slot slot, Slot count, Slot previous, size_t outstanding) {
+    if (slot < 0) return "warming";
+    if (slot >= count) return "ending";
+    if (slot <= previous) return "duplicate";
+    if (outstanding >= 2) return "busy";
+    return "accepted";
+}
+
 struct Page {
     std::unique_ptr<unsigned char[]> data;
     size_t used = 0;
@@ -128,9 +143,10 @@ public:
         }
         ++next;
     }
+    bool hasReserve() const { return limit*pageSize-liveBytes() >= reserve; }
     Clip snapshot() {
         if (groups.empty()) throw std::runtime_error("Empty replay");
-        if (limit*pageSize-liveBytes() < reserve) throw std::runtime_error("Producer reserve protected");
+        if (!hasReserve()) throw std::runtime_error("Producer reserve protected");
         Clip clip{generation,groups.front().first,next-1,0,{}};
         size_t pages = 0;
         for (const auto& g : groups) pages += g.pages.size();

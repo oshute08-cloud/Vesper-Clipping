@@ -8,6 +8,7 @@
 #include <optional>
 #include <semaphore>
 #include <string_view>
+#include <string>
 #include <thread>
 
 namespace replay {
@@ -16,6 +17,7 @@ namespace replay {
 class Pipe {
     History history;
     std::deque<Slot> marks;
+    Slot previous = -1;
     std::array<std::optional<Clip>,2> jobs;
     std::counting_semaphore<3> available{0};
     std::atomic<unsigned> submitted{}, completed{};
@@ -47,7 +49,8 @@ class Pipe {
     }
 public:
     explicit Pipe(std::wstring_view spec, Slot count) {
-        while (!spec.empty()) {
+        const bool interactive = spec == L"f8" || spec == L"test-f8";
+        while (!interactive && !spec.empty()) {
             const auto end = spec.find(L',');
             auto field = spec.substr(0,end);
             if (field.empty() || field.size()>6 || field.find_first_not_of(L"0123456789") != field.npos)
@@ -59,11 +62,23 @@ public:
             if (end == spec.npos) break;
             spec.remove_prefix(end+1);
         }
-        if (marks.empty() || spec.empty() || _setmode(_fileno(stdout),_O_BINARY) == -1)
+        if ((!interactive && marks.empty()) || spec.empty() || _setmode(_fileno(stdout),_O_BINARY) == -1)
             throw std::invalid_argument("Missing replay marks or output");
         worker = std::thread([this]{ drain(); });
     }
     ~Pipe() { join(); }
+    // Called on the same owner as append, before dispatching a deadline.
+    // Reserve one transfer now, then wait for its exact NVENC completion.
+    std::string_view request(Slot slot, Slot count) {
+        const auto active = submitted.load()-completed.load();
+        std::string_view status = admission(slot,count,previous,active+marks.size());
+        if (status != "accepted") return status;
+        if (failed) return "writer-failed";
+        if (!history.hasReserve()) return "reserve";
+        marks.push_back(slot);
+        previous = slot;
+        return status;
+    }
     void append(unsigned gen, Slot slot, const void* data, size_t n) {
         history.append(gen,slot,data,n);
         if (marks.empty() || marks.front() != slot) return;

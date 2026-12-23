@@ -103,6 +103,19 @@ void fixture(const char* folder) {
 }
 
 int main(int argc, char** argv) {
+    constexpr Slot frequency = 10000000;
+    for (Slot k=0; k<14400; ++k) {
+        const auto due = k*frequency/120;
+        assert(coveringSlot(due,frequency)==k);
+        assert(coveringSlot(due+1,frequency)==k+1);
+        if (k) assert(coveringSlot(due-1,frequency)==k);
+    }
+    assert(coveringSlot(-1,frequency)==-1);
+    assert(std::string(admission(-1,600,-1,0))=="warming");
+    assert(std::string(admission(600,600,-1,0))=="ending");
+    assert(std::string(admission(30,600,30,1))=="duplicate");
+    assert(std::string(admission(31,600,30,1))=="accepted");
+    assert(std::string(admission(32,600,31,2))=="busy");
     exercise();
     if (argc==2) fixture(argv[1]);
     std::cout<<"Replay history checks passed\n";

@@ -1,6 +1,14 @@
 # M2 replay lab
 
-This is a Windows x64 experiment. Vesper.exe still has the approved M1 design and simulated saves. Only the sibling counter window passes the lab capture guard. There is no desktop fallback, game capture, microphone, audio track or global hotkey here.
+This is a Windows x64 experiment. Vesper.exe still has the approved M1 design and simulated saves. Only the sibling counter window passes the lab capture guard. There is no desktop fallback, game capture, microphone or audio track.
+
+## F8 saves
+
+After building, run `py -3.12 -B lab\replay.py --seconds 30 --f8` to register global F8 temporarily for this synthetic session. Press F8 after warm-up. The console reports admission and then file readiness separately. No press means no clip. A conflicting hotkey owner causes a clear startup error. Registration ends when the capture loop exits or after 128 requests.
+
+The capture thread timestamps WM_HOTKEY dispatch with QPC and reserves one of two native transfers. It targets the first deadline at or after dispatch and waits for that exact encoded slot. Requests during warm-up, after the last deadline, at a duplicate slot or beyond capacity are declined. A separate thread prints the result. The native hotkeys array in replay.json includes the request ID, mark, target slot, decision and internal admission time. This timing excludes keyboard delivery, console output and file writing.
+
+Run `py -3.12 -B lab\replay.py --test-f8` for two thread-local messages without registering F8 or sending keyboard input to other applications. In runs/M2-20261223-012120-078474 the marks selected slots 181 and 211. Both clips decoded fully with 182 and 212 distinct IDs, zero timing errors and identical bytes for all 182 shared packets. Admission took 0.0017 and 0.0005 ms. A physical keypress remains unverified.
 
 ## Reproduce
 
@@ -37,4 +45,4 @@ The longer second save retains the preceding keyframe. An earlier 256 KiB trial 
 
 The native test exercises 64,000 generated packets across four generations with held snapshots, cancellations, page splits, wrap, malformed starts, reserve rejection and exhausted capacity. The M1 7,200-frame fixture round-tripped all 6,203,128 bytes with both page layouts. The 64 KiB layout allocated 7,864,320 bytes and the 256 KiB layout allocated 15,728,640 bytes for this unusually compressible scene.
 
-The next steps are timestamped F8 admission and acknowledgement, in-app status, explicit game selection, sustained bitrate and allocation measurements, full writer backpressure and fault recovery. The lab fails a run on a gap, queue overflow or broken pipe. It has whole-operation watchdogs and does not yet resume at a new IDR after a fault. Production acceptance also needs real gameplay overhead measurements. Audio belongs to M3.
+The next steps are in-app status, explicit game selection, sustained bitrate and allocation measurements, full writer backpressure and fault recovery. The lab fails a run on a gap, scheduled queue overflow or broken pipe. It has whole-operation watchdogs and does not yet resume at a new IDR after a fault. Production acceptance also needs real gameplay overhead measurements. Audio belongs to M3.
