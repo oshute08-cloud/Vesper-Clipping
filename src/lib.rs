@@ -11,7 +11,11 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { seconds: 60, video_kbps: 40_000, audio_kbps: [192, 128, 192] }
+        Self {
+            seconds: 60,
+            video_kbps: 40_000,
+            audio_kbps: [192, 128, 192],
+        }
     }
 }
 
@@ -47,7 +51,8 @@ impl Replay {
 
     pub fn available(&self, now: Duration, profile: Profile) -> Duration {
         let limit = Duration::from_secs(profile.seconds.into());
-        self.armed_at.map_or(Duration::ZERO, |start| now.saturating_sub(start).min(limit))
+        self.armed_at
+            .map_or(Duration::ZERO, |start| now.saturating_sub(start).min(limit))
     }
 
     /// Snapshot a request without emptying history or claiming a file was written.
@@ -57,14 +62,20 @@ impl Replay {
             return None;
         }
         self.next_id = self.next_id.checked_add(1)?;
-        Some(SaveRequest { id: self.next_id, start: now - length, end: now })
+        Some(SaveRequest {
+            id: self.next_id,
+            start: now - length,
+            end: now,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn s(seconds: u64) -> Duration { Duration::from_secs(seconds) }
+    fn s(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
 
     #[test]
     fn reference_payload() {

@@ -17,6 +17,8 @@ mod session_tests;
 mod tests;
 #[cfg(windows)]
 mod tray;
+#[cfg(test)]
+mod walkthrough_tests;
 use eframe::egui::*;
 use glass::{Surface, surface};
 use std::time::{Duration, Instant};
@@ -292,6 +294,9 @@ struct App {
     #[cfg(windows)]
     #[serde(skip)]
     draws: Option<usize>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    rounded: Option<bool>,
 }
 impl App {
     fn new(ctx: &Context) -> Self {
@@ -367,6 +372,8 @@ impl App {
             confirm_stop: false,
             #[cfg(windows)]
             draws: None,
+            #[cfg(windows)]
+            rounded: None,
         }
     }
     #[cfg(any(windows, test))]
@@ -1540,6 +1547,14 @@ impl eframe::App for App {
             tray::report_draws(_frame, *count);
         }
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        #[cfg(windows)]
+        {
+            let rounded = !full && !ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if self.rounded != Some(rounded) {
+                chrome::corners(_frame, rounded);
+                self.rounded = Some(rounded);
+            }
+        }
         if self.review.is_none()
             && !self.confirm_stop
             && ctx.input(|i| {

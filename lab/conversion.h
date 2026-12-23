@@ -23,6 +23,11 @@ public:
     bool rgbInputToEncoder() const { return rgbOutput; }
     void report() const { if (timings) timings->report(context.get()); }
     ID3D11Texture2D* convertedTexture(unsigned slot = 0) const { return output.at(slot).get(); }
+#ifdef VESPER_OFFLINE_CHART
+    void uploadChart(const void* pixels, UINT pitch) {
+        context->UpdateSubresource(input[0].get(), 0, nullptr, pixels, pitch, 0);
+    }
+#endif
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
                unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0) {
         using winrt::check_hresult;

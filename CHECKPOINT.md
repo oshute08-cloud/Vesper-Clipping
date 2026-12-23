@@ -1,5 +1,7 @@
 # Vesper M0 and M1 checkpoint · 22 December 2026
 
+**23 December update.** Read [M1 acceptance](M1-ACCEPTANCE.md) before the historical notes below. Owner approval, native rounded corners, the stationary Siege off/off baseline and the follow-up probes are recorded there. The current verification log is `runs/m1-acceptance-verify.log` with 27 Rust, 38 lab and six kit tests passing, plus Clippy, the release build and the media fixture.
+
 ## Resume the review
 
 Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`. The synced base was `fb446a0`. Keep the separate Documents copy, build kit and downloads intact. Visual Studio Community installed Desktop C++ and the SDK and returned 3010. The requested restart is complete. GitHub Desktop authentication is separate from command-line authentication.
@@ -170,6 +172,6 @@ The simultaneous run submitted all 3,600 conversions. The p99 selection age was 
 
 See [M1 review](M1-REVIEW.md) for the review steps, four-display check, 24 new screenshots and native encoder results. UI commit `59848fd` includes the accessibility coordinate fix. Lab commit `2c5b87c` includes the selected-window WGC → D3D11 → NVENC path and its trace auditor. The P1 six-slot video processor candidate delivered 7,200 unique frames in each of four synthetic minutes at 1080p120. P3 and P5 had consecutive misses in some runs. Inspect `runs/m1-native.csv` for successful and failed cadence trials.
 
-## Before M2
+## Earlier checklist before M2 · 22 December
 
 Review the shell with the owner. Run repeatable Siege off/off controls and log variance separately. Validate capture packet timing with a controlled audio fixture. Measure video-processor GPU cost and real motion quality before selecting a production path. Keep Live offline and require explicit opt-in for any desktop scope.

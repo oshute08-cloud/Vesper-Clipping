@@ -1,6 +1,6 @@
 # Vesper
 
-Windows x64 clipping software. Open [the M1 review](M1-REVIEW.md) for the demo walkthrough, screenshot commands, native NVENC trials and open decisions. See [the checkpoint](CHECKPOINT.md) for the initial setup, fixture and capture comparisons. The production recorder is pending.
+Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup. The production recorder is pending.
 
 ## Resume locally
 
@@ -29,4 +29,4 @@ Windows 11 26H2 build 26300.10251, RTX 4070 SUPER driver 610.88. FFmpeg git 2d91
 
 ## Next steps
 
-Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough](M1-REVIEW.md#ui-review). Keep M2 gated on owner review and the remaining performance tests.
+Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough](M1-REVIEW.md#ui-review). M2 is the next build stage. Preserve the approved demo and test the bounded replay and safe file writer separately. The current build cannot record real clips.

@@ -6,6 +6,33 @@ use eframe::egui::{viewport::ResizeDirection, *};
 pub const HEIGHT: f32 = 32.;
 const WIDTH: f32 = 46.;
 
+#[cfg(windows)]
+pub fn corners(frame: &eframe::Frame, rounded: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    if let Ok(handle) = frame.window_handle()
+        && let RawWindowHandle::Win32(win) = handle.as_raw()
+    {
+        let preference = if rounded {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        // The borrowed HWND and preference remain valid for this synchronous call.
+        // Older compositors can ignore this hint without changing the resize region.
+        unsafe {
+            DwmSetWindowAttribute(
+                win.hwnd.get() as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_ref(&preference).cast(),
+                std::mem::size_of_val(&preference) as u32,
+            );
+        }
+    }
+}
+
 fn unit(i: &InputState) -> f32 {
     i.viewport().native_pixels_per_point.unwrap_or(1.) / i.pixels_per_point
 }

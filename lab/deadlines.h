@@ -19,8 +19,7 @@ class DeadlinePicker {
     Tick lastStamp = -1;
     std::array<std::optional<Candidate>, 2> candidates;
     std::vector<Choice> choices;
-    winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
+    winrt::handle timer;
     unsigned copies = 0, replaced = 0, tooFar = 0;
 
     Tick deadline(Tick k) const { return origin + k*frequency/120; }
@@ -28,16 +27,20 @@ class DeadlinePicker {
         return due/frequency*10000000 + due%frequency*10000000/frequency;
     }
     void arm() {
-        if (next == slots) return;
+        if (!timer || next == slots) return;
         LARGE_INTEGER delay;
         delay.QuadPart = -std::max<Tick>(1, (deadline(next)-now())*10000000/frequency);
         if (!SetWaitableTimer(timer.get(), &delay, 0, nullptr, nullptr, FALSE))
             winrt::throw_last_error();
     }
 public:
-    DeadlinePicker(Tick first, Tick f, int seconds)
+    DeadlinePicker(Tick first, Tick f, int seconds, bool timed)
         : origin(first), frequency(f), slots(seconds*120) {
-        if (!timer) winrt::throw_last_error();
+        if (timed) {
+            timer.attach(CreateWaitableTimerExW(nullptr, nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+            if (!timer) winrt::throw_last_error();
+        }
         choices.reserve(static_cast<size_t>(slots));
         arm();
     }

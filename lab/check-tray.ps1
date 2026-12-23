@@ -8,6 +8,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class VesperWindowCheck {
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h,uint attribute,out int value,uint size);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int width,int height,uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int cmd);
@@ -130,10 +131,19 @@ function Invoke-VesperMenuItem([string]$Name) {
 $view=Get-VesperCheckWindow
 $handle=$view.MainWindowHandle
 Start-Sleep -Seconds 1
+function Assert-VesperCorners([int]$Expected) {
+    [int]$actual=0
+    $hr=[VesperWindowCheck]::DwmGetWindowAttribute($handle,33,[ref]$actual,4)
+    if($hr -ne 0 -or $actual -ne $Expected){throw "Corner preference $actual, expected $Expected, HRESULT $hr"}
+    Write-Host "DWM corner preference $actual"
+}
+Assert-VesperCorners 2
 Invoke-VesperReviewButton 'Capture'
 Invoke-VesperReviewButton ('120 fps     '+[char]0x203A)
 Invoke-VesperReviewButton 'Maximise'
+Assert-VesperCorners 1
 Invoke-VesperReviewButton 'Restore'
+Assert-VesperCorners 2
 Invoke-VesperReviewButton 'Maximise' -CheckOnly
 $results=@()
 $results+=Measure-VesperPhase 'Open'
@@ -172,6 +182,7 @@ for($cycle=1;$cycle -le $Cycles;$cycle++){
     } elseif(![VesperWindowCheck]::PostMessageW($tray,0x8029,1,0x202)){throw 'Tray restore failed'}
     $view=Get-VesperCheckWindow
     $handle=$view.MainWindowHandle
+    Assert-VesperCorners 2
     if($Menu -and $cycle -eq 1){
         Invoke-VesperReviewButton 'Siege replay #01' -CheckOnly
         Invoke-VesperReviewButton 'Capture'

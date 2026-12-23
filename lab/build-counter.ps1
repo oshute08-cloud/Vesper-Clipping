@@ -18,4 +18,6 @@ try {
     if ($LASTEXITCODE) {throw "WGC probe build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\silent-clock.cpp /Fo:target\release\silent-clock.obj /Fe:target\release\silent-clock.exe ole32.lib"
     if ($LASTEXITCODE) {throw "Silent render clock build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\chart.cpp /Fo:target\release\chart.obj /Fe:target\release\chart.exe d3d11.lib windowsapp.lib d3dcompiler.lib"
+    if ($LASTEXITCODE) {throw "Chart build failed ($LASTEXITCODE)"}
 } finally { Pop-Location }

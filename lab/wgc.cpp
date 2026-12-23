@@ -77,13 +77,15 @@ int wmain(int argc, wchar_t** argv) try {
     const unsigned reset = native ? _wtoi(argv[10]) : 0;
     if (native && ((slots != 4 && slots != 6 && slots != 8) ||
         (preset != 1 && preset != 3 && preset != 5) || (reset && reset != 30))) return 1;
-    const bool paced = native || inspect || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
-    if (!native && argc != 7 && (argc != 8 || (!paced && wcscmp(argv[7], L"--convert") != 0))) return 1;
+    const bool arrivals = argc == 8 && wcscmp(argv[7], L"--arrivals") == 0;
+    const bool every = argc == 8 && wcscmp(argv[7], L"--every") == 0;
+    const bool paced = native || inspect || arrivals || (argc == 8 && wcscmp(argv[7], L"--paced") == 0);
+    if (!native && argc != 7 && (argc != 8 || (!paced && !every && wcscmp(argv[7], L"--convert") != 0))) return 1;
     const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
     const DWORD pid = wcstoul(argv[2], nullptr, 10);
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
     if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
-        (interval != 0 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
+        (interval != 0 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
     verify(window, pid);
     winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
@@ -151,23 +153,30 @@ int wmain(int argc, wchar_t** argv) try {
     samples.reserve(capacity);
     verify(window, pid);
     session.StartCapture();
-    const Tick start = now(), end = start + (seconds + int(paced))*f;
+    const Tick start = now(), end = start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
-    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds);
-    HANDLE events[]{source.get(), paced ? picker->event() : signal->event.get(), signal->event.get(),
+    const bool usesTimer = paced && !arrivals;
+    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer);
+    HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
                     encoder ? encoder->event() : nullptr};
+    unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     while (now() < end && (!picker || !picker->done())) {
-        const DWORD result = WaitForMultipleObjects(native ? 4 : paced ? 3 : 2, events, FALSE, 100);
-        if (result == WAIT_TIMEOUT) continue;
+        const DWORD result = WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
+        if (result == WAIT_TIMEOUT) { ++timeouts; continue; }
         if (native && result == WAIT_OBJECT_0+3) {
             encoder->collect();
             continue;
         }
-        if (paced && result == WAIT_OBJECT_0+1) {
+        if (usesTimer && result == WAIT_OBJECT_0+1) {
+            ++timerWakes;
             picker->wake(*conversion, stripes.get(), encoder.get());
             continue;
         }
-        if (result != WAIT_OBJECT_0+(paced ? 2 : 1)) throw std::runtime_error("Counter stopped or wait failed");
+        if (result != WAIT_OBJECT_0+(usesTimer ? 2 : 1)) throw std::runtime_error("Counter stopped or wait failed");
+        ++frameWakes;
+        // An arrival can wake a past deadline, but the new frame cannot
+        // be eligible for it. Use the same two-slot selection policy.
+        if (arrivals) picker->wake(*conversion, nullptr, nullptr);
         const auto notified = signal->latest.load();
         verify(window, pid);
         for (int i=0; i<count; ++i) {
@@ -182,7 +191,7 @@ int wmain(int argc, wchar_t** argv) try {
             const Tick bucket = ((acquired - start + 1)*120 - 1)/f;
             if (picker && acquired < end) {
                 picker->receive(*conversion, frame, samples.size(), stamp, acquired);
-            } else if (conversion && acquired < end && bucket > last_bucket) {
+            } else if (conversion && acquired < end && (every ? acquired >= start+f : bucket > last_bucket)) {
                 conversion->copy(frame, 0);
                 conversion->submit(0);
                 last_bucket = bucket;
@@ -211,6 +220,7 @@ int wmain(int argc, wchar_t** argv) try {
         fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
     if (fclose(out)) return 3;
     printf("{");
+    printf("\"timer_wakes\":%u,\"frame_wakes\":%u,\"wait_timeouts\":%u,",timerWakes,frameWakes,timeouts);
     if (conversion) conversion->report();
     if (encoder) encoder->report();
     encoder.reset();

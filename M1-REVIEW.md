@@ -1,6 +1,6 @@
 # Vesper M1 review and probe · 22 December 2026
 
-**Status**  The demo is ready for owner review. The native path is a separate synthetic experiment. The production recorder and live outputs remain off. See [the earlier checkpoint](CHECKPOINT.md) for the machine, fixture, source cadence, interval, crop and clock tests.
+**Update, 23 December.** The owner approved the UI. [M1 acceptance](M1-ACCEPTANCE.md) supersedes the earlier open decisions below and records the final corner, timing and quality checks. The native path is a separate synthetic experiment. The production recorder and live outputs remain off. See [the earlier checkpoint](CHECKPOINT.md) for the machine, fixture, source cadence, interval, crop and clock tests.
 
 ## UI review
 

@@ -32,6 +32,9 @@ def compare(folder, ff):
                 transform=args.get('transform') or 'video', source_skips=source['skipped'] + source['failed'],
                 distinct=source['distinct'], missed=selection['missed_or_stale'], longest=selection['longest_miss'],
                 cadence_ok=selection['cadence_within_budget'], decoded_ok=valid, idrs=result['idrs'],
+                interval_100ns=meta['applied_100ns'],
+                age_goal_met=(selection['selection_age_ms']['p99'] is not None
+                              and selection['selection_age_ms']['p99'] < 1000/120),
                 resets=result['resets'], peak_slots=enc['peak'], starved=enc['starved'], busy=enc['busy'],
                 map_max_ms=result['map_ms']['p100'], color_error=result['max_code_error'],
                 gpu_median_us=gpu.get('p50'), selection_p99_ms=selection['selection_age_ms']['p99'],
