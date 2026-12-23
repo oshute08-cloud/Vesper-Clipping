@@ -56,18 +56,27 @@ struct Footprint {
     }
 };
 
-static void verify(HWND window, DWORD pid) {
+static void verify(HWND window, DWORD pid, bool selected) {
     DWORD owner{};
     wchar_t name[64]{};
     if (!pid || !GetWindowThreadProcessId(window, &owner) || owner != pid ||
-        !GetClassNameW(window, name, 64) || wcscmp(name, L"VesperMotionSource") != 0)
+        !GetClassNameW(window, name, 64))
+        throw std::runtime_error("Window identity lost");
+    if (selected) {
+        if (window == GetShellWindow() || window == GetDesktopWindow() ||
+            GetAncestor(window,GA_ROOT) != window || !IsWindowVisible(window) ||
+            IsIconic(window) || !wcscmp(name,L"WorkerW") || !wcscmp(name,L"Progman") ||
+            !wcscmp(name,L"Shell_TrayWnd") || !wcscmp(name,L"Shell_SecondaryTrayWnd"))
+            throw std::runtime_error("Selected window unavailable");
+    } else if (wcscmp(name,L"VesperMotionSource"))
         throw std::runtime_error("Counter window identity lost");
 }
 
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
-    const bool rolling = argc == 13 && wcscmp(argv[7], L"--replay") == 0;
+    const bool selected = argc == 14 && !wcscmp(argv[7], L"--selected") && !wcscmp(argv[12],L"f8");
+    const bool rolling = selected || (argc == 13 && wcscmp(argv[7], L"--replay") == 0);
     const bool native = rolling || ((argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0);
     const bool timed = native && argc >= 12;
     const unsigned mode = !timed || wcscmp(argv[11],L"video")==0 ? 0 :
@@ -89,13 +98,19 @@ int wmain(int argc, wchar_t** argv) try {
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
     if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
         (interval != 0 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
-    verify(window, pid);
+    verify(window, pid, selected);
     winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
     DWORD len = MAX_PATH;
     if (!source || !QueryFullProcessImageNameW(source.get(), 0, exe, &len) ||
-        !GetModuleFileNameW(nullptr, self, MAX_PATH) ||
-        !std::filesystem::equivalent(exe, std::filesystem::path(self).parent_path()/L"counter.exe"))
+        !GetModuleFileNameW(nullptr, self, MAX_PATH))
+        throw std::runtime_error("Source identity unavailable");
+    if (selected) {
+        FILETIME born{}, exitTime{}, kernel{}, user{};
+        if (!GetProcessTimes(source.get(), &born, &exitTime, &kernel, &user) ||
+            ((uint64_t(born.dwHighDateTime)<<32) | born.dwLowDateTime) != _wcstoui64(argv[13],nullptr,10))
+            throw std::runtime_error("Selected process changed");
+    } else if (!std::filesystem::equivalent(exe, std::filesystem::path(self).parent_path()/L"counter.exe"))
         throw std::runtime_error("Target must be the sibling counter.exe");
 
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -112,14 +127,16 @@ int wmain(int argc, wchar_t** argv) try {
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.get(), inspectable.put()));
     auto interop = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     cap::GraphicsCaptureItem item{nullptr};
-    verify(window, pid);
+    verify(window, pid, selected);
     winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<cap::GraphicsCaptureItem>(),
                                                  winrt::put_abi(item)));
     const auto size = item.Size();
+    if (selected && (size.Width < 320 || size.Height < 180))
+        throw std::runtime_error("Selected window too small");
     const Footprint baseline(adapter.get());
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, mode, timed ? seconds : 0);
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*120);
@@ -156,7 +173,7 @@ int wmain(int argc, wchar_t** argv) try {
     std::vector<Sample> samples;
     const size_t capacity = (seconds + 2) * 1000;
     samples.reserve(capacity);
-    verify(window, pid);
+    verify(window, pid, selected);
     std::unique_ptr<replay::SaveKeys> keys;
     if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0);
@@ -164,15 +181,32 @@ int wmain(int argc, wchar_t** argv) try {
     const Tick start = now(), end = start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
-    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer);
+    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected);
     HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
                     encoder ? encoder->event() : nullptr};
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
+    bool announced = false;
+    const auto control = GetStdHandle(STD_INPUT_HANDLE);
     while (now() < end && (!picker || !picker->done())) {
         const DWORD result = keys
             ? MsgWaitForMultipleObjectsEx(4,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
         if (keys) {
+            if (selected) {
+                DWORD bytes{};
+                if (!PeekNamedPipe(control,nullptr,0,nullptr,&bytes,nullptr)) break;
+                if (bytes) {
+                    char command{};
+                    DWORD got{};
+                    if (!ReadFile(control,&command,1,&got,nullptr) || !got || command == 'Q') break;
+                    if (command == 'S' && !PostThreadMessageW(GetCurrentThreadId(),WM_HOTKEY,0x5653,MAKELPARAM(0,VK_F8)))
+                        winrt::throw_last_error();
+                }
+                if (!announced && now() >= start+f) {
+                    fprintf(stderr,"ARMED\n");
+                    announced = true;
+                }
+            }
             keys->poll(*sink,start+f,f,seconds*120);
             if (result == WAIT_OBJECT_0+4) continue;
         }
@@ -192,7 +226,7 @@ int wmain(int argc, wchar_t** argv) try {
         // be eligible for it. Use the same two-slot selection policy.
         if (arrivals) picker->wake(*conversion, nullptr, nullptr);
         const auto notified = signal->latest.load();
-        verify(window, pid);
+        verify(window, pid, selected);
         for (int i=0; i<count; ++i) {
             auto frame = pool.TryGetNextFrame();
             if (!frame) break;

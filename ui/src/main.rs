@@ -9,6 +9,8 @@ mod icons;
 mod keyboard_tests;
 mod mark;
 mod motion;
+#[cfg(windows)]
+mod recorder;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
@@ -256,6 +258,9 @@ fn clock(seconds: f32) -> String {
 // recreates GPU resources and starts with preview playback paused.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct App {
+    #[cfg(windows)]
+    #[serde(default)]
+    recorder: recorder::Recorder,
     demo: Demo,
     #[serde(skip)]
     motion: motion::Motion,
@@ -347,6 +352,8 @@ impl App {
         }
         Self {
             demo,
+            #[cfg(windows)]
+            recorder: recorder::Recorder::default(),
             motion: motion::Motion::default(),
             density: density::Density::default(),
             ui_scale,
@@ -394,6 +401,11 @@ impl App {
         self.notice.clear();
     }
     fn save(&mut self) {
+        #[cfg(windows)]
+        if self.recorder.active || (self.tab == 2 && self.recorder.open && !self.settings) {
+            self.recorder.command(false);
+            return;
+        }
         self.notice = match self.demo.save(self.start.elapsed()) {
             Ok(id) => {
                 self.selected = 0;
@@ -513,6 +525,36 @@ impl App {
     fn footer(&mut self, ui: &mut Ui) {
         let dx = ui.max_rect().width() - 1400.;
         let dy = ui.max_rect().height() - 860.;
+        #[cfg(windows)]
+        if self.recorder.active || (self.tab == 2 && self.recorder.open && !self.settings) {
+            text(
+                ui,
+                30.,
+                833. + dy,
+                "Window replay    /    1080p    /    120 fps",
+                17.,
+                WHITE,
+            );
+            text(
+                ui,
+                530. + dx * 0.5,
+                833. + dy,
+                &self.recorder.status,
+                17.,
+                MUTED,
+            );
+            if self.recorder.active
+                && button(
+                    ui,
+                    rect(1160. + dx, 812. + dy, 210., 40.),
+                    "Capture controls",
+                    false,
+                )
+            {
+                self.go(2);
+            }
+            return;
+        }
         let seconds = self.demo.available(self.start.elapsed()).as_secs();
         let state = if !self.demo.enabled {
             "Replay off"
@@ -896,6 +938,11 @@ impl App {
     }
     fn capture(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
+        #[cfg(windows)]
+        if self.recorder.open {
+            self.recorder.show(ui);
+            return;
+        }
         if !self.collapsed {
             self.preview(ui, Output::Capture);
         } else {
@@ -1000,6 +1047,16 @@ impl App {
             rect(916. + dx, 646. + dy * 0.82, 460., 134. + dy * 0.18),
         );
         text(ui, 944. + dx, 683. + dy * 0.86, "Storage", 24., WHITE);
+        #[cfg(windows)]
+        if button(
+            ui,
+            rect(1110. + dx, 663. + dy * 0.86, 236., 39.),
+            "Game window replay",
+            false,
+        ) {
+            self.recorder.open = true;
+            self.recorder.refresh();
+        }
         if row(
             ui,
             944. + dx,
@@ -1321,6 +1378,8 @@ impl App {
         }
     }
     fn quit_demo(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        self.recorder.command(true);
         self.recording = false;
         self.confirm_stop = false;
         self.quit = true;
@@ -1610,6 +1669,8 @@ impl eframe::App for App {
 }
 impl App {
     fn draw(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        self.recorder.tick(ctx);
         let now = Instant::now();
         if self.playing
             && self.tab == 3

@@ -155,7 +155,7 @@ def measure_saves(native, clips, rows):
         raise ValueError('Missing encoder completion for replay')
 
 
-def receive(source, folder, marks, batch):
+def receive(source, folder, marks, batch, published=None):
     clips = []
     while True:
         header = source.readline(128)
@@ -175,6 +175,8 @@ def receive(source, folder, marks, batch):
             raise ValueError('Unexpected save range')
         report = mux(source, size, folder / f'replay-{mark}.mp4', last-first+1, batch)
         clips.append(dict(report, first=first, last=last, bytes=size))
+        if published:
+            published(report['file'])
         print('Ready', clips[-1], flush=True)
     if marks is not None and len(clips) != len(marks):
         raise ValueError('Incomplete replay session')

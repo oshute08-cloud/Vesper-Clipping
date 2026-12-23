@@ -17,6 +17,9 @@ class DeadlinePicker {
     const Tick origin, frequency, slots;
     Tick next = 0;
     Tick lastStamp = -1;
+    int previous = -1;
+    bool repeat;
+    unsigned repeats = 0;
     std::array<std::optional<Candidate>, 2> candidates;
     std::vector<Choice> choices;
     winrt::handle timer;
@@ -34,8 +37,8 @@ class DeadlinePicker {
             winrt::throw_last_error();
     }
 public:
-    DeadlinePicker(Tick first, Tick f, int seconds, bool timed)
-        : origin(first), frequency(f), slots(seconds*120) {
+    DeadlinePicker(Tick first, Tick f, int seconds, bool timed, bool allowRepeat=false)
+        : origin(first), frequency(f), slots(seconds*120), repeat(allowRepeat) {
         if (timed) {
             timer.attach(CreateWaitableTimerExW(nullptr, nullptr,
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
@@ -58,7 +61,15 @@ public:
             ++tooFar;
             return;
         }
-        const auto index = static_cast<unsigned>(k % 2);
+        auto index = static_cast<unsigned>(k % 2);
+        if (repeat && previous >= 0) {
+            // Keep the last presented input intact unless both future slots are needed.
+            const auto other = 1u-static_cast<unsigned>(previous);
+            if (!candidates[other] || (candidates[other]->acquired <= deadline(next) &&
+                candidates[other]->stamp <= stampLimit(deadline(next))) == (k == next))
+                index = other;
+            else index = static_cast<unsigned>(previous);
+        }
         auto& dest = candidates[index];
         if (dest && dest->stamp >= stamp) return;
         if (dest) ++replaced;
@@ -74,8 +85,9 @@ public:
             arm();
             return;
         }
-        // Skip elapsed slots instead of submitting a burst to catch up.
+        // Lab measurements never invent missed source presentations.
         const Tick current = ((t-origin+1)*120-1)/frequency;
+        if (repeat && current != next) throw std::runtime_error("Capture deadline missed");
         if (current >= slots) { next = slots; return; }
         const Tick due = deadline(current);
         int best = -1;
@@ -85,13 +97,24 @@ public:
                 && (best < 0 || c->stamp > candidates[best]->stamp)) best = i;
         }
         long long row = -1;
+        // In selected-window mode retain the last GPU input for slower games.
+        // A pending future candidate overwrites its texture, so never reuse it.
+        if (repeat && best < 0 && previous >= 0 && !candidates[previous] &&
+            stampLimit(due)-lastStamp < 5000000 && encoder && encoder->available()) {
+            gpu.submit(static_cast<unsigned>(previous),encoder->index());
+            encoder->encode(current);
+            ++repeats;
+            row = -2;
+        }
         if (best >= 0 && (!encoder || encoder->available())) {
+            previous = best;
             gpu.submit(static_cast<unsigned>(best),encoder ? encoder->index() : 0);
             if (encoder) encoder->encode(current);
             if (stripes) stripes->enqueue(gpu.convertedTexture(), current);
             row = static_cast<long long>(candidates[best]->sample);
             lastStamp = candidates[best]->stamp;
         }
+        if (repeat && row == -1) throw std::runtime_error("Source stalled or encoder busy");
         choices.push_back({current, due, t, now(), row});
         for (auto& c : candidates)
             if (c && c->stamp <= lastStamp) c.reset();
@@ -100,6 +123,7 @@ public:
     }
 
     void write(const std::filesystem::path& dir) const {
+        if (repeat) printf("\"repeated_frames\":%u,",repeats);
         FILE* out = nullptr;
         if (_wfopen_s(&out, (dir/L"selection.csv").c_str(), L"wx"))
             throw std::runtime_error("Cannot create selection trace");

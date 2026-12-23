@@ -95,6 +95,7 @@ pub fn run() -> io::Result<()> {
         let mut state: App = serde_json::from_slice(&result.stdout)?;
         state.start = start;
         if !tray.wait_for_restore(&mut state)? {
+            state.recorder.command(true);
             return Ok(());
         }
         snapshot = serde_json::to_vec(&state)?;
@@ -164,6 +165,7 @@ impl Tray {
                         break;
                     }
                     if msg.hwnd == hwnd && msg.message == SHOW_MENU {
+                        state.recorder.poll();
                         let choice = match Menu::new(state) {
                             Ok(menu) => menu.show(hwnd),
                             Err(_) => break, // Restore if Windows cannot create a menu.
@@ -172,7 +174,9 @@ impl Tray {
                             Outcome::Stay => continue,
                             Outcome::Open => break,
                             Outcome::ConfirmQuit => {
-                                let warning = if state.recording {
+                                let warning = if state.recorder.active {
+                                    w!("Stop window capture and quit Vesper?")
+                                } else if state.recording {
                                     w!("Stop the simulated recording and clear this demo session?")
                                 } else {
                                     w!("Quit Vesper and clear this demo session?")
@@ -261,6 +265,8 @@ fn act(state: &mut App, choice: i32) -> Outcome {
     match choice {
         OPEN => return Outcome::Open,
         QUIT => return Outcome::ConfirmQuit,
+        STOP if state.recorder.active => state.recorder.command(true),
+        SAVE if state.recorder.active => state.recorder.command(false),
         REPLAY => state.toggle(),
         STOP if state.recording => {
             state.recording = false;
@@ -304,11 +310,16 @@ impl Menu {
             true,
         )?;
         menu.separator()?;
-        menu.add(
-            SAVE,
-            "&Save demo clip and open Library",
-            nav && !history.is_zero() && !state.demo.low_space,
-        )?;
+        if state.recorder.active {
+            menu.add(SAVE, "&Save window replay", state.recorder.armed)?;
+            menu.add(STOP, "S&top window capture", true)?;
+        } else {
+            menu.add(
+                SAVE,
+                "&Save demo clip and open Library",
+                nav && !history.is_zero() && !state.demo.low_space,
+            )?;
+        }
         menu.add(
             REPLAY,
             if state.demo.enabled {
@@ -318,7 +329,7 @@ impl Menu {
             },
             true,
         )?;
-        if state.recording {
+        if state.recording && !state.recorder.active {
             menu.add(STOP, "S&top demo recording", true)?;
         }
         menu.separator()?;

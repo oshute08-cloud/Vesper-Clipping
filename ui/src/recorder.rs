@@ -1,0 +1,544 @@
+use super::*;
+use std::{
+    fs, io,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, FILETIME, HWND, LPARAM},
+    System::Threading::*,
+    UI::WindowsAndMessaging::*,
+};
+
+#[derive(Clone, PartialEq)]
+struct Window {
+    handle: usize,
+    pid: u32,
+    born: u64,
+    label: String,
+}
+
+fn identify(hwnd: HWND) -> Option<Window> {
+    unsafe {
+        let mut pid = 0;
+        if IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || hwnd == GetShellWindow()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid == std::process::id()
+        {
+            return None;
+        }
+        let mut title = [0u16; 256];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), 256);
+        if len <= 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let mut path = [0u16; 1024];
+        let mut size = 1024;
+        let ok = GetProcessTimes(
+            process,
+            &mut times[0],
+            &mut times[1],
+            &mut times[2],
+            &mut times[3],
+        ) != 0
+            && QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size) != 0;
+        CloseHandle(process);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&path[..size as usize]);
+        let exe = path.rsplit('\\').next()?;
+        if [
+            "explorer.exe",
+            "vesper.exe",
+            "shellexperiencehost.exe",
+            "startmenuexperiencehost.exe",
+        ]
+        .iter()
+        .any(|x| exe.eq_ignore_ascii_case(x))
+        {
+            return None;
+        }
+        let born = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+        let title = String::from_utf16_lossy(&title[..len as usize]);
+        let label = format!(
+            "{}  ·  {}  ·  {}",
+            pid,
+            exe,
+            title.replace(['\n', '\r'], " ")
+        );
+        Some(Window {
+            handle: hwnd as usize,
+            pid,
+            born,
+            label,
+        })
+    }
+}
+
+fn windows() -> Vec<Window> {
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
+        if let Some(w) = identify(hwnd) {
+            unsafe {
+                (*(data as *mut Vec<Window>)).push(w);
+            }
+        }
+        1
+    }
+    let mut result: Vec<Window> = vec![];
+    unsafe {
+        EnumWindows(Some(visit), (&mut result as *mut Vec<Window>) as LPARAM);
+    }
+    result
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+fn nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Recorder {
+    pub open: bool,
+    pub active: bool,
+    pub armed: bool,
+    pub status: String,
+    id: u128,
+    started: u64,
+    saved: usize,
+    latest: String,
+    #[serde(skip)]
+    targets: Vec<Window>,
+    #[serde(skip)]
+    chosen: Option<Window>,
+    #[serde(skip)]
+    page: usize,
+    #[serde(skip)]
+    last_read: Option<Instant>,
+}
+
+impl Recorder {
+    fn folder(&self) -> PathBuf {
+        root().join("runs").join(format!("window-{}", self.id))
+    }
+    pub fn refresh(&mut self) {
+        self.targets = windows();
+        self.chosen = None;
+        self.page = 0;
+    }
+    fn start(&mut self) -> io::Result<()> {
+        if self.active {
+            return Err(io::Error::other("Already running"));
+        }
+        let target = self
+            .chosen
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Select a window"))?;
+        if identify(target.handle as HWND).as_ref() != Some(target) {
+            return Err(io::Error::other("Window changed"));
+        }
+        let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+            .join(r"Python\pythoncore-3.12-64\python.exe");
+        let base = root();
+        let id = nonce();
+        let name = format!("window-{id}");
+        fs::create_dir_all(base.join("runs"))?;
+        fs::create_dir(base.join("runs").join(&name))?;
+        let mut child = Command::new(python)
+            .current_dir(&base)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-B",
+                "lab/selected.py",
+                &name,
+                &target.handle.to_string(),
+                &target.pid.to_string(),
+                &target.born.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        self.id = id;
+        self.started = (id / 1_000_000_000) as u64;
+        self.status = "Starting window replay…".into();
+        self.active = true;
+        self.armed = false;
+        self.saved = 0;
+        self.latest.clear();
+        self.targets.clear();
+        Ok(())
+    }
+    pub fn command(&mut self, stop: bool) {
+        if !self.active || (!stop && !self.armed) {
+            return;
+        }
+        self.status =
+            if fs::write(self.folder().join(if stop { "stop" } else { "save" }), []).is_err() {
+                "Command failed. Check storage."
+            } else if stop {
+                "Stopping…"
+            } else {
+                "Save requested…"
+            }
+            .into();
+    }
+    pub fn poll(&mut self) {
+        if !self.active {
+            return;
+        }
+        let folder = self.folder();
+        if let Ok(log) = fs::read_to_string(folder.join("events")) {
+            self.apply(&log);
+        }
+        if self.active && folder.join("stop").exists() {
+            self.armed = false;
+            self.status = "Stopping…".into();
+        }
+        if self.active && (nonce() / 1_000_000_000) as u64 > self.started + 195 {
+            self.active = false;
+            self.armed = false;
+            self.status = "Recorder timed out".into();
+        }
+    }
+    fn apply(&mut self, log: &str) {
+        let mut count = 0;
+        let mut reason = "Capture failed. Check GPU and source.";
+        for event in log.lines() {
+            match event {
+                "armed" => {
+                    self.armed = true;
+                    self.status = "Buffering selected window".into();
+                }
+                "hotkey" => reason = "F8 is in use by another app",
+                "source" => reason = "Window changed or unavailable",
+                "gap" => reason = "Capture interrupted. Check frame rate.",
+                "ended" | "failed" => {
+                    self.armed = false;
+                    self.active = false;
+                    self.status = if event == "ended" {
+                        "Session ended"
+                    } else {
+                        reason
+                    }
+                    .into();
+                }
+                "request accepted" => self.status = "Saving replay…".into(),
+                "request busy" => self.status = "Writer busy. Try again.".into(),
+                s if s.starts_with("request ") => self.status = "Save declined. Try again.".into(),
+                s if s.starts_with("ready replay-") => {
+                    let file = &s[6..];
+                    if file
+                        .strip_prefix("replay-")
+                        .and_then(|s| s.strip_suffix(".mp4"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some()
+                    {
+                        count += 1;
+                        self.latest = file.into();
+                        self.status = format!("Saved {file}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.saved = count;
+    }
+    pub fn tick(&mut self, ctx: &Context) {
+        if self.active {
+            if self
+                .last_read
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
+            {
+                self.poll();
+                self.last_read = Some(Instant::now());
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui) {
+        let (dx, dy) = extra(ui);
+        let x = 944. + dx;
+        panel(ui, rect(24., 86., 872. + dx, 694. + dy));
+        panel(ui, rect(916. + dx, 86., 460., 694. + dy));
+        text(ui, 54., 134., "Game window", 29., WHITE);
+        text(
+            ui,
+            54.,
+            182.,
+            "Choose one visible window. Capture starts only when you press Start.",
+            19.,
+            MUTED,
+        );
+        if !self.active {
+            if button(ui, rect(710. + dx, 112., 152., 42.), "Refresh", false) {
+                self.refresh();
+            }
+            if self.targets.is_empty() {
+                text(
+                    ui,
+                    54.,
+                    260.,
+                    "Open your game, then refresh this list.",
+                    21.,
+                    MUTED,
+                );
+            }
+            for (i, w) in self.targets.iter().skip(self.page * 7).take(7).enumerate() {
+                let r = rect(52., 222. + i as f32 * 65., 814. + dx, 52.);
+                let selected = self.chosen.as_ref() == Some(w);
+                let label = short(&w.label, 44);
+                if button(
+                    ui,
+                    r,
+                    if selected {
+                        format!("✓   {label}")
+                    } else {
+                        label
+                    },
+                    selected,
+                ) {
+                    self.chosen = Some(w.clone());
+                }
+            }
+            if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
+                self.page -= 1;
+            }
+            if (self.page + 1) * 7 < self.targets.len()
+                && button(ui, rect(725. + dx, 706. + dy, 135., 43.), "Next", false)
+            {
+                self.page += 1;
+            }
+        } else {
+            text(
+                ui,
+                54.,
+                270.,
+                self.chosen
+                    .as_ref()
+                    .map_or("Selected window".into(), |w| short(&w.label, 40)),
+                25.,
+                WHITE,
+            );
+            text(
+                ui,
+                54.,
+                348.,
+                "F8 saves up to the last minute, plus the preceding keyframe.",
+                20.,
+                MUTED,
+            );
+            text(
+                ui,
+                54.,
+                391.,
+                "Keep the game visible and at the same size while capturing.",
+                20.,
+                MUTED,
+            );
+            text(
+                ui,
+                54.,
+                434.,
+                "Closing to tray keeps this session running.",
+                20.,
+                MUTED,
+            );
+            if self.armed
+                && draw_button(
+                    ui,
+                    rect(54., 525., 275., 60.),
+                    "Save replay".into(),
+                    false,
+                    true,
+                )
+            {
+                self.command(false);
+            }
+        }
+        text(ui, x, 135., "Window replay", 26., WHITE);
+        text(ui, x, 193., "1080p   /   120 fps   /   NVENC", 19., WHITE);
+        text(ui, x, 232., "60 s history   /   2 min session", 18., MUTED);
+        text(
+            ui,
+            x,
+            271.,
+            "Video only   ·   Includes window content",
+            18.,
+            MUTED,
+        );
+        text(
+            ui,
+            x,
+            343.,
+            if self.status.is_empty() {
+                "Select a window"
+            } else {
+                &self.status
+            },
+            18.,
+            WHITE,
+        );
+        if self.active {
+            if button(ui, rect(x, 384., 402., 52.), "Stop capture", true) {
+                self.command(true);
+            }
+        } else if self.chosen.is_some()
+            && button(ui, rect(x, 384., 402., 52.), "Start window replay", true)
+            && self.start().is_err()
+        {
+            self.status = "Cannot start. Refresh or check tools.".into();
+        }
+        text(
+            ui,
+            x,
+            503.,
+            format!("Saved clips    {}", self.saved),
+            19.,
+            WHITE,
+        );
+        if self.saved > 0 {
+            if button(ui, rect(x, 540., 402., 45.), "Play latest clip", false) {
+                self.open_file(true);
+            }
+            if button(ui, rect(x, 599., 402., 45.), "Open clip folder", false) {
+                self.open_file(false);
+            }
+        }
+        if !self.active
+            && button(
+                ui,
+                rect(x, 704. + dy, 402., 43.),
+                "Back to demo controls",
+                false,
+            )
+        {
+            self.open = false;
+        }
+    }
+    fn open_file(&mut self, play: bool) {
+        let mut path = self.folder();
+        if play {
+            path.push(&self.latest);
+        }
+        if !path.exists() || Command::new("explorer.exe").arg(path).spawn().is_err() {
+            self.status = "Could not open saved clips".into();
+        }
+    }
+}
+fn short(label: &str, n: usize) -> String {
+    if label.chars().count() > n {
+        format!("{}…", label.chars().take(n - 1).collect::<String>())
+    } else {
+        label.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_session_keeps_controls_and_omits_window_titles() {
+        let mut recorder = Recorder {
+            active: true,
+            id: 777,
+            open: true,
+            ..Default::default()
+        };
+        recorder.chosen = Some(Window {
+            handle: 0,
+            pid: 1,
+            born: 1,
+            label: "private title".into(),
+        });
+        recorder.apply("armed\nrequest accepted\nready replay-130.mp4\n");
+        let bytes = serde_json::to_string(&recorder).unwrap();
+        assert!(!bytes.contains("private title"));
+        let mut view: Recorder = serde_json::from_str(&bytes).unwrap();
+        assert!(view.active && view.armed && view.open);
+        assert_eq!(view.saved, 1);
+        view.apply("armed\nrequest accepted\nready replay-130.mp4\nsource\nfailed\n");
+        assert!(!view.active && !view.armed);
+        assert_eq!(view.saved, 1);
+        assert!(view.status.contains("Window"));
+    }
+
+    #[test]
+    fn no_target_cannot_arm_or_publish() {
+        let mut recorder = Recorder::default();
+        assert!(recorder.start().is_err());
+        recorder.apply("ready replay-../x.mp4\nhotkey\nfailed\n");
+        assert_eq!(recorder.saved, 0);
+        assert!(!recorder.active && recorder.status.contains("F8"));
+    }
+
+    #[test]
+    #[ignore = "Requires Windows desktop, NVENC, native lab binaries and temporarily available F8"]
+    fn selected_counter_roundtrip() {
+        let trace = root().join("runs").join(format!("counter-{}.csv", nonce()));
+        let mut counter = Command::new(root().join("target/release/counter.exe"))
+            .args(["240", "13"])
+            .arg(trace)
+            .arg("--levels")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        let mut recorder = Recorder::default();
+        recorder.refresh();
+        let mut target = recorder
+            .targets
+            .iter()
+            .find(|w| w.pid == counter.id())
+            .unwrap()
+            .clone();
+        target.born += 1;
+        recorder.chosen = Some(target.clone());
+        assert!(recorder.start().is_err());
+        target.born -= 1;
+        recorder.chosen = Some(target);
+        recorder.start().unwrap();
+        println!("Session {:?}", recorder.folder());
+        let start = Instant::now();
+        let mut requested = false;
+        while recorder.active && start.elapsed() < Duration::from_secs(11) {
+            std::thread::sleep(Duration::from_millis(100));
+            recorder.poll();
+            if recorder.armed && !requested && start.elapsed() > Duration::from_secs(3) {
+                recorder.command(false);
+                requested = true;
+            }
+            if recorder.saved > 0 && recorder.armed {
+                recorder.command(true);
+            }
+        }
+        recorder.command(true);
+        assert_eq!(recorder.status, "Session ended");
+        assert_eq!(recorder.saved, 1);
+        assert!(recorder.folder().join(recorder.latest).is_file());
+        assert!(counter.wait().unwrap().success());
+    }
+}
