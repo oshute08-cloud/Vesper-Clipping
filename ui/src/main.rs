@@ -400,6 +400,16 @@ impl App {
         self.draft = None;
         self.notice.clear();
     }
+    fn window_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.recorder.active
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     fn save(&mut self) {
         #[cfg(windows)]
         if self.recorder.active || (self.tab == 2 && self.recorder.open && !self.settings) {
@@ -462,7 +472,18 @@ impl App {
             ));
         }
         text(ui, 98., 38., "Vesper", 24., WHITE);
-        text(ui, 187., 41., "DEMO", 13., MUTED);
+        text(
+            ui,
+            187.,
+            41.,
+            if self.window_active() {
+                "WINDOW REPLAY"
+            } else {
+                "DEMO"
+            },
+            13.,
+            MUTED,
+        );
         surface(ui, rect(376. + dx * 0.5, 12., 648., 56.), 28, Surface::Bar);
         let tab_rect = |i: f32| rect(382. + dx * 0.5 + 129. * i, 18., 120., 44.);
         let indicator = if self.review.is_some()
@@ -681,10 +702,14 @@ impl App {
         if draw_button(
             ui,
             rect(944. + dx, 396. + growth, 404., 57.),
-            format!(
-                "Save last {:.1} s",
-                self.demo.available(self.start.elapsed()).as_secs_f32()
-            ),
+            if self.window_active() {
+                "Save window replay".into()
+            } else {
+                format!(
+                    "Save last {:.1} s",
+                    self.demo.available(self.start.elapsed()).as_secs_f32()
+                )
+            },
             true,
             true,
         ) {
@@ -1363,14 +1388,16 @@ impl App {
         if button(
             ui,
             rect(1080. + dx, 679. + dy, 248., 49.),
-            if self.recording {
+            if self.window_active() {
+                "Stop capture and quit"
+            } else if self.recording {
                 "Stop demo and quit"
             } else {
                 "Quit demo"
             },
             false,
         ) {
-            if self.recording {
+            if self.recording || self.window_active() {
                 self.confirm_stop = true;
             } else {
                 self.quit_demo(ui.ctx());
@@ -1397,7 +1424,11 @@ impl App {
                 ui.set_width(385.);
                 ui.label(RichText::new("Stop recording and quit?").size(23.).color(WHITE));
                 ui.add_space(10.);
-                let warning = "Quitting stops the simulated recording and clears all demo clips, edits and queued samples.";
+                let warning = if self.window_active() {
+                    "Quitting stops window capture and discards unsaved history. Saved MP4 files stay on disk."
+                } else {
+                    "Quitting stops the simulated recording and clears all demo clips, edits and queued samples."
+                };
                 ui.label(RichText::new(warning).size(16.).color(MUTED));
                 ui.add_space(22.);
                 ui.horizontal(|ui| {
@@ -1687,6 +1718,7 @@ impl App {
             self.notice.clear();
         }
         if !self.confirm_stop
+            && !self.window_active()
             && ctx.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(

@@ -237,6 +237,7 @@ impl Recorder {
                 "ended" | "failed" => {
                     self.armed = false;
                     self.active = false;
+                    self.chosen = None;
                     self.status = if event == "ended" {
                         "Session ended"
                     } else {
@@ -287,7 +288,11 @@ impl Recorder {
             ui,
             54.,
             182.,
-            "Choose one visible window. Capture starts only when you press Start.",
+            if self.active {
+                "Only the selected window is captured. No audio is recorded."
+            } else {
+                "Choose one visible window. Capture starts only when you press Start."
+            },
             19.,
             MUTED,
         );
@@ -320,14 +325,17 @@ impl Recorder {
                     selected,
                 ) {
                     self.chosen = Some(w.clone());
+                    self.status = short(&w.label, 29);
                 }
             }
             if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
+                self.chosen = None;
                 self.page -= 1;
             }
             if (self.page + 1) * 7 < self.targets.len()
                 && button(ui, rect(725. + dx, 706. + dy, 135., 43.), "Next", false)
             {
+                self.chosen = None;
                 self.page += 1;
             }
         } else {
@@ -337,7 +345,7 @@ impl Recorder {
                 270.,
                 self.chosen
                     .as_ref()
-                    .map_or("Selected window".into(), |w| short(&w.label, 40)),
+                    .map_or("Selected window".into(), |w| short(&w.label, 34)),
                 25.,
                 WHITE,
             );
@@ -507,38 +515,74 @@ mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(1200));
-        let mut recorder = Recorder::default();
-        recorder.refresh();
-        let mut target = recorder
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let click = |app: &mut App, x, y| {
+            let pos = pos2(x, y);
+            for pressed in [None, None, Some(true), Some(false)] {
+                let mut events = vec![Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(rect(0., 0., 1400., 860.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.draw(ctx),
+                );
+            }
+        };
+        click(&mut app, 700., 40.);
+        assert_eq!(app.tab, 2);
+        click(&mut app, 1200., 680.);
+        assert!(app.recorder.open);
+        let mut target = app
+            .recorder
             .targets
             .iter()
             .find(|w| w.pid == counter.id())
             .unwrap()
             .clone();
         target.born += 1;
-        recorder.chosen = Some(target.clone());
-        assert!(recorder.start().is_err());
+        app.recorder.chosen = Some(target.clone());
+        assert!(app.recorder.start().is_err());
         target.born -= 1;
-        recorder.chosen = Some(target);
-        recorder.start().unwrap();
-        println!("Session {:?}", recorder.folder());
+        app.recorder.chosen = None;
+        app.recorder.targets = vec![target];
+        click(&mut app, 250., 247.);
+        assert_eq!(app.recorder.chosen.as_ref().unwrap().pid, counter.id());
+        assert!(!app.recorder.active);
+        click(&mut app, 1100., 407.);
+        assert!(app.recorder.active);
+        println!("Session {:?}", app.recorder.folder());
         let start = Instant::now();
         let mut requested = false;
-        while recorder.active && start.elapsed() < Duration::from_secs(11) {
+        while app.recorder.active && start.elapsed() < Duration::from_secs(11) {
             std::thread::sleep(Duration::from_millis(100));
-            recorder.poll();
-            if recorder.armed && !requested && start.elapsed() > Duration::from_secs(3) {
-                recorder.command(false);
+            app.recorder.poll();
+            if app.recorder.armed && !requested && start.elapsed() > Duration::from_secs(3) {
+                let snapshot = serde_json::to_vec(&app).unwrap();
+                app = App::new(&ctx).restore(&snapshot, start.elapsed()).unwrap();
+                click(&mut app, 172., 552.);
                 requested = true;
             }
-            if recorder.saved > 0 && recorder.armed {
-                recorder.command(true);
+            if app.recorder.saved > 0 && app.recorder.armed {
+                click(&mut app, 1100., 407.);
             }
         }
+        let recorder = &mut app.recorder;
         recorder.command(true);
         assert_eq!(recorder.status, "Session ended");
         assert_eq!(recorder.saved, 1);
-        assert!(recorder.folder().join(recorder.latest).is_file());
+        assert!(recorder.folder().join(&recorder.latest).is_file());
         assert!(counter.wait().unwrap().success());
     }
 }

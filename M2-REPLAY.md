@@ -1,6 +1,17 @@
 # M2 replay lab
 
-This is a Windows x64 experiment. Vesper.exe still has the approved M1 design and simulated saves. Only the sibling counter window passes the lab capture guard. There is no desktop fallback, game capture, microphone or audio track.
+## Desktop preview
+
+Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo build --release --workspace --target-dir target/m2-verify`. Launch `target\m2-verify\release\Vesper.exe`. This development build needs the checkout at build time and runtime, the local Python 3.12 installation under LocalAppData, the pinned FFmpeg tools and an NVENC GPU. Leave the native executables in target/release.
+
+1. Open **Capture → Game window replay**. The picker lists visible application windows, including non-games. Refresh after launching your game. Choose the intended window by process ID, executable and title.
+2. Select **Start window replay** to capture the whole selected window, including any visible in-window overlays. Keep it visible and at a fixed size. There is no automatic switch to a replacement window or desktop. Other tabs and the Library still show demo content.
+3. After warm-up, press **F8** or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. A session lasts at most two minutes. Use Refresh and select again for another session.
+4. Use **Play latest clip** or **Open clip folder**. Published files remain in `runs/window-<session>/replay-<slot>.mp4` after exit. These are local project files in an ignored directory. Move clips you want to keep before cleaning runs.
+
+The selected path checks HWND, PID and process creation time. Titles and picker contents stay out of saved traces. The synthetic benchmark still requires the sibling counter. Never use the picker for a private window. The fixed 1080p120 profile scales to 16:9, so use a 16:9 game window. There is no audio yet. Low frame rates can repeat the last GPU input for up to half a second. A resize, source loss, missed deadline, encoder starvation or exhausted history can end the trial. There is no automatic rearm.
+
+Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers F8. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. Physical F8, live gameplay, sustained low-rate sources and independent tray operation still need manual validation.
 
 ## F8 saves
 
@@ -56,4 +67,4 @@ The longer second save retains the preceding keyframe. An earlier 256 KiB trial 
 
 The native test exercises 64,000 generated packets across four generations with held snapshots, cancellations, page splits, wrap, malformed starts, reserve rejection and exhausted capacity. The M1 7,200-frame fixture round-tripped all 6,203,128 bytes with both page layouts. The 64 KiB layout allocated 7,864,320 bytes and the 256 KiB layout allocated 15,728,640 bytes for this unusually compressible scene.
 
-The next steps are in-app status, explicit game selection, sustained bitrate and allocation measurements, full writer backpressure and fault recovery. The lab fails a run on a gap, scheduled queue overflow or broken pipe. It has whole-operation watchdogs and does not yet resume at a new IDR after a fault. Production acceptance also needs real gameplay overhead measurements. Audio belongs to M3.
+The next steps are sustained bitrate and allocation measurements, full writer backpressure and fault recovery. The lab fails a run on a gap, scheduled queue overflow or broken pipe. It has whole-operation watchdogs and does not yet resume at a new IDR after a fault. Production acceptance also needs real gameplay overhead measurements. Audio belongs to M3.
