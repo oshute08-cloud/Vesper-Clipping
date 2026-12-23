@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <mfplay.h>
+#include <algorithm>
 #include <array>
 #include <propkey.h>
 #include <wrl/client.h>
@@ -28,8 +29,9 @@ struct Player {
         return item && SUCCEEDED(item->HasVideo(&present,&enabled)) && present && enabled;
     }
     bool identifyStreams(DWORD count) {
-        // MFPlay can enumerate audio before video even in a video-first MP4.
-        // Probe the single video stream before attaching the item to playback.
+        // Vesper writes video first, then Mix and the isolated tracks. The
+        // Windows MP4 source can enumerate the entire list backwards. Use
+        // the position of the single video stream to detect that ordering.
         if (count>audio.size() || !videoSelected()) return false;
         for (DWORD i=0;i<=count;++i) {
             BOOL selected{};
@@ -39,7 +41,11 @@ struct Player {
                 BOOL present{},enabled{};
                 const auto hr=item->HasVideo(&present,&enabled);
                 if (FAILED(item->SetStreamSelection(i,TRUE)) || FAILED(hr) || !present) return false;
-                if (!enabled) continue;
+                if (!enabled) {
+                    if (i==count) std::reverse(audio.begin(),audio.begin()+tracks);
+                    else if (i!=0) return false;
+                    continue;
+                }
             }
             if (tracks>=count) return false;
             audio[tracks++]=i;

@@ -468,17 +468,20 @@ mod tests {
         let video_ready = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 7, 0.) == 1 };
         let mut movie = Player::open(hwnd as usize, path).expect("Media Foundation open");
         movie.place([0, 0, 640, 360]);
+        let pump = |movie: &mut Player| {
+            unsafe {
+                let mut msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            movie.poll();
+        };
         let wait = |movie: &mut Player, check: fn(&Player) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(6);
             while Instant::now() < deadline {
-                unsafe {
-                    let mut msg = std::mem::zeroed();
-                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-                movie.poll();
+                pump(movie);
                 if check(movie) {
                     println!(
                         "state {} time {} duration {}",
@@ -496,6 +499,26 @@ mod tests {
         wait(&mut movie, |m| {
             m.state == 2 && m.position > 0.3 && m.duration > 10.
         });
+        if std::env::var_os("VESPER_TONE_TEST").is_some() {
+            assert!(!movie.tracks.is_empty());
+            for step in 0..=movie.tracks.len() {
+                if step != 0 {
+                    movie.cycle_audio();
+                }
+                let until = Instant::now() + Duration::from_millis(1700);
+                while Instant::now() < until {
+                    pump(&mut movie);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(video_ready(&movie));
+                println!("SIGNAL {}", movie.tracks[movie.selected]);
+            }
+            drop(movie);
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            return;
+        }
         if std::env::var_os("VESPER_MULTITRACK_TEST").is_some() {
             assert_eq!(movie.tracks, ["Mix", "Game", "Mic", "Discord"]);
             let selected = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 8, 0.) };

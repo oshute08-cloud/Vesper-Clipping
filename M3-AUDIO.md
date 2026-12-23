@@ -11,7 +11,7 @@ Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1
 
 ## Library
 
-Vesper explicitly starts multitrack Vesper clips on Mix. Windows Media Foundation may enumerate video after the audio streams. Vesper identifies video before assigning the audio controls and checks that video stays selected on each change. Use the Audio button beside Fullscreen to cycle through the isolated tracks and return to Mix. This works with existing Vesper recordings without rewriting them. The pinned ffprobe executable must be available to identify the track layout.
+Vesper explicitly starts multitrack Vesper clips on Mix. Windows Media Foundation may enumerate video after the audio streams. Vesper uses the video position to detect reversed Windows MP4 stream order, maps the audio buttons back to file order and checks that video stays selected on each change. Use the Audio button beside Fullscreen to cycle through the isolated tracks and return to Mix. This works with existing Vesper recordings without rewriting them. The pinned ffprobe executable must be available to identify the track layout.
 
 Scroll through one continuous grid. Search and favourites stay above it. Open a clip and choose Fullscreen or press F or F11. The controls hide after two seconds during playback. Move the pointer to reveal them. Esc exits clip fullscreen first and returns to the grid on a second press. Space pauses and the left and right arrows skip five seconds.
 
@@ -21,5 +21,6 @@ Each active source has a WASAPI helper tied to both the capture worker and Pytho
 
 - Run the regular verify command for synthetic tone isolation, clock alignment, wrap, the video grid and scrolling. A separate 60 s fixture produced 7,200 video frames with zero grid errors and all four AAC streams in about 1.38 s of writer time. This is a synthetic measurement.
 - `py -3.12 -B lab/audio_probe.py` plays a quiet three-second synthetic tone and captures only its own player tree. The 600 Hz component measured 40.61 against 0.04 at 900 Hz. The sampled second needed zero padding.
+- Run `py -3.12 -B lab/playback_probe.py <vesper-ui-test-exe>` with the executable from `cargo test -p vesper-ui --no-run`. The probe uses the production audio muxer and process-only loopback to check each isolated tone and both initial and reselected Mix for Game/Mic, Game/Mic/Discord and Game/Discord.
 - The desktop counter test saved 185 video frames and 74,000 Game samples in session 1798036495993432700. The counter has no intended sound. The separate desktop playback test exercises seek, pause, fullscreen sizing and Esc on a silent Siege recording.
 - Live mic and Discord conversations were not recorded for testing. Long-run drift, endpoint recovery, real simultaneous route isolation, FilmCraft edits and gameplay cost still need validation. This implementation encodes AAC at save time. Continuous AAC encoding, gradual clock correction and per-track playback controls remain open.
