@@ -4,7 +4,7 @@ import math
 from fractions import Fraction
 
 
-def packet_grid(probe, seconds):
+def packet_grid(probe, seconds, fps=120):
     """Check the MP4 itself before any timestamp normalization in stripe decoding."""
     stream, = probe['streams']
     base = Fraction(stream['time_base'])
@@ -12,13 +12,13 @@ def packet_grid(probe, seconds):
     if not packets or base <= 0:
         raise ValueError('No usable packet timing')
     errors = sum(
-        int(packet['pts']) * base != Fraction(i, 120)
+        int(packet['pts']) * base != Fraction(i, fps)
         or int(packet['dts']) != int(packet['pts'])
-        or int(packet['duration']) * base != Fraction(1, 120)
+        or int(packet['duration']) * base != Fraction(1, fps)
         for i, packet in enumerate(packets)
     )
     return dict(stream=stream, packets=len(packets), grid_errors=errors,
-                expected_packet_count=len(packets) == seconds * 120)
+                expected_packet_count=len(packets) == seconds * fps)
 
 
 def decode_stripe(raw, hz):

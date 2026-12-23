@@ -11,7 +11,7 @@ class DeadlinePicker {
         Tick slot, due, selected, returned;
         long long sample;
     };
-    const Tick origin, frequency, slots;
+    const Tick origin, frequency, slots, rate;
     Tick next = 0;
     Tick lastStamp = -1;
     int previous = -1;
@@ -24,7 +24,7 @@ class DeadlinePicker {
     winrt::handle timer;
     unsigned copies = 0, replaced = 0, tooFar = 0;
 
-    Tick deadline(Tick k) const { return origin + k*frequency/120; }
+    Tick deadline(Tick k) const { return origin + k*frequency/rate; }
     Tick stampLimit(Tick due) const {
         return due/frequency*10000000 + due%frequency*10000000/frequency;
     }
@@ -36,8 +36,8 @@ class DeadlinePicker {
             winrt::throw_last_error();
     }
 public:
-    DeadlinePicker(Tick first, Tick f, int seconds, bool timed, bool allowRepeat=false)
-        : origin(first), frequency(f), slots(seconds ? seconds*120 : INT32_MAX),
+    DeadlinePicker(Tick first, Tick f, int seconds, bool timed, bool allowRepeat=false, int hz=120)
+        : origin(first), frequency(f), slots(seconds ? seconds*hz : INT32_MAX), rate(hz),
           repeat(allowRepeat), trace(seconds!=0) {
         if (timed) {
             timer.attach(CreateWaitableTimerExW(nullptr, nullptr,
@@ -80,7 +80,7 @@ public:
             return;
         }
         // Lab measurements never invent missed source presentations.
-        Tick current = ((t-origin+1)*120-1)/frequency;
+        Tick current = ((t-origin+1)*rate-1)/frequency;
         // After brief scheduler delays submit the outstanding slots in order.
         // Each slot still uses its own eligibility cutoff. Never compress time.
         if (!trace && current>next && current-next<=3) {

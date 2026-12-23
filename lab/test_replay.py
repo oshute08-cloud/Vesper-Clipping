@@ -77,7 +77,7 @@ class ReplayWriter(unittest.TestCase):
             replay.mux(io.BytesIO(sample), len(sample), self.path, 2)
         self.assertEqual(list(self.folder.iterdir()), [])
 
-        def collision(temp, frames):
+        def collision(temp, frames, fps):
             self.path.write_bytes(b'other')
             return {}
 

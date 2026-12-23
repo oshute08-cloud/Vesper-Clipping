@@ -67,7 +67,7 @@ public:
     void request(Pipe& pipe, Slot origin, Slot frequency, Slot count) {
         const Slot stamp = now();
         if (used.load()-announced.load() >= log.size()) return;
-        const Slot slot = coveringSlot(stamp-origin,frequency);
+        const Slot slot = coveringSlot(stamp-origin,frequency,pipe.rate);
         const auto status = pipe.request(slot,count,stamp,origin,frequency);
         log[used.load()%log.size()] = {stamp,slot,now(),status};
         ++used;

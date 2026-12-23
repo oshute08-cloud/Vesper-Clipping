@@ -59,6 +59,7 @@ class NvEncoder {
         check(api.nvEncGetEncodeCaps(session,codec,&query,&value),"capability");
         return value;
     }
+    unsigned hz=120, mbps=40;
     void configure(GUID chosen) {
         check(api.nvEncGetEncodeGUIDCount(session,&codecs),"codec count");
         std::vector<GUID> list(codecs);
@@ -91,17 +92,17 @@ class NvEncoder {
                                                &base),"preset");
         config = base.presetCfg;
         config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-        config.gopLength = 120;
+        config.gopLength = hz;
         config.frameIntervalP = 1;
         config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         auto& rc = config.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        rc.averageBitRate = rc.maxBitRate = 40000000;
+        rc.averageBitRate = rc.maxBitRate = mbps*1000000;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = rc.enableTemporalAQ = rc.enableAQ = 0;
         rc.lookaheadDepth = 0;
         auto& avc = config.encodeCodecConfig.h264Config;
-        avc.level = NV_ENC_LEVEL_H264_51;
+        avc.level = hz>120 ? NV_ENC_LEVEL_H264_52 : NV_ENC_LEVEL_H264_51;
         avc.idrPeriod = config.gopLength;
         avc.repeatSPSPPS = 1;
         avc.chromaFormatIDC = 1;
@@ -118,7 +119,7 @@ class NvEncoder {
         init.tuningInfo = NV_ENC_TUNING_INFO_LOW_LATENCY;
         init.darWidth = init.encodeWidth = init.maxEncodeWidth = 1920;
         init.darHeight = init.encodeHeight = init.maxEncodeHeight = 1080;
-        init.frameRateNum = 120;
+        init.frameRateNum = hz;
         init.frameRateDen = 1;
         init.enableEncodeAsync = init.enablePTD = 1;
         init.encodeConfig = &config;
@@ -199,7 +200,10 @@ class NvEncoder {
     }
 public:
     void open(ID3D11Device* device, Conversion& gpu, unsigned slots, unsigned level, int seconds,
-              unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output = nullptr) {
+              unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output = nullptr,
+              unsigned bitrate = 40) {
+        if (output) hz = output->rate;
+        mbps = bitrate;
         sink = output;
         trace = seconds!=0;
         count = slots;

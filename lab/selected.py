@@ -36,7 +36,13 @@ class StatusFile:
 
 
 def record(folder, hwnd, pid, born, seconds=120, owner=None):
-    audio = Audio()
+    fps, mbps, history = (120, 40, 60)
+    if owner:
+        fps, mbps, history = map(int, os.environ.get('VESPER_PROFILE', '120,40,60').split(','))
+        if (fps not in (30,60,120,144,240) or mbps not in (25,40,60)
+                or history not in (15,30,60,120) or history*mbps > 3600):
+            raise ValueError('Unsupported replay profile')
+    audio = Audio(history)
     status = StatusFile(folder)
     lock = threading.Lock()
     latest = ''
@@ -121,7 +127,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                folder / 'wgc.csv', '--continuous' if owner else '--selected',
                '6', '1', '0', 'cs16', 'f8', str(born)]
     if owner:
-        command.append(str(owner))
+        command.extend(map(str, (owner, fps, mbps, history)))
     with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
                   creationflags=HIDDEN) as child:
         threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
@@ -135,7 +141,9 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 audio.start(BIN / 'audio.exe', pid, born, child.pid)
                 destination = os.environ.get('VESPER_CLIP_DIR')
                 report = receive_live(child.stdout, Path(destination) if destination else folder,
-                                      event, session=folder.name[7:] if destination else None, audio=audio)
+                                      event, session=folder.name[7:] if destination else None, audio=audio,
+                                      fps=fps, history=history)
+                report.update(fps=fps, mbps=mbps, history=history)
             else:
                 report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
             if child.wait(timeout=10):

@@ -26,9 +26,9 @@ bool canReclaim(const Input& input, unsigned generation, unsigned completed,
 
 // First output deadline at or after the QPC mark, using the same integer
 // clock as DeadlinePicker.
-inline Slot coveringSlot(Slot elapsed, Slot frequency) {
+inline Slot coveringSlot(Slot elapsed, Slot frequency, unsigned rate=fps) {
     if (elapsed < 0 || frequency <= 0) return -1;
-    return (elapsed*fps + frequency-1)/frequency;
+    return (elapsed*rate + frequency-1)/frequency;
 }
 
 inline const char* admission(Slot slot, Slot count, Slot previous, size_t outstanding) {
@@ -75,6 +75,7 @@ inline bool randomAccess(const unsigned char* data, size_t n) {
 }
 
 class History {
+    const unsigned rate, seconds;
     struct Group {
         Slot first;
         std::vector<std::shared_ptr<Page>> pages;
@@ -83,9 +84,9 @@ class History {
     };
     const size_t pageSize, limit, reserve;
     std::vector<std::shared_ptr<Page>> retired;
-    // Up to a minute and one extra closed GOP. Reuse each group's page
+    // Up to two minutes and one extra closed GOP. Reuse each group's page
     // vector when it wraps, including the capacity acquired during warm-up.
-    std::array<Group,61> groups{};
+    std::array<Group,121> groups{};
     size_t head{}, visible{};
     Group& group(size_t i) { return groups[(head+i)%groups.size()]; }
     size_t pageCount{};
@@ -119,8 +120,9 @@ class History {
         --visible;
     }
 public:
-    explicit History(size_t size = 65536, size_t cap = pageBudget, size_t margin = reserveBytes)
-        : pageSize(size), limit(size ? cap/size : 0), reserve(margin) {
+    explicit History(size_t size = 65536, size_t cap = pageBudget, size_t margin = reserveBytes,
+                     unsigned hz = fps, unsigned length = 60)
+        : rate(hz), seconds(length), pageSize(size), limit(size ? cap/size : 0), reserve(margin) {
         if (!limit) throw std::invalid_argument("Invalid page budget");
         retired.reserve(limit);
     }
@@ -139,8 +141,8 @@ public:
         if (gen != generation || slot != next || !data || !n || n > 16777216)
             throw std::runtime_error("Invalid replay generation, slot or size");
         const bool key = randomAccess(data,n);
-        if (key != (slot%fps == 0)) throw std::runtime_error("Unexpected random access cadence");
-        const Slot cutoff = slot+1-60*fps;
+        if (key != (slot%rate == 0)) throw std::runtime_error("Unexpected random access cadence");
+        const Slot cutoff = slot+1-seconds*rate;
         while (visible > 1 && group(1).first <= cutoff) retire();
         if (key) {
             if (visible==groups.size()) throw std::runtime_error("GOP index full");

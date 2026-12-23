@@ -124,9 +124,52 @@ impl Default for Routes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Profile {
+    pub fps: u16,
+    pub mbps: u16,
+    pub seconds: u16,
+    preview: bool,
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            fps: 120,
+            mbps: 40,
+            seconds: 60,
+            preview: true,
+        }
+    }
+}
+impl Profile {
+    fn path() -> PathBuf {
+        library::settings().join("recording.json")
+    }
+    pub fn load() -> Self {
+        library::read(&Self::path())
+            .filter(Self::valid)
+            .unwrap_or_default()
+    }
+    fn valid(&self) -> bool {
+        RATES.contains(&self.fps)
+            && [25, 40, 60].contains(&self.mbps)
+            && [15, 30, 60, 120].contains(&self.seconds)
+            && self.seconds * self.mbps <= 3600
+    }
+}
+fn next(options: &[u16], value: u16) -> u16 {
+    options
+        .iter()
+        .copied()
+        .find(|v| *v > value)
+        .unwrap_or(options[0])
+}
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Recorder {
+    pub profile: Profile,
+    #[serde(skip)]
+    preview: Option<preview::Preview>,
     routes: Routes,
     #[serde(skip)]
     levels: [i16; 3],
@@ -227,11 +270,7 @@ impl Recorder {
         }
     }
     pub fn title(&self) -> &str {
-        if self.active && self.armed {
-            self.chosen.as_ref().map_or("", |w| w.title.trim())
-        } else {
-            ""
-        }
+        self.chosen.as_ref().map_or("", |w| w.title.trim())
     }
     pub fn latest_path(&self) -> Option<PathBuf> {
         (self.saved > 0 && valid_clip(&self.latest)).then(|| self.clip_folder().join(&self.latest))
@@ -244,7 +283,6 @@ impl Recorder {
     }
     pub fn refresh(&mut self) {
         self.targets = windows();
-        self.chosen = None;
         self.page = 0;
     }
     fn start(&mut self) -> io::Result<()> {
@@ -255,7 +293,12 @@ impl Recorder {
             .chosen
             .as_ref()
             .ok_or_else(|| io::Error::other("Select a window"))?;
-        if identify(target.handle as HWND).as_ref() != Some(target) {
+        if !self.profile.valid() {
+            return Err(io::Error::other("Invalid replay profile"));
+        }
+        if !identify(target.handle as HWND)
+            .is_some_and(|w| w.pid == target.pid && w.born == target.born)
+        {
             return Err(io::Error::other("Window changed"));
         }
         let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
@@ -273,6 +316,13 @@ impl Recorder {
         fs::create_dir_all(base.join("runs"))?;
         fs::create_dir(base.join("runs").join(&name))?;
         let mut child = command
+            .env(
+                "VESPER_PROFILE",
+                format!(
+                    "{},{},{}",
+                    self.profile.fps, self.profile.mbps, self.profile.seconds
+                ),
+            )
             .env("VESPER_AUDIO", self.audio_label().replace(" + ", ","))
             .env("VESPER_CLIP_KEY", self.hotkey.0.to_string())
             .current_dir(&base)
@@ -336,11 +386,18 @@ impl Recorder {
         .into();
     }
     pub fn poll(&mut self) {
-        if !self.active {
-            return;
-        }
         if let Some((hwnd, pid, born)) = self.identity {
             self.chosen = identify(hwnd as HWND).filter(|w| w.pid == pid && w.born == born);
+            if self.chosen.is_none() {
+                self.hide_preview();
+                if !self.active {
+                    self.identity = None;
+                    self.status = "Window unavailable. Select a game.".into();
+                }
+            }
+        }
+        if !self.active {
+            return;
         }
         let folder = self.folder();
         if let Ok(meters) = fs::read_to_string(folder.join("levels")) {
@@ -408,7 +465,6 @@ impl Recorder {
                 "ended" | "failed" => {
                     self.armed = false;
                     self.active = false;
-                    self.chosen = None;
                     self.status = if event == "ended" {
                         "Session ended"
                     } else {
@@ -444,7 +500,7 @@ impl Recorder {
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
         }
-        if self.active {
+        if self.active || self.identity.is_some() {
             if self
                 .last_read
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(180))
@@ -455,42 +511,31 @@ impl Recorder {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn hide_preview(&mut self) {
+        self.preview = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, lib: &mut library::Library, blocked: bool) {
         let (dx, dy) = extra(ui);
         let x = 944. + dx;
         panel(ui, rect(24., 86., 872. + dx, 694. + dy));
-        panel(ui, rect(916. + dx, 86., 460., 694. + dy));
-        text(
-            ui,
-            54.,
-            134.,
-            if self.active {
-                "Capture preview"
-            } else {
-                "Game window"
-            },
-            29.,
-            WHITE,
-        );
-        if self.active {
-            right(ui, 860. + dx, 134., short(self.title(), 32), 21., WHITE);
-        }
-        text(
-            ui,
-            54.,
-            182.,
-            if self.active {
-                "Only the selected window and enabled audio sources are captured."
-            } else {
-                "Choose one visible window. Capture starts only when you press Start."
-            },
-            19.,
-            MUTED,
-        );
-        if !self.active {
+        if self.open && !self.active {
+            self.hide_preview();
+            text(ui, 54., 134., "Choose a game window", 27., WHITE);
+            if button(ui, rect(538. + dx, 112., 152., 42.), "Back", false) {
+                self.open = false;
+            }
             if button(ui, rect(710. + dx, 112., 152., 42.), "Refresh", false) {
                 self.refresh();
             }
+            text(
+                ui,
+                54.,
+                182.,
+                "Select a visible window, then start replay when ready.",
+                19.,
+                MUTED,
+            );
             if self.targets.is_empty() {
                 text(
                     ui,
@@ -516,144 +561,279 @@ impl Recorder {
                     selected,
                 ) {
                     self.chosen = Some(w.clone());
+                    self.identity = Some((w.handle, w.pid, w.born));
+                    self.open = false;
                     self.status = "Window selected".into();
+                    break;
                 }
             }
             if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
-                self.chosen = None;
                 self.page -= 1;
             }
             if (self.page + 1) * 7 < self.targets.len()
                 && button(ui, rect(725. + dx, 706. + dy, 135., 43.), "Next", false)
             {
-                self.chosen = None;
                 self.page += 1;
             }
         } else {
-            text(
+            let title = short(self.title(), 30);
+            if self.active {
+                text(
+                    ui,
+                    54.,
+                    132.,
+                    if title.is_empty() {
+                        "Window unavailable"
+                    } else {
+                        &title
+                    },
+                    23.,
+                    WHITE,
+                );
+            } else if button(
                 ui,
-                54.,
-                270.,
-                if self.armed {
-                    "Replay buffer active"
+                rect(52., 109., 542. + dx, 46.),
+                if title.is_empty() {
+                    "Select game window     ›".into()
                 } else {
-                    ""
+                    format!("{title}     ›")
                 },
-                25.,
-                WHITE,
-            );
-            text(
+                false,
+            ) {
+                self.refresh();
+                self.open = true;
+            }
+            let old = self.profile;
+            if button(
                 ui,
-                54.,
-                348.,
-                format!(
-                    "{} saves the last minute plus keyframe alignment.",
-                    self.hotkey.label()
-                ),
-                20.,
+                rect(616. + dx, 109., 250., 46.),
+                if self.profile.preview {
+                    "Disable preview"
+                } else {
+                    "Enable preview"
+                },
+                false,
+            ) {
+                self.profile.preview = !self.profile.preview;
+            }
+            let area = rect(52., 174., 814. + dx, 412. + dy);
+            ui.painter().rect_filled(area, 16, Color32::from_gray(8));
+            let hint = if !self.profile.preview {
+                "Preview off"
+            } else if let Some(w) = &self.chosen {
+                if blocked
+                    || self.controls
+                    || self.editor.open
+                    || self.open
+                    || preview::Preview::show(
+                        &mut self.preview,
+                        lib.owner,
+                        w.handle,
+                        ui,
+                        area.shrink(8.),
+                    )
+                {
+                    ""
+                } else {
+                    "Preview unavailable · Check that the window is visible"
+                }
+            } else {
+                "Select a game window above to preview it"
+            };
+            if !hint.is_empty() || blocked || self.controls || self.editor.open || self.open {
+                self.hide_preview();
+            }
+            ui.painter().text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(19.),
                 MUTED,
             );
-            text(
+            text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
+            right(
                 ui,
-                54.,
-                391.,
-                "Keep the game visible and at the same size while capturing.",
-                20.,
+                864. + dx,
+                619. + dy,
+                if self.active {
+                    "Stop to change sources"
+                } else {
+                    "Select tracks to record"
+                },
+                17.,
                 MUTED,
             );
-            text(
-                ui,
-                54.,
-                434.,
-                "Closing to tray keeps this session running.",
-                20.,
-                MUTED,
-            );
-            self.audio_panel(ui, rect(54., 626. + dy, 790. + dx, 62.));
+            self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
             if self.armed
                 && draw_button(
                     ui,
-                    rect(54., 525., 385., 60.),
+                    rect(54., 712. + dy, 372., 46.),
                     "Save replay".into(),
-                    false,
+                    true,
                     Some(self.hotkey.label()),
                 )
             {
                 self.command(false);
+            } else if !self.active
+                && button(
+                    ui,
+                    rect(54., 712. + dy, 372., 46.),
+                    format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
+                    false,
+                )
+            {
+                self.editor.begin();
             }
+            if self.saved > 0 {
+                if button(
+                    ui,
+                    rect(442. + dx, 712. + dy, 200., 46.),
+                    "Play latest clip",
+                    false,
+                ) {
+                    self.open_file(true);
+                }
+                if button(
+                    ui,
+                    rect(654. + dx, 712. + dy, 210., 46.),
+                    "Open clip folder",
+                    false,
+                ) {
+                    self.open_file(false);
+                }
+            }
+            self.persist(old);
         }
-        text(ui, x, 135., "Window replay", 26., WHITE);
-        text(ui, x, 193., "1080p   /   120 fps   /   NVENC", 19., WHITE);
-        text(ui, x, 232., "60 s history   /   Until stopped", 18., MUTED);
-        if self.active {
-            text(ui, x, 271., self.audio_label(), 18., MUTED);
-        } else {
-            self.audio_panel(ui, rect(x, 250., 402., 42.));
-        }
-        text(
+        panel(ui, rect(x - 28., 86., 460., 252.));
+        text(ui, x, 125., "Recording", 25., WHITE);
+        right(
             ui,
-            x,
-            343.,
-            if self.status.is_empty() {
-                "Select a window"
+            x + 402.,
+            125.,
+            "1080p   ·   H.264   ·   MP4",
+            17.,
+            MUTED,
+        );
+        let old = self.profile;
+        let p = &mut self.profile;
+        let mut setting = |y, label: &str, value: String| {
+            if self.active {
+                text(ui, x, y + 19., label, 18., MUTED);
+                right(ui, x + 402., y + 19., value, 19., WHITE);
+                false
             } else {
-                &self.status
+                row(ui, x, y, label, format!("{value}     ›"))
+            }
+        };
+        if setting(164., "Frame rate", format!("{} fps", p.fps)) {
+            p.fps = next(&RATES, p.fps);
+        }
+        if setting(218., "Bitrate", format!("{} Mbps", p.mbps)) {
+            p.mbps = next(&[25, 40, 60], p.mbps);
+        }
+        if setting(272., "Replay length", format!("{} seconds", p.seconds)) {
+            p.seconds = next(&[15, 30, 60, 120], p.seconds);
+        }
+        self.persist(old);
+        panel(ui, rect(x - 28., 354., 460., 274. + dy * 0.6));
+        text(ui, x, 390., "Instant replay", 25., WHITE);
+        right(
+            ui,
+            x + 402.,
+            390.,
+            if self.armed {
+                "Buffering"
+            } else if self.active {
+                "Busy"
+            } else {
+                "Off"
             },
             18.,
-            WHITE,
+            MUTED,
         );
+        let valid = self.profile.valid();
         if self.active {
-            if button(ui, rect(x, 384., 402., 52.), "Stop capture", true) {
+            if button(ui, rect(x, 424., 402., 52.), "Stop capture", true) {
                 self.command(true);
             }
-        } else if self.chosen.is_some()
-            && button(ui, rect(x, 384., 402., 52.), "Start window replay", true)
+        } else if !valid {
+            text(
+                ui,
+                x,
+                449.,
+                "120 seconds requires 25 Mbps",
+                19.,
+                Color32::LIGHT_RED,
+            );
+        } else if self.open {
+            text(ui, x, 449., "Choose a window or go back", 18., MUTED);
+        } else if self.chosen.is_none() {
+            if button(ui, rect(x, 424., 402., 52.), "Select game window", true) {
+                self.open = true;
+                self.refresh();
+            }
+        } else if button(ui, rect(x, 424., 402., 52.), "Start replay", true)
             && let Err(error) = self.start()
         {
             self.status = if error.kind() == io::ErrorKind::Other {
                 error.to_string()
             } else {
-                "Cannot start. Refresh or check tools.".into()
+                "Cannot start. Check capture tools.".into()
             };
         }
-        text(
+        text(ui, x, 512., "Video buffer", 18., MUTED);
+        right(
             ui,
-            x,
-            503.,
-            format!("Saved clips    {}", self.saved),
+            x + 402.,
+            512.,
+            format!(
+                "≈ {} MB",
+                u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
+            ),
             19.,
             WHITE,
         );
-        if self.saved > 0 {
-            if button(ui, rect(x, 540., 402., 45.), "Play latest clip", false) {
-                self.open_file(true);
-            }
-            if button(ui, rect(x, 599., 402., 45.), "Open clip folder", false) {
-                self.open_file(false);
-            }
-            if let Some((_, feedback)) = &self.feedback {
-                text(ui, x, 671., feedback, 16., MUTED);
+        text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
+        text(
+            ui,
+            x,
+            590.,
+            if self.active {
+                format!("{}   ·   Save replay", self.hotkey.label())
+            } else {
+                "Keep the game visible while recording".into()
+            },
+            17.,
+            MUTED,
+        );
+        let y = 646. + dy * 0.6;
+        panel(ui, rect(x - 28., y, 460., 134. + dy * 0.4));
+        text(ui, x, y + 37., "Storage", 24., WHITE);
+        let folder = short(
+            &lib.root.file_name().unwrap_or_default().to_string_lossy(),
+            18,
+        );
+        if self.active {
+            text(ui, x, y + 88., "Clip folder", 18., MUTED);
+            right(ui, x + 402., y + 88., folder, 18., WHITE);
+        } else if row(ui, x, y + 70., "Save clips to", format!("{folder}    ›")) {
+            lib.error.clear();
+            lib.choose(ui.ctx(), self);
+            if !lib.error.is_empty() {
+                self.feedback = Some((Instant::now(), lib.error.clone()));
             }
         }
-        if !self.active
-            && button(
-                ui,
-                rect(x, 294., 402., 32.),
-                format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
-                false,
-            )
+    }
+
+    fn persist(&mut self, old: Profile) {
+        if self.profile != old
+            && self.profile.valid()
+            && library::store(&Profile::path(), &self.profile).is_err()
         {
-            self.editor.begin();
-        }
-        if !self.active
-            && button(
-                ui,
-                rect(x, 704. + dy, 402., 43.),
-                "Back to demo controls",
-                false,
-            )
-        {
-            self.open = false;
+            self.feedback = Some((
+                Instant::now(),
+                "Could not save recording preferences".into(),
+            ));
         }
     }
     pub fn message(&self) -> &str {
@@ -777,7 +957,7 @@ mod tests {
             label: "private title".into(),
             title: "private title".into(),
         });
-        assert!(recorder.title().is_empty());
+        assert_eq!(recorder.title(), "private title");
         recorder.apply("armed\nrequest accepted\nready replay-130.mp4\n");
         assert_eq!(recorder.title(), "private title");
         let bytes = serde_json::to_string(&recorder).unwrap();
@@ -815,6 +995,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1200));
         let ctx = Context::default();
         let mut app = App::new(&ctx);
+        app.shelf = Some(library::Library::load());
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Vesper preview test"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                1400,
+                860,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!owner.is_null());
+        app.shelf.as_mut().unwrap().owner = owner as usize;
+        app.recorder.profile = Profile {
+            fps: 60,
+            mbps: 25,
+            seconds: 15,
+            preview: true,
+        };
         ctx.style_mut(|s| s.animation_time = 0.);
         let click = |app: &mut App, x, y| {
             let pos = pos2(x, y);
@@ -840,7 +1045,7 @@ mod tests {
         };
         click(&mut app, 700., 40.);
         assert_eq!(app.tab, 2);
-        click(&mut app, 1200., 680.);
+        click(&mut app, 250., 132.);
         assert!(app.recorder.open);
         let mut target = app
             .recorder
@@ -858,7 +1063,19 @@ mod tests {
         click(&mut app, 250., 247.);
         assert_eq!(app.recorder.chosen.as_ref().unwrap().pid, counter.id());
         assert!(!app.recorder.active);
-        assert!(app.name().is_empty());
+        assert!(!app.name().is_empty());
+        assert!(!app.recorder.open);
+        click(&mut app, 100., 300.);
+        assert!(app.recorder.preview.is_some());
+        app.recorder.profile.preview = false;
+        click(&mut app, 100., 300.);
+        assert!(app.recorder.preview.is_none());
+        app.recorder.profile.preview = true;
+        click(&mut app, 250., 132.);
+        assert!(app.recorder.open);
+        click(&mut app, 610., 130.);
+        assert!(!app.recorder.open);
+        assert!(!app.name().is_empty());
         let shortcut = hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap();
         assert!(shortcut.available());
         app.recorder.hotkey = shortcut;
@@ -868,7 +1085,7 @@ mod tests {
                 .join(format!("test library ü {}", nonce())),
         );
         fs::create_dir(app.recorder.destination.as_ref().unwrap()).unwrap();
-        click(&mut app, 1100., 407.);
+        click(&mut app, 1100., 450.);
         assert!(app.recorder.active);
         println!("Session {:?}", app.recorder.folder());
         let start = Instant::now();
@@ -882,30 +1099,31 @@ mod tests {
                 let title = app.name();
                 let snapshot = serde_json::to_vec(&app).unwrap();
                 app = App::new(&ctx).restore(&snapshot, start.elapsed()).unwrap();
+                app.shelf = Some(library::Library::load());
                 app.recorder.poll();
                 assert_eq!(title, app.name());
                 assert_eq!(app.shortcut(), shortcut);
-                click(&mut app, 172., 552.);
+                click(&mut app, 172., 732.);
                 requested = true;
             }
             if app.recorder.saved > 0 && app.recorder.armed {
                 click(&mut app, 1250., 833.);
                 assert!(app.recorder.controls);
                 app.recorder.controls = false;
-                click(&mut app, 1100., 562.);
+                click(&mut app, 532., 732.);
                 assert_eq!(
                     app.recorder.play.take().unwrap(),
                     app.recorder.latest_path().unwrap()
                 );
-                click(&mut app, 1100., 620.);
+                click(&mut app, 732., 732.);
                 assert_eq!(app.recorder.message(), "Opened clip folder");
-                click(&mut app, 1100., 407.);
+                click(&mut app, 1100., 450.);
             }
         }
         let recorder = &mut app.recorder;
         recorder.command(true);
         assert_eq!(recorder.status, "Session ended");
-        assert!(recorder.title().is_empty());
+        assert!(!recorder.title().is_empty());
         assert!(shortcut.available());
         assert_eq!(recorder.saved, 1);
         assert!(recorder.latest_path().unwrap().is_file());
@@ -913,8 +1131,14 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(recorder.folder().join("replay.json")).unwrap())
                 .unwrap();
+        assert_eq!(report["fps"], 60);
+        assert_eq!(report["history"], 15);
+        assert_eq!(report["mbps"], 25);
         assert_eq!(report["clips"][0]["tracks"], serde_json::json!(["Game"]));
         assert!(!recorder.folder().join(&recorder.latest).exists());
+        unsafe {
+            DestroyWindow(owner);
+        }
         assert!(counter.wait().unwrap().success());
     }
 }

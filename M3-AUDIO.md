@@ -4,7 +4,7 @@ Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1
 
 ## Recording
 
-1. Open **Capture → Game window replay**. Choose a window and check Game, Mic and Discord before pressing Start. Stop capture to change sources. The selections follow the running session into the tray. A fresh launch enables only Game.
+1. Open **Capture → Select game window**. Choose a window and check Game, Mic and Discord before pressing Start. Stop capture to change sources. The selections follow the running session into the tray. A fresh launch enables only Game.
 2. Game includes the selected process and its descendants. Mic uses the Windows default recording endpoint. Discord needs a running Discord.exe with one identifiable root. The two application routes use process loopback. There is no desktop fallback. Capturing a non-game application can include all of its process-tree audio, even outside the selected window.
 3. Check the live level indicators. Unavailable sources that never opened are omitted. Gaps on an opened route are padded with silence. Restart capture after a disconnect, default device change or Discord restart. Stop capture before leaving a session if you enabled a microphone. Closing to tray keeps capture active.
 4. Save with the configured shortcut or Save replay. A single available source is the default AAC track. Multiple available sources produce a default Mix for playback plus independent named Game, Mic and/or Discord tracks for editing. Muting the player does not mute recording. Previously silent MP4s remain silent.

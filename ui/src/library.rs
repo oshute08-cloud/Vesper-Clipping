@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 
-fn settings() -> PathBuf {
+pub(super) fn settings() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows local application data"))
         .join("Vesper")
 }
@@ -21,13 +21,13 @@ fn default_root() -> PathBuf {
         })
         .join("Vesper")
 }
-fn store<T: serde::Serialize>(file: &Path, value: &T) -> io::Result<()> {
+pub(super) fn store<T: serde::Serialize>(file: &Path, value: &T) -> io::Result<()> {
     fs::create_dir_all(file.parent().unwrap())?;
     let temp = file.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_vec(value)?)?;
     fs::rename(temp, file)
 }
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+pub(super) fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 pub fn check_folder(path: &Path) -> io::Result<()> {
@@ -159,7 +159,7 @@ pub struct Library {
     clips: Vec<Clip>,
     favorites: HashSet<String>,
     scroll: f32,
-    error: String,
+    pub(super) error: String,
     previews: HashMap<String, (Option<TextureHandle>, f64)>,
     pending: Option<Receiver<Preview>>,
     loading: Option<Receiver<io::Result<Vec<Clip>>>>,
@@ -319,7 +319,7 @@ impl Library {
             self.error = "Cannot play this clip. Check the file and its video codec.".into();
         }
     }
-    fn choose(&mut self, ctx: &Context, rec: &mut recorder::Recorder) {
+    pub(super) fn choose(&mut self, ctx: &Context, rec: &mut recorder::Recorder) {
         if rec.active {
             self.error = "Stop recording before changing the save folder.".into();
             return;

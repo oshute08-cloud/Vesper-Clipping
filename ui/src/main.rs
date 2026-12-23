@@ -15,6 +15,8 @@ mod motion;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
+mod preview;
+#[cfg(windows)]
 mod recorder;
 #[cfg(test)]
 mod scale_tests;
@@ -416,6 +418,10 @@ impl App {
             lib.player = None;
         }
         self.tab = tab;
+        #[cfg(windows)]
+        {
+            self.recorder.open = false;
+        }
         self.playing = false;
         self.settings = false;
         self.draft = None;
@@ -458,8 +464,8 @@ impl App {
         self.go(2);
         #[cfg(windows)]
         {
-            self.recorder.open = true;
             if !self.recorder.active {
+                self.recorder.open = true;
                 self.recorder.refresh();
             }
         }
@@ -598,7 +604,7 @@ impl App {
         let dx = ui.max_rect().width() - 1400.;
         let dy = ui.max_rect().height() - 860.;
         #[cfg(windows)]
-        if self.recorder.active || (self.tab == 2 && self.recorder.open && !self.settings) {
+        if self.recorder.active || (self.tab == 2 && self.shelf.is_some() && !self.settings) {
             text(
                 ui,
                 30.,
@@ -623,10 +629,9 @@ impl App {
                     false,
                 )
             {
-                if self.tab == 2 && self.recorder.open && !self.settings {
+                if self.tab == 2 && !self.settings {
                     self.recorder.controls = true;
                 } else {
-                    self.recorder.open = true;
                     self.go(2);
                 }
             }
@@ -740,8 +745,14 @@ impl App {
             }
             let sound = self.recorder.audio_label();
             for (i, (label, value)) in [
-                ("Quality", "1080p    ·    120 fps"),
-                ("History", "60 seconds"),
+                (
+                    "Quality",
+                    format!("1080p    ·    {} fps", self.recorder.profile.fps).as_str(),
+                ),
+                (
+                    "History",
+                    format!("{} seconds", self.recorder.profile.seconds).as_str(),
+                ),
                 ("Audio", sound.as_str()),
             ]
             .into_iter()
@@ -775,7 +786,7 @@ impl App {
                 },
                 false,
             ) {
-                self.source();
+                self.go(2);
             }
             text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
             if button(
@@ -1158,8 +1169,8 @@ impl App {
     fn capture(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         #[cfg(windows)]
-        if self.recorder.open {
-            self.recorder.show(ui);
+        if let Some(lib) = &mut self.shelf {
+            self.recorder.show(ui, lib, self.confirm_stop);
             return;
         }
         if !self.collapsed {
@@ -1266,28 +1277,13 @@ impl App {
             rect(916. + dx, 646. + dy * 0.82, 460., 134. + dy * 0.18),
         );
         text(ui, 944. + dx, 683. + dy * 0.86, "Storage", 24., WHITE);
-        #[cfg(windows)]
         if button(
             ui,
             rect(1110. + dx, 663. + dy * 0.86, 236., 39.),
-            "Game window replay",
+            "View library",
             false,
         ) {
-            self.source();
-        }
-        #[cfg(windows)]
-        if let Some(lib) = &self.shelf {
-            let label = lib.root.file_name().unwrap_or_default().to_string_lossy();
-            if row(
-                ui,
-                944. + dx,
-                718. + dy * 0.93,
-                "Clip folder",
-                recorder::short(&label, 21),
-            ) {
-                self.go(1);
-            }
-            return;
+            self.go(1);
         }
         if row(
             ui,
@@ -1871,6 +1867,8 @@ impl eframe::App for App {
             }
         }
         if self.quit || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            #[cfg(windows)]
+            self.recorder.hide_preview();
             self.last = Instant::now();
             return;
         }
@@ -1986,6 +1984,10 @@ impl App {
         if !self.binding() && !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.draft = None;
             self.settings = false;
+            #[cfg(windows)]
+            {
+                self.recorder.open = false;
+            }
             self.notice.clear();
         }
         if !self.binding()
@@ -2096,6 +2098,16 @@ impl App {
         {
             lib.player = None;
         }
+        #[cfg(windows)]
+        if self.tab != 2
+            || self.settings
+            || self.draft.is_some()
+            || self.recorder.controls
+            || self.recorder.editor.open
+            || self.confirm_stop
+        {
+            self.recorder.hide_preview();
+        }
         if self.confirm_stop {
             self.stop_dialog(ctx);
         }
@@ -2141,6 +2153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if session.data.is_empty() && !session.measure {
                     app.ui_scale = density::Scale::load();
                     app.recorder.hotkey = hotkey::Hotkey::load();
+                    app.recorder.profile = recorder::Profile::load();
                 }
                 app.draws = session.measure.then_some(0);
                 if !session.measure {

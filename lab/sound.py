@@ -14,9 +14,10 @@ ROUTES = ('Game', 'Mic', 'Discord')
 
 
 class Track:
-    def __init__(self, name):
+    def __init__(self, name, retention=100):
+        self.retention = retention
         self.name = name
-        self.packets = deque(maxlen=20000)
+        self.packets = deque(maxlen=retention*200)
         self.lock = threading.Lock()
         self.end = self.missing = self.discontinuities = 0
         self.live = False
@@ -48,7 +49,7 @@ class Track:
                 self.buffered -= len(self.packets.popleft()[2])
             self.packets.append((start, position, data))
             self.buffered += len(data)
-            while self.packets and (self.packets[0][0] < start-100*RATE or self.buffered>100*RATE*4):
+            while self.packets and (self.packets[0][0] < start-self.retention*RATE or self.buffered>self.retention*RATE*4):
                 self.buffered -= len(self.packets.popleft()[2])
         samples = memoryview(data).cast('h')
         self.peak = max(self.peak, max(samples), -min(samples))
@@ -92,7 +93,8 @@ class Track:
 
 
 class Audio:
-    def __init__(self):
+    def __init__(self, history=60):
+        self.retention = history+40
         self.tracks = []
         self.workers = []
 
@@ -100,7 +102,7 @@ class Audio:
         for name in ROUTES:
             if name not in os.environ.get('VESPER_AUDIO', '').split(','):
                 continue
-            track = Track(name)
+            track = Track(name, self.retention)
             self.tracks.append(track)
             try:
                 child = sp.Popen([binary, name, str(pid), str(born), str(owner), str(os.getpid())],
@@ -131,9 +133,9 @@ class Audio:
                 track.peak = 0
         return ' '.join(map(str, values))
 
-    def snapshot(self, first, last, origin, freq):
-        start = (origin*RATE+freq//2)//freq + first*400
-        samples = (last-first+1)*400
+    def snapshot(self, first, last, origin, freq, fps=120):
+        start = (origin*RATE+freq//2)//freq + round(first*RATE/fps)
+        samples = round((last+1)*RATE/fps)-round(first*RATE/fps)
         # Let the trailing WASAPI event arrive, without delaying the GPU thread.
         limit = time.monotonic()+.085
         while any(t.live and t.end < start+samples for t in self.tracks) and time.monotonic()<limit:

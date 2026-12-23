@@ -29,7 +29,7 @@ public:
     }
 #endif
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
-               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false) {
+               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false, unsigned hz = 120) {
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
@@ -42,7 +42,7 @@ public:
         video = context.as<ID3D11VideoContext1>();
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        desc.InputFrameRate = desc.OutputFrameRate = {120, 1};
+        desc.InputFrameRate = desc.OutputFrameRate = {hz, 1};
         // Replicate a final odd column in owned RGB storage. The transform
         // uses the original visible crop, never the capture pool padding.
         desc.InputWidth = width + (width & 1);

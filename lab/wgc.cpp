@@ -75,7 +75,13 @@ static void verify(HWND window, DWORD pid, bool selected) {
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
-    const bool continuous = argc == 15 && !wcscmp(argv[7],L"--continuous") && !wcscmp(argv[12],L"f8");
+    const bool continuous = (argc == 15 || argc == 18) && !wcscmp(argv[7],L"--continuous") && !wcscmp(argv[12],L"f8");
+    const int hz = continuous && argc==18 ? _wtoi(argv[15]) : 120;
+    const int mbps = continuous && argc==18 ? _wtoi(argv[16]) : 40;
+    const int length = continuous && argc==18 ? _wtoi(argv[17]) : 60;
+    if ((hz!=30 && hz!=60 && hz!=120 && hz!=144 && hz!=240) ||
+        (mbps!=25 && mbps!=40 && mbps!=60) ||
+        (length!=15 && length!=30 && length!=60 && length!=120) || length*mbps>3600) return 1;
     const bool selected = continuous || (argc == 14 && !wcscmp(argv[7], L"--selected") && !wcscmp(argv[12],L"f8"));
     const bool rolling = selected || (argc == 13 && wcscmp(argv[7], L"--replay") == 0);
     const bool native = rolling || ((argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0);
@@ -143,7 +149,7 @@ int wmain(int argc, wchar_t** argv) try {
     const Footprint baseline(adapter.get());
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected);
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
     winrt::handle stopRequest, saveRequest;
     if (continuous) {
@@ -153,11 +159,11 @@ int wmain(int argc, wchar_t** argv) try {
         if (!stopRequest || !saveRequest) winrt::throw_last_error();
     }
     std::unique_ptr<replay::Pipe> sink;
-    if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*120);
+    if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
     std::unique_ptr<NvEncoder> encoder;
     if (native) {
         encoder = std::make_unique<NvEncoder>();
-        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get());
+        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get(),mbps);
     }
     std::unique_ptr<StripeReader> stripes;
     if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
@@ -197,7 +203,7 @@ int wmain(int argc, wchar_t** argv) try {
     Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
-    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected);
+    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected,hz);
     HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
                     encoder ? encoder->event() : nullptr,owner.get(),stopRequest.get(),saveRequest.get()};
     const DWORD eventCount = continuous ? 7 : 4;
@@ -260,7 +266,7 @@ int wmain(int argc, wchar_t** argv) try {
             if (content.Width != size.Width || content.Height != size.Height)
                 throw std::runtime_error("Source resized");
             // A load probe only. Submit at most once per acquisition bucket.
-            const Tick bucket = ((acquired - start + 1)*120 - 1)/f;
+            const Tick bucket = ((acquired - start + 1)*hz - 1)/f;
             if (picker && acquired < end) {
                 picker->receive(*conversion, frame, seen, stamp, acquired);
             } else if (conversion && acquired < end && (every ? acquired >= start+f : bucket > last_bucket)) {

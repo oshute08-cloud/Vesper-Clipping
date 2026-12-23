@@ -1,4 +1,4 @@
-"""M2 replay transport and MP4 writer. Save marks are inclusive 120 Hz slots."""
+"""M2 replay transport and MP4 writer. Save marks are inclusive frame slots."""
 import argparse
 import csv
 import ctypes
@@ -34,16 +34,16 @@ def ticks():
     return value.value
 
 
-def validate(path, frames):
+def validate(path, frames, fps=120):
     info = json.loads(sp.check_output([
         PROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
         'stream=time_base,codec_name,width,height,has_b_frames,duration_ts:packet=pts,dts,duration,flags,pos,size',
         '-of', 'json', path], timeout=20, creationflags=HIDDEN))
-    grid = packet_grid(info, Fraction(frames, 120))
+    grid = packet_grid(info, Fraction(frames, fps), fps)
     s = grid['stream']
     if (grid['grid_errors'] or not grid['expected_packet_count']
             or (s['codec_name'], s['width'], s['height'], s['has_b_frames']) != ('h264', 1920, 1080, 0)
-            or int(s['duration_ts']) * Fraction(s['time_base']) != Fraction(frames, 120)
+            or int(s['duration_ts']) * Fraction(s['time_base']) != Fraction(frames, fps)
             or 'K' not in info['packets'][0]['flags']):
         raise ValueError('Unexpected replay stream or timeline')
     limit = path.stat().st_size
@@ -56,7 +56,7 @@ def validate(path, frames):
     for index in {0, frames-1}:
         # Seek just before the requested PTS to avoid rounding past the end.
         pixel = sp.check_output([
-            FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/120),
+            FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/fps),
             '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
             '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=HIDDEN)
         if len(pixel) != 4:
@@ -64,7 +64,7 @@ def validate(path, frames):
     return grid
 
 
-def mux(source, size, path, frames, batch=262144, tracks=None):
+def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
     stamps = {'writer': ticks()}
     if path.exists():
         raise FileExistsError(path)
@@ -74,8 +74,8 @@ def mux(source, size, path, frames, batch=262144, tracks=None):
     try:
         with sound.inputs(tracks or {}) as (inputs, maps, names), sp.Popen([
                        FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
-                       '-r', '120', '-i', 'pipe:0', *inputs, '-map', '0:v:0', *maps, '-c:v', 'copy',
-                       '-video_track_timescale', '120000', '-f', 'mp4', temp],
+                       '-r', str(fps), '-i', 'pipe:0', *inputs, '-map', '0:v:0', *maps, '-c:v', 'copy',
+                       '-video_track_timescale', str(fps*1000), '-f', 'mp4', temp],
                       stdin=sp.PIPE, creationflags=HIDDEN) as writer:
             watchdog = threading.Timer(30, writer.kill)
             watchdog.start()
@@ -95,7 +95,7 @@ def mux(source, size, path, frames, batch=262144, tracks=None):
         with temp.open('r+b') as file:
             os.fsync(file.fileno())
         stamps['flushed'] = ticks()
-        report = validate(temp, frames)
+        report = validate(temp, frames, fps)
         if names:
             streams = json.loads(sp.check_output([
                 PROBE, '-v', 'error', '-select_streams', 'a', '-show_streams',
@@ -106,7 +106,7 @@ def mux(source, size, path, frames, batch=262144, tracks=None):
                 if (stream['codec_name'] != 'aac' or stream['sample_rate'] != '48000'
                         or stream['channels'] != (1 if name == 'Mic' else 2)
                         or stream['tags']['handler_name'] != name
-                        or abs(float(stream['duration'])-frames/120) > .022
+                        or abs(float(stream['duration'])-frames/fps) > .022
                         or abs(float(stream['start_time'])) > .002):
                     raise ValueError('Invalid audio track')
             report['tracks'] = names
@@ -193,7 +193,7 @@ class Payload:
             self.read(262144)
 
 
-def receive_live(source, folder, event, batch=262144, session=None, audio=None):
+def receive_live(source, folder, event, batch=262144, session=None, audio=None, fps=120, history=60):
     recent = deque(maxlen=128)
     saved = failed = 0
     previous = -1
@@ -206,9 +206,9 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None):
         if not match:
             raise ValueError('Invalid live replay stream')
         first, last, size, mark, ready, origin, freq = map(int, match.groups())
-        if (not previous < last < 2**31 or first != max(0, last+1-7200)//120*120
+        if (not previous < last < 2**31 or first != max(0, last+1-history*fps)//fps*fps
                 or not 0 < size <= 480000000 or freq <= 0 or not origin <= mark <= ready
-                or (mark-origin)*120 > last*freq or (mark-origin)*120 <= (last-1)*freq):
+                or (mark-origin)*fps > last*freq or (mark-origin)*fps <= (last-1)*freq):
             raise ValueError('Invalid live replay timing or extent')
         previous = last
         payload = Payload(source, size)
@@ -219,12 +219,12 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None):
             if shutil.disk_usage(folder).free < size+(10_000_000 if audio and audio.tracks else 2_000_000):
                 raise OSError(28, 'Insufficient free space')
             if audio and audio.tracks:
-                tracks, diagnostics = audio.snapshot(first,last,origin,freq)
-                clip = mux(payload, size, path, last-first+1, batch, tracks)
+                tracks, diagnostics = audio.snapshot(first,last,origin,freq,fps)
+                clip = mux(payload, size, path, last-first+1, batch, tracks, fps)
                 clip['audio'] = diagnostics
                 del tracks
             else:
-                clip = mux(payload, size, path, last-first+1, batch)
+                clip = mux(payload, size, path, last-first+1, batch, fps=fps)
         except (OSError, sp.SubprocessError, ValueError, RuntimeError, KeyError) as error:
             # Keep the reader aligned without retaining a second copy of the clip.
             payload.drain()

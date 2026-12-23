@@ -32,7 +32,7 @@ class Continuous(unittest.TestCase):
     def receive(self, pipe):
         return replay.receive_live(pipe, self.folder, self.events.append)
 
-    def success(self, source, size, dest, frames, batch):
+    def success(self, source, size, dest, frames, batch, fps=120):
         self.assertEqual(source.read(size+1), b'0123456789')
         ticks = replay.ticks()
         return dict(file=dest.name, frames=frames,
@@ -58,12 +58,22 @@ class Continuous(unittest.TestCase):
         self.assertEqual(len(result['clips']), 128)
         self.assertEqual(result['clips'][-1]['frames'], 7240)
 
+    def test_custom_clock_and_history(self):
+        for fps, history in [(30,15), (60,120), (144,30), (240,60)]:
+            slot = (history+5)*fps+3
+            stamp = 1000+slot*100
+            header = f'LIVE {5*fps} {slot} 10 {stamp} {stamp+1} 1000 {fps*100}\n'
+            with patch.object(replay, 'mux', self.success):
+                result = replay.receive_live(stream(slot+1, header.encode()+b'0123456789'),
+                                             self.folder, self.events.append, fps=fps, history=history)
+            self.assertEqual(result['clips'][0]['frames'], history*fps+4)
+
     def test_partial_write_then_retry(self):
-        def write(source, *args):
+        def write(source, *args, **kwargs):
             if not self.events:
                 source.read(3)
                 raise BrokenPipeError()
-            return self.success(source, *args)
+            return self.success(source, *args, **kwargs)
         with patch.object(replay, 'mux', write):
             result = self.receive(stream(14431, payload(14400), payload(14430)))
         self.assertEqual(self.events, ['save-failed', 'ready replay-14430.mp4'])
