@@ -21,7 +21,8 @@ class Track:
         self.lock = threading.Lock()
         self.end = self.missing = self.discontinuities = 0
         self.live = False
-        self.opened = False
+        self.opened = self.retrying = False
+        self.reconnects = self.adjusted = self.ppm = 0
         self.peak = 0
         self.buffered = 0
 
@@ -59,26 +60,44 @@ class Track:
     def read(self, child):
         with child.stdout as source:
             version = source.read(4)
-            if version not in (b'PCM1', b'PCM2'):
+            if version not in (b'PCM1', b'PCM2', b'PCM3'):
                 return
-            packet = struct.Struct('<QQIIQ' if version == b'PCM2' else '<QQII')
-            self.opened = self.live = True
+            packet = struct.Struct({b'PCM1': '<QQII', b'PCM2': '<QQIIQ',
+                                    b'PCM3': '<QQIIQQq'}[version])
+            self.opened = self.live = version != b'PCM3'
             try:
                 while True:
                     header = source.read(packet.size)
                     if len(header) != packet.size:
                         break
                     stamp, position, frames, flags, *peak = packet.unpack(header)
+                    if version == b'PCM3':
+                        if frames == 0:
+                            with self.lock:
+                                self.live = bool(peak[0])
+                                self.retrying = not self.live
+                                self.peak = 0
+                                if self.live:
+                                    self.reconnects += int(self.opened)
+                                    self.opened = True
+                            continue
+                        level, raw, self.ppm = peak
+                        if not self.live or not 0 < raw <= RATE or abs(raw-frames)>16:
+                            break
+                        self.adjusted += frames-raw
+                        # Native position counts input frames before correction.
+                        position = 0
+                        peak = [level]
                     if peak and peak[0] > 32768:
                         break
-                    if not 0 < frames <= RATE:
+                    if not 0 < frames <= RATE + (16 if version == b'PCM3' else 0):
                         break
                     pcm = source.read(frames*4)
                     if len(pcm) != frames*4:
                         break
                     self.append(stamp, position, flags, pcm, *peak)
             finally:
-                self.live = False
+                self.live = self.retrying = False
 
     def cut(self, start, count):
         with self.lock:
@@ -98,6 +117,18 @@ class Track:
         return result, count-written
 
 
+def pin_microphone(binary):
+    """Resolve the default once per replay session, including video reconnects."""
+    if 'Mic' not in os.environ.get('VESPER_AUDIO', '').split(',') or os.environ.get('VESPER_MIC_ID'):
+        return
+    try:
+        result = sp.check_output([binary, '--default'], creationflags=sp.CREATE_NO_WINDOW,
+                                 timeout=3, stderr=sp.DEVNULL)
+        os.environ['VESPER_MIC_ID'] = result.decode('utf-16-le').split('\0')[0]
+    except (OSError, sp.SubprocessError, UnicodeError):
+        os.environ['VESPER_MIC_ID'] = ''
+
+
 class Audio:
     def __init__(self, history=60):
         self.retention = history+40
@@ -110,6 +141,8 @@ class Audio:
                 continue
             track = Track(name, self.retention)
             self.tracks.append(track)
+            if name == 'Mic' and not os.environ.get('VESPER_MIC_ID'):
+                continue
             try:
                 child = sp.Popen([binary, name, str(pid), str(born), str(owner), str(os.getpid())],
                                  creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.DEVNULL)
@@ -136,7 +169,7 @@ class Audio:
                 values.append(-2)
             else:
                 with track.lock:
-                    values.append(min(100, track.peak*100//32768) if track.live else -1)
+                    values.append(min(100, track.peak*100//32768) if track.live else (-3 if track.retrying else -1))
                     track.peak = 0
         return ' '.join(map(str, values))
 
@@ -154,7 +187,9 @@ class Audio:
                 continue
             pcm, gap = t.cut(start, samples)
             report[t.name] = dict(samples=samples, padded=gap, discontinuities=t.discontinuities,
-                                  rejected_samples=t.missing)
+                                  rejected_samples=t.missing, reconnects=t.reconnects,
+                                  clock_ppm=t.ppm, corrected_frames=t.adjusted,
+                                  connected=t.live)
             tracks[t.name] = pcm
         return tracks, report
 
@@ -220,7 +255,14 @@ def inputs(tracks):
             sources = ''.join(f'[{i}:a]' for i in range(1,len(names)+1))
             # Keep isolated tracks untouched. Leave room for game sounds when
             # voice chat is present in the default mix.
-            weights = ' '.join('0.5' if n == 'Discord' and 'Game' in names else '1' for n in names)
+            defaults = (100, 100, 50 if 'Game' in names else 100)
+            values = os.environ.get('VESPER_MIX', '').split(',')
+            if len(values) == 3:
+                defaults = tuple(int(v) if v.isascii() and v.isdigit() and len(v)<=3
+                                 and int(v)<=200 else default
+                                 for v, default in zip(values, defaults))
+            gains = dict(zip(ROUTES, defaults))
+            weights = ' '.join(str(gains[n]/100) for n in names)
             args += ['-filter_complex', sources+f"amix=inputs={len(names)}:weights='{weights}':normalize=0,"
                      "alimiter=latency=1[mix]"]
             maps = ['-map', '[mix]'] + maps

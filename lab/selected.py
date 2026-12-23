@@ -9,7 +9,7 @@ import re
 import subprocess as sp
 import threading
 import time
-from sound import Audio
+from sound import Audio, pin_microphone
 
 from replay import ROOT, BIN, HIDDEN, receive, receive_live, measure_saves
 
@@ -79,6 +79,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         if (fps not in (30,60,120,144,240) or mbps not in (25,40,60)
                 or history not in (15,30,60,120) or history*mbps > 3600):
             raise ValueError('Unsupported replay profile')
+    if owner:
+        pin_microphone(BIN / 'audio.exe')
     interruption = None
     attempts = consecutive = 0
     status = StatusFile(folder)

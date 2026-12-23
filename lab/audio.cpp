@@ -12,6 +12,10 @@
 #include <fcntl.h>
 #include <vector>
 #include <memory>
+#include <string>
+#include <initguid.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include "audio_clock.h"
 using namespace Microsoft::WRL;
 using Handle = std::unique_ptr<void,decltype(&CloseHandle)>;
 static void check(HRESULT result) { if (FAILED(result)) throw result; }
@@ -70,7 +74,44 @@ static ComPtr<IAudioClient> loopback(DWORD pid) {
     return callback->client;
 }
 
-static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWORD supervisor) {
+// Emit pairs of NUL-terminated UTF-16 strings. Enumeration never activates a mic.
+static void inputs(bool onlyDefault) {
+    ComPtr<IMMDeviceEnumerator> devices;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&devices)));
+    ComPtr<IMMDeviceCollection> list;
+    UINT count=1;
+    if (!onlyDefault) {
+        check(devices->EnumAudioEndpoints(eCapture,DEVICE_STATE_ACTIVE,&list));
+        check(list->GetCount(&count));
+    }
+    for (UINT i=0;i<count;++i) {
+        ComPtr<IMMDevice> device;
+        if (onlyDefault) check(devices->GetDefaultAudioEndpoint(eCapture,eConsole,&device));
+        else if (FAILED(list->Item(i,&device))) continue;
+        LPWSTR id{};
+        if (FAILED(device->GetId(&id))) continue;
+        ComPtr<IPropertyStore> properties;
+        PROPVARIANT label{};
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ,&properties)))
+            properties->GetValue(PKEY_Device_FriendlyName,&label);
+        auto name=label.vt==VT_LPWSTR && label.pwszVal ? label.pwszVal : id;
+        fwrite(id,sizeof(wchar_t),wcslen(id)+1,stdout);
+        fwrite(name,sizeof(wchar_t),wcslen(name)+1,stdout);
+        PropVariantClear(&label);
+        CoTaskMemFree(id);
+    }
+}
+
+// PCM3 control packets cannot be mistaken for samples. A route may be
+// disconnected while the other clients and the video buffer continue.
+static void state(bool connected) {
+    UINT64 message[]={0,0,0,connected?1ull:0ull,0,0};
+    if (fwrite(message,1,sizeof(message),stdout)!=sizeof(message)||fflush(stdout))
+        throw HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+}
+
+static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWORD supervisor,
+                    std::wstring& discordPath) {
     Handle host(OpenProcess(SYNCHRONIZE,FALSE,owner),CloseHandle);
     Handle bridge(OpenProcess(SYNCHRONIZE,FALSE,supervisor),CloseHandle);
     Handle source(nullptr,CloseHandle);
@@ -84,7 +125,15 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
         ComPtr<IMMDeviceEnumerator> devices;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&devices)));
         ComPtr<IMMDevice> input;
-        check(devices->GetDefaultAudioEndpoint(eCapture,eConsole,&input));
+        wchar_t id[4096];
+        DWORD size=GetEnvironmentVariableW(L"VESPER_MIC_ID",id,4096);
+        if (!size || size>=4096) throw E_INVALIDARG;
+        check(devices->GetDevice(id,&input));
+        ComPtr<IMMEndpoint> endpoint;
+        EDataFlow flow{};
+        check(input.As(&endpoint));
+        check(endpoint->GetDataFlow(&flow));
+        if (flow!=eCapture) throw E_INVALIDARG;
         check(input->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,
                               reinterpret_cast<void**>(client.GetAddressOf())));
     } else {
@@ -97,7 +146,14 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
         if (!source || !GetProcessTimes(source.get(),&created,&exit,&kernel,&user)) throw E_FAIL;
         if (!discord && ((UINT64(created.dwHighDateTime)<<32)|created.dwLowDateTime)!=birth)
             throw E_FAIL;
-        if (discord && discordRoot()!=pid) throw E_FAIL;
+        if (discord) {
+            wchar_t path[32768];
+            DWORD length=32768;
+            if (!QueryFullProcessImageNameW(source.get(),0,path,&length) || discordRoot()!=pid)
+                throw E_FAIL;
+            if (discordPath.empty()) discordPath.assign(path,length);
+            if (_wcsicmp(discordPath.c_str(),path)) throw E_ACCESSDENIED;
+        }
         flags|=AUDCLNT_STREAMFLAGS_LOOPBACK;
         client=loopback(pid);
     }
@@ -107,12 +163,17 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
     ComPtr<IAudioCaptureClient> reader;
     check(client->GetService(IID_PPV_ARGS(&reader)));
     HANDLE handles[]={host.get(),bridge.get(),event.get(),source.get()};
-    std::vector<int16_t> block(48000*2);
+    std::vector<int16_t> block(48016*2);
+    AudioClock clock;
     check(client->Start());
-    if (fwrite("PCM2",1,4,stdout)!=4 || fflush(stdout)) throw E_FAIL;
+    state(true);
     for (;;) {
         DWORD result=WaitForMultipleObjects(source?4:3,handles,FALSE,500);
-        if (result==WAIT_TIMEOUT) continue;
+        if (result==WAIT_TIMEOUT) {
+            UINT32 padding{};
+            if (mic) check(client->GetCurrentPadding(&padding));
+            continue;
+        }
         if (result!=WAIT_OBJECT_0+2) break;
         for (;;) {
             UINT32 frames{};
@@ -123,13 +184,17 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
             UINT64 position{},qpc{};
             check(reader->GetBuffer(&data,&frames,&status,&position,&qpc));
             size_t bytes=size_t(frames)*4;
-            if (frames<=block.size()/2) {
+            if (frames<=48000) {
                 if (status&AUDCLNT_BUFFERFLAGS_SILENT) memset(block.data(),0,bytes);
                 else if (data) memcpy(block.data(),data,bytes);
                 else { memset(block.data(),0,bytes); status|=AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR; }
             }
             check(reader->ReleaseBuffer(frames));
-            if (frames>block.size()/2||!frames) throw E_FAIL;
+            if (frames>48000||!frames) throw E_FAIL;
+            const UINT32 raw=frames;
+            frames=clock.align(block,frames,position,qpc,status);
+            if (!frames) continue;
+            bytes=size_t(frames)*4;
             // Pass one absolute peak per packet. Widen before negating -32768.
             int peak=0;
             if (!(status&AUDCLNT_BUFFERFLAGS_SILENT)) {
@@ -139,19 +204,47 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
                     if (magnitude>peak) peak=magnitude;
                 }
             }
-            UINT64 header[]={qpc,position,UINT64(frames)|(UINT64(status)<<32),UINT64(peak)};
+            UINT64 header[]={qpc,position,UINT64(frames)|(UINT64(status)<<32),UINT64(peak),
+                             raw,UINT64(clock.ppm())};
             if (fwrite(header,1,sizeof(header),stdout)!=sizeof(header)||
                 fwrite(block.data(),1,bytes,stdout)!=bytes||fflush(stdout)) throw E_FAIL;
         }
     }
     client->Stop();
+    if (source && WaitForSingleObject(source.get(),0)==WAIT_OBJECT_0) throw E_FAIL;
 }
 int wmain(int argc,wchar_t** argv) {
-    if (argc!=6 || _setmode(_fileno(stdout),_O_BINARY)<0) return 1;
+    if ((argc!=6 && argc!=2) || _setmode(_fileno(stdout),_O_BINARY)<0) return 1;
     if (FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 1;
     int code=0;
-    try { capture(argv[1],wcstoul(argv[2],nullptr,10),_wcstoui64(argv[3],nullptr,10),
-                  wcstoul(argv[4],nullptr,10),wcstoul(argv[5],nullptr,10)); }
+    try {
+        if (argc==2) {
+            if (wcscmp(argv[1],L"--inputs") && wcscmp(argv[1],L"--default")) throw E_INVALIDARG;
+            inputs(!wcscmp(argv[1],L"--default"));
+        } else {
+            DWORD owner=wcstoul(argv[4],nullptr,10), supervisor=wcstoul(argv[5],nullptr,10);
+            Handle host(OpenProcess(SYNCHRONIZE,FALSE,owner),CloseHandle);
+            Handle bridge(OpenProcess(SYNCHRONIZE,FALSE,supervisor),CloseHandle);
+            HANDLE parents[]={host.get(),bridge.get()};
+            if (!host||!bridge||fwrite("PCM3",1,4,stdout)!=4) throw E_FAIL;
+            std::wstring discordPath;
+            DWORD delay=500;
+            while (WaitForMultipleObjects(2,parents,FALSE,0)==WAIT_TIMEOUT) {
+                auto started=GetTickCount64();
+                try {
+                    capture(argv[1],wcstoul(argv[2],nullptr,10),_wcstoui64(argv[3],nullptr,10),
+                            owner,supervisor,discordPath);
+                    break;
+                } catch (HRESULT hr) {
+                    if (hr==E_ACCESSDENIED || hr==HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE)) throw;
+                    state(false);
+                    if (GetTickCount64()-started>10000) delay=500;
+                    if (WaitForMultipleObjects(2,parents,FALSE,delay)!=WAIT_TIMEOUT) break;
+                    delay=std::min<DWORD>(delay*2,8000);
+                }
+            }
+        }
+    }
     catch (HRESULT hr) { fprintf(stderr,"WASAPI %08lx\n",static_cast<unsigned long>(hr));code=2; }
     CoUninitialize();
     return code;

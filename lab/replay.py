@@ -239,6 +239,11 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
         saved += 1
         recent.append(clip)
         event('ready '+path.name)
+        # Keep failures visible even if a disconnected source recovered by save time.
+        gaps = [name for name, info in clip.get('audio', {}).items()
+                if info.get('unavailable') or info.get('padded', 0) >= 4800]
+        if gaps:
+            event('audio-gap '+' '.join(gaps))
     allocated, live = map(int, end.groups())
     native = json.load(source)
     if (native['converted'] != native['encoder']['packets'] or native['converted'] != native['slots']

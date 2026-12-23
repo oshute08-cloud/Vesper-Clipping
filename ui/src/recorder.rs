@@ -173,6 +173,9 @@ pub(super) struct Recorder {
     #[serde(skip)]
     covered: bool,
     routes: Routes,
+    pub mix: mixer::Mix,
+    #[serde(skip)]
+    pub mixer: mixer::Editor,
     #[serde(skip)]
     levels: [i16; 3],
     pub hotkey: hotkey::Hotkey,
@@ -228,6 +231,8 @@ impl Recorder {
             if self.active {
                 let state = if !enabled {
                     "Off"
+                } else if level == -3 {
+                    "Reconnecting"
                 } else if level == -1 {
                     "Unavailable"
                 } else if level < 0 {
@@ -309,6 +314,7 @@ impl Recorder {
         let id = nonce();
         let name = format!("window-{id}");
         let mut command = Command::new(python);
+        self.mix.configure(&mut command);
         command.env_remove("VESPER_CLIP_DIR");
         if let Some(dir) = &self.destination {
             super::library::check_folder(dir)
@@ -351,6 +357,7 @@ impl Recorder {
             let _ = child.wait();
         });
         self.id = id;
+        self.mixer.open = false;
         self.status = "Starting window replay…".into();
         self.active = true;
         self.levels = [-2; 3];
@@ -410,7 +417,7 @@ impl Recorder {
         let folder = self.folder();
         if meters && let Ok(meters) = fs::read_to_string(folder.join("levels")) {
             for (level, value) in self.levels.iter_mut().zip(meters.split_whitespace()) {
-                *level = value.parse::<i16>().unwrap_or(-1).clamp(-2, 100);
+                *level = value.parse::<i16>().unwrap_or(-1).clamp(-3, 100);
             }
         }
         if let Ok(log) = fs::read_to_string(folder.join("events")) {
@@ -488,6 +495,12 @@ impl Recorder {
                 "request accepted" => self.status = "Saving replay…".into(),
                 "request busy" => self.status = "Writer busy. Try again.".into(),
                 "save-failed" => self.status = "Save failed. Replay still running.".into(),
+                s if s.starts_with("audio-gap ") => {
+                    self.status = format!(
+                        "Saved · Missing audio in {}",
+                        s[10..].split_whitespace().collect::<Vec<_>>().join(" + ")
+                    );
+                }
                 "low-space" => self.status = "Free up disk space, then save again.".into(),
                 s if s.starts_with("request ") => self.status = "Save declined. Try again.".into(),
                 s if s.starts_with("ready ") => {
@@ -644,7 +657,14 @@ impl Recorder {
             }
             let area = rect(52., 174., 814. + dx, 412. + dy);
             ui.painter().rect_filled(area, 16, Color32::from_gray(8));
-            let hint = if !self.profile.preview {
+            let hint = if self.mixer.open && !self.active {
+                self.hide_preview();
+                if !self.mixer.show(ui, area, &mut self.mix, self.routes.0[0]) {
+                    self.feedback =
+                        Some((Instant::now(), "Could not save audio preferences".into()));
+                }
+                ""
+            } else if !self.profile.preview {
                 "Preview off"
             } else if self.covered {
                 "Preview paused while covered"
@@ -679,18 +699,28 @@ impl Recorder {
                 MUTED,
             );
             text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
-            right(
+            if self.active {
+                right(
+                    ui,
+                    864. + dx,
+                    619. + dy,
+                    "Stop to change sources",
+                    17.,
+                    MUTED,
+                );
+            } else if button(
                 ui,
-                864. + dx,
-                619. + dy,
-                if self.active {
-                    "Stop to change sources"
+                rect(670. + dx, 599. + dy, 194., 39.),
+                "Audio mixer",
+                self.mixer.open,
+            ) {
+                if self.mixer.open {
+                    self.mixer.open = false;
                 } else {
-                    "Select tracks to record"
-                },
-                17.,
-                MUTED,
-            );
+                    self.hide_preview();
+                    self.mixer.refresh();
+                }
+            }
             self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
             if self.armed
                 && draw_button(

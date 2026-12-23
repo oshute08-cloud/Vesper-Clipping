@@ -11,6 +11,8 @@ mod keyboard_tests;
 #[cfg(windows)]
 mod library;
 mod mark;
+#[cfg(windows)]
+mod mixer;
 mod motion;
 #[cfg(windows)]
 mod player;
@@ -421,6 +423,7 @@ impl App {
         #[cfg(windows)]
         {
             self.recorder.open = false;
+            self.recorder.mixer.open = false;
         }
         self.playing = false;
         self.settings = false;
@@ -1131,7 +1134,7 @@ impl App {
                 ui,
                 48.,
                 740. + dy,
-                "Game uses the selected application. Mic uses your default input. Set before recording.",
+                "Game uses the selected application. Choose your microphone in Mixer. Set before recording.",
                 17.,
                 MUTED,
             );
@@ -1991,6 +1994,7 @@ impl App {
             #[cfg(windows)]
             {
                 self.recorder.open = false;
+                self.recorder.mixer.open = false;
             }
             self.notice.clear();
         }
@@ -2163,6 +2167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.ui_scale = density::Scale::load();
                     app.recorder.hotkey = hotkey::Hotkey::load();
                     app.recorder.profile = recorder::Profile::load();
+                    app.recorder.mix = mixer::Mix::load();
                 }
                 app.draws = session.measure.then_some(0);
                 if !session.measure {
