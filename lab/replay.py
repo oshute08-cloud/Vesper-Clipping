@@ -1,7 +1,9 @@
-"""M2 synthetic-only replay. Save marks are inclusive 120 Hz slot indices."""
+"""M2 replay transport and MP4 writer. Save marks are inclusive 120 Hz slots."""
 import argparse
 import csv
 import ctypes
+from collections import deque
+import shutil
 from datetime import datetime
 from fractions import Fraction
 import json
@@ -136,7 +138,7 @@ def measure_saves(native, clips, rows):
         packet = int(row['ready_qpc'])
         stages = [('queue', packet)]
         if event:
-            if event['ack_qpc'] > packet:
+            if event.get('ack_qpc', event['qpc']) > packet:
                 raise ValueError('Encoder completion predates F8 admission')
             stages.insert(0, ('final_packet', event['qpc']))
         stamps = clip['qpc']
@@ -153,6 +155,73 @@ def measure_saves(native, clips, rows):
         clip['timing_ms'] = durations
     if by_slot:
         raise ValueError('Missing encoder completion for replay')
+
+
+class Payload:
+    """A failed mux may leave part of this clip ahead of the next header."""
+    def __init__(self, source, size):
+        self.source = source
+        self.remaining = size
+
+    def read(self, size):
+        if not self.remaining:
+            return b''
+        data = self.source.read(min(size, self.remaining))
+        if not data:
+            raise EOFError('Truncated live snapshot')
+        self.remaining -= len(data)
+        return data
+
+    def drain(self):
+        while self.remaining:
+            self.read(262144)
+
+
+def receive_live(source, folder, event, batch=262144):
+    recent = deque(maxlen=128)
+    saved = failed = 0
+    previous = -1
+    while True:
+        header = source.readline(192)
+        end = re.fullmatch(rb'END (\d+) (\d+)\n', header)
+        if end:
+            break
+        match = re.fullmatch(rb'LIVE (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\n', header)
+        if not match:
+            raise ValueError('Invalid live replay stream')
+        first, last, size, mark, ready, origin, freq = map(int, match.groups())
+        if (not previous < last < 2**31 or first != max(0, last+1-7200)//120*120
+                or not 0 < size <= 480000000 or freq <= 0 or not origin <= mark <= ready
+                or (mark-origin)*120 > last*freq or (mark-origin)*120 <= (last-1)*freq):
+            raise ValueError('Invalid live replay timing or extent')
+        previous = last
+        payload = Payload(source, size)
+        path = folder / f'replay-{last}.mp4'
+        try:
+            if shutil.disk_usage(folder).free < size+2_000_000:
+                raise OSError(28, 'Insufficient free space')
+            clip = mux(payload, size, path, last-first+1, batch)
+        except (OSError, sp.SubprocessError, ValueError, RuntimeError, KeyError) as error:
+            # Keep the reader aligned without retaining a second copy of the clip.
+            payload.drain()
+            failed += 1
+            event('low-space' if getattr(error, 'errno', None) == 28 else 'save-failed')
+            continue
+        if payload.remaining:
+            raise ValueError('Writer returned without consuming the snapshot')
+        clip.update(first=first, last=last, bytes=size)
+        measure_saves(dict(frequency=freq, hotkeys=[dict(status='accepted', slot=last, qpc=mark)]), [clip],
+                      [dict(slot=last, ready_qpc=ready)])
+        saved += 1
+        recent.append(clip)
+        event('ready '+path.name)
+    allocated, live = map(int, end.groups())
+    native = json.load(source)
+    if (native['converted'] != native['encoder']['packets'] or native['converted'] != native['slots']
+            or not 0 <= live <= allocated <= 504000000):
+        raise ValueError('Incomplete live session')
+    return dict(clips=list(recent), saved=saved, failed=failed, allocated=allocated,
+                live=live, native=native, mode='continuous')
 
 
 def receive(source, folder, marks, batch, published=None):

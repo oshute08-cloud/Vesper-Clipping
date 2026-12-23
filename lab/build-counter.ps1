@@ -24,4 +24,8 @@ try {
     if ($LASTEXITCODE) {throw "Replay test build failed ($LASTEXITCODE)"}
     & .\target\release\replay_test.exe
     if ($LASTEXITCODE) {throw "Replay history test failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\arena_bench.cpp /Fo:target\release\arena_bench.obj /Fe:target\release\arena_bench.exe"
+    if ($LASTEXITCODE) {throw "Arena benchmark build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\pipe_stress.cpp /Fo:target\release\pipe_stress.obj /Fe:target\release\pipe_stress.exe"
+    if ($LASTEXITCODE) {throw "Pipe stress build failed ($LASTEXITCODE)"}
 } finally { Pop-Location }

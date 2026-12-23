@@ -71,6 +71,7 @@ pub fn run() -> io::Result<()> {
     let mut command = Command::new(exe);
     command
         .arg("--demo-view")
+        .env("VESPER_TRAY_PID", std::process::id().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if measuring() {

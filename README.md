@@ -1,6 +1,6 @@
 # Vesper
 
-M2 is in progress. In the M2 build, use **Capture → Game window replay** for the real, opt-in recorder. The other controls and Library remain simulated. See [M2 replay](M2-REPLAY.md) for setup, limits, tests and output locations.
+M2 is in progress. In the M2 build, use **Capture → Game window replay** to select a window and start continuous 1080p120 video replay. Press F8 to save up to the last minute plus keyframe alignment. The other controls and Library remain simulated. See [M2 replay](M2-REPLAY.md) for setup, limits, tests and output locations.
 
 Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup. The production recorder is pending.
 
@@ -31,4 +31,4 @@ Windows 11 26H2 build 26300.10251, RTX 4070 SUPER driver 610.88. FFmpeg git 2d91
 
 ## Next steps
 
-Run **verify**, then open **target/release/Vesper.exe**. Follow [the demo walkthrough](M1-REVIEW.md#ui-review). M2 is the next build stage. Preserve the approved demo and test the bounded replay and safe file writer separately. The current build cannot record real clips.
+Use the [M2 desktop setup and validation steps](M2-REPLAY.md#desktop-preview). The local review copy is in **target/release/Vesper-M2-continuous.exe**. Keep the checkout and native tools together. This build records video only.

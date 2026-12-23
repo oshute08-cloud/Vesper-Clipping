@@ -1,4 +1,4 @@
-"""Desktop replay bridge. One explicit window, fixed lifetime, no display fallback."""
+"""Desktop replay bridge. One explicit window, no display fallback."""
 import argparse
 import csv
 import json
@@ -6,21 +6,66 @@ import re
 import subprocess as sp
 import threading
 
-from replay import ROOT, BIN, HIDDEN, receive, measure_saves
+from replay import ROOT, BIN, HIDDEN, receive, receive_live, measure_saves
 
 
-def record(folder, hwnd, pid, born, seconds=120):
+class StatusFile:
+    """Retain only the newest snapshot while the filesystem is unavailable."""
+    def __init__(self, folder):
+        self.folder = folder
+        self.pending = None
+        self.lock = threading.Lock()
+
+    def flush(self, state=None):
+        with self.lock:
+            if state is not None:
+                self.pending = state
+            if self.pending is None:
+                return
+            temp = self.folder / 'events.new'
+            try:
+                temp.write_text(self.pending, encoding='ascii')
+                temp.replace(self.folder / 'events')
+            except OSError:
+                # Keep consuming stderr and clip payloads even on a full disk.
+                return
+            self.pending = None
+
+
+def record(folder, hwnd, pid, born, seconds=120, owner=None):
+    status = StatusFile(folder)
     lock = threading.Lock()
+    latest = ''
+    saved = 0
+    reason = ''
+    phase = ''
 
     def event(message):
-        with lock, (folder / 'events').open('a', encoding='ascii') as out:
-            print(message, file=out)
+        nonlocal latest, saved, reason, phase
+        with lock:
+            if not owner:
+                with (folder / 'events').open('a', encoding='ascii') as out:
+                    print(message, file=out)
+                return
+            if message.startswith('ready '):
+                saved += 1
+                latest = message[6:]
+            if message in ('hotkey', 'source', 'gap'):
+                reason = message
+            if message in ('armed', 'stopping'):
+                phase = message
+            # Replace a bounded snapshot so a long session never accumulates
+            # an event log which the UI must re-read on every refresh.
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n'
+            status.flush(state)
 
     def listen(child):
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
             if msg == 'ARMED':
                 event('armed')
+            elif msg == 'STOPPING':
+                event('stopping')
             elif msg.startswith('F8 #'):
                 event('request ' + msg.split()[2])
             elif msg.startswith('F8 unavailable'):
@@ -34,12 +79,18 @@ def record(folder, hwnd, pid, born, seconds=120):
     done = threading.Event()
 
     def control(child):
+        polls = 0
         while not done.wait(.04):
             try:
                 if (folder / 'stop').exists():
                     child.stdin.write(b'Q')
                     child.stdin.flush()
                     return
+                if owner:
+                    polls += 1
+                    if polls % 25 == 0:
+                        status.flush()
+                    continue
                 (folder / 'save').unlink()
                 child.stdin.write(b'S')
                 child.stdin.flush()
@@ -51,17 +102,24 @@ def record(folder, hwnd, pid, born, seconds=120):
     if (folder / 'stop').exists():
         event('ended')
         return
-    command = [BIN / 'wgc.exe', str(hwnd), str(pid), str(seconds), '2', '20000',
-               folder / 'wgc.csv', '--selected', '6', '1', '0', 'cs16', 'f8', str(born)]
+    command = [BIN / 'wgc.exe', str(hwnd), str(pid), '0' if owner else str(seconds), '2', '20000',
+               folder / 'wgc.csv', '--continuous' if owner else '--selected',
+               '6', '1', '0', 'cs16', 'f8', str(born)]
+    if owner:
+        command.append(str(owner))
     with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
                   creationflags=HIDDEN) as child:
         threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
         watchdog = threading.Timer(seconds+65, child.kill)
-        watchdog.start()
+        if not owner:
+            watchdog.start()
         for thread in threads:
             thread.start()
         try:
-            report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
+            if owner:
+                report = receive_live(child.stdout, folder, event)
+            else:
+                report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
             if child.wait(timeout=10):
                 raise RuntimeError('Capture failed')
         finally:
@@ -75,8 +133,9 @@ def record(folder, hwnd, pid, born, seconds=120):
             watchdog.cancel()
             for thread in threads:
                 thread.join()
-    with (folder / 'encode.csv').open() as trace:
-        measure_saves(report['native'], report['clips'], csv.DictReader(trace))
+    if not owner:
+        with (folder / 'encode.csv').open() as trace:
+            measure_saves(report['native'], report['clips'], csv.DictReader(trace))
     (folder / 'replay.json').write_text(json.dumps(report, indent=2))
     event('ended')
 
@@ -87,12 +146,13 @@ if __name__ == '__main__':
     parser.add_argument('hwnd', type=int)
     parser.add_argument('pid', type=int)
     parser.add_argument('born', type=int)
+    parser.add_argument('--owner', type=int)
     args = parser.parse_args()
     if not re.fullmatch(r'window-[0-9]+', args.session) or min(args.hwnd, args.pid, args.born) <= 0:
         parser.error('Invalid selection')
     folder = ROOT / 'runs' / args.session
     try:
-        record(folder, args.hwnd, args.pid, args.born)
+        record(folder, args.hwnd, args.pid, args.born, owner=args.owner)
     except Exception:
         with (folder / 'events').open('a', encoding='ascii') as output:
             print('failed', file=output)

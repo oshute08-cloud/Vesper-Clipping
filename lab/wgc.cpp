@@ -75,7 +75,8 @@ static void verify(HWND window, DWORD pid, bool selected) {
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
-    const bool selected = argc == 14 && !wcscmp(argv[7], L"--selected") && !wcscmp(argv[12],L"f8");
+    const bool continuous = argc == 15 && !wcscmp(argv[7],L"--continuous") && !wcscmp(argv[12],L"f8");
+    const bool selected = continuous || (argc == 14 && !wcscmp(argv[7], L"--selected") && !wcscmp(argv[12],L"f8"));
     const bool rolling = selected || (argc == 13 && wcscmp(argv[7], L"--replay") == 0);
     const bool native = rolling || ((argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0);
     const bool timed = native && argc >= 12;
@@ -96,9 +97,15 @@ int wmain(int argc, wchar_t** argv) try {
     const auto window = reinterpret_cast<HWND>(_wcstoui64(argv[1], nullptr, 10));
     const DWORD pid = wcstoul(argv[2], nullptr, 10);
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
-    if (seconds < 1 || seconds > 120 || (count != 2 && count != 3) ||
+    if ((continuous ? wcscmp(argv[3],L"0") != 0 : seconds < 1 || seconds > 120) || (count != 2 && count != 3) ||
         (interval != 0 && interval != 10000 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
     verify(window, pid, selected);
+    winrt::handle owner;
+    if (continuous) {
+        owner.attach(OpenProcess(SYNCHRONIZE,FALSE,wcstoul(argv[14],nullptr,10)));
+        if (!owner || WaitForSingleObject(owner.get(),0)!=WAIT_TIMEOUT)
+            throw std::runtime_error("Recorder owner unavailable");
+    }
     winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
     DWORD len = MAX_PATH;
@@ -138,6 +145,13 @@ int wmain(int argc, wchar_t** argv) try {
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
+    winrt::handle stopRequest, saveRequest;
+    if (continuous) {
+        const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();
+        stopRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-stop").c_str()));
+        saveRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-save").c_str()));
+        if (!stopRequest || !saveRequest) winrt::throw_last_error();
+    }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*120);
     std::unique_ptr<NvEncoder> encoder;
@@ -171,34 +185,43 @@ int wmain(int argc, wchar_t** argv) try {
     QueryPerformanceFrequency(&freq);
     const Tick f = freq.QuadPart;
     std::vector<Sample> samples;
-    const size_t capacity = (seconds + 2) * 1000;
+    const size_t capacity = continuous ? 0 : (seconds + 2) * 1000;
+    size_t seen = 0;
     samples.reserve(capacity);
     verify(window, pid, selected);
     std::unique_ptr<replay::SaveKeys> keys;
     if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0);
     session.StartCapture();
-    const Tick start = now(), end = start + (seconds + int(paced || every))*f;
+    const Tick start = now();
+    Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
     if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected);
     HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
-                    encoder ? encoder->event() : nullptr};
+                    encoder ? encoder->event() : nullptr,owner.get(),stopRequest.get(),saveRequest.get()};
+    const DWORD eventCount = continuous ? 7 : 4;
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     bool announced = false;
+    bool stopping = false;
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     while (now() < end && (!picker || !picker->done())) {
         const DWORD result = keys
-            ? MsgWaitForMultipleObjectsEx(4,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
+            ? MsgWaitForMultipleObjectsEx(eventCount,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
         if (keys) {
+            if (continuous && (result==WAIT_OBJECT_0+4 || result==WAIT_OBJECT_0)) break;
+            if (continuous && result==WAIT_OBJECT_0+5) { stopping=true; keys->release(); }
+            if (continuous && result==WAIT_OBJECT_0+6 && !stopping)
+                keys->request(*sink,start+f,f,picker->limit());
             if (selected) {
                 DWORD bytes{};
                 if (!PeekNamedPipe(control,nullptr,0,nullptr,&bytes,nullptr)) break;
                 if (bytes) {
                     char command{};
                     DWORD got{};
-                    if (!ReadFile(control,&command,1,&got,nullptr) || !got || command == 'Q') break;
+                    if (!ReadFile(control,&command,1,&got,nullptr) || !got) break;
+                    if (command == 'Q') { stopping=true; keys->release(); }
                     if (command == 'S' && !PostThreadMessageW(GetCurrentThreadId(),WM_HOTKEY,0x5653,MAKELPARAM(0,VK_F8)))
                         winrt::throw_last_error();
                 }
@@ -207,8 +230,9 @@ int wmain(int argc, wchar_t** argv) try {
                     announced = true;
                 }
             }
-            keys->poll(*sink,start+f,f,seconds*120);
-            if (result == WAIT_OBJECT_0+4) continue;
+            if (stopping && !sink->awaiting()) break;
+            if (!stopping) keys->poll(*sink,start+f,f,picker->limit());
+            if (result >= WAIT_OBJECT_0+4 && result <= WAIT_OBJECT_0+eventCount) continue;
         }
         if (result == WAIT_TIMEOUT) { ++timeouts; continue; }
         if (native && result == WAIT_OBJECT_0+3) {
@@ -238,7 +262,7 @@ int wmain(int argc, wchar_t** argv) try {
             // A load probe only. Submit at most once per acquisition bucket.
             const Tick bucket = ((acquired - start + 1)*120 - 1)/f;
             if (picker && acquired < end) {
-                picker->receive(*conversion, frame, samples.size(), stamp, acquired);
+                picker->receive(*conversion, frame, seen, stamp, acquired);
             } else if (conversion && acquired < end && (every ? acquired >= start+f : bucket > last_bucket)) {
                 conversion->copy(frame, 0);
                 conversion->submit(0);
@@ -246,10 +270,17 @@ int wmain(int argc, wchar_t** argv) try {
             }
             frame.Close();
             const auto released = now();
-            if (samples.size() == capacity) throw std::runtime_error("Trace full");
-            if (acquired < end) samples.push_back({stamp, notified, acquired, released});
+            if (acquired < end) {
+                ++seen;
+                if (!continuous) {
+                    if (samples.size() == capacity) throw std::runtime_error("Trace full");
+                    samples.push_back({stamp, notified, acquired, released});
+                }
+            }
         }
     }
+    if (continuous) end=now();
+    if (continuous) fprintf(stderr,"STOPPING\n");
     if (keys) keys->release();
     subscription.revoke();
     const Footprint captured(adapter.get());
@@ -262,13 +293,15 @@ int wmain(int argc, wchar_t** argv) try {
     pool.Close();
     if (encoder && encoder->close()) throw std::runtime_error("NVENC teardown failed");
     if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
-    if (samples.empty()) throw std::runtime_error("No frames");
-    FILE* out = nullptr;
-    if (_wfopen_s(&out, argv[6], L"wx")) throw std::runtime_error("Trace exists or cannot be opened");
-    fprintf(out, "system_100ns,signal_qpc,acquired_qpc,released_qpc\n");
-    for (auto row : samples)
-        fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
-    if (fclose(out)) return 3;
+    if (!continuous) {
+        if (samples.empty()) throw std::runtime_error("No frames");
+        FILE* out = nullptr;
+        if (_wfopen_s(&out, argv[6], L"wx")) throw std::runtime_error("Trace exists or cannot be opened");
+        fprintf(out, "system_100ns,signal_qpc,acquired_qpc,released_qpc\n");
+        for (auto row : samples)
+            fprintf(out, "%lld,%lld,%lld,%lld\n", row.source, row.signal, row.acquired, row.released);
+        if (fclose(out)) return 3;
+    }
     printf("{");
     if (keys) keys->report();
     printf("\"timer_wakes\":%u,\"frame_wakes\":%u,\"wait_timeouts\":%u,",timerWakes,frameWakes,timeouts);

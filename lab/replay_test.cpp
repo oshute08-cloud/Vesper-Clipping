@@ -6,6 +6,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 
 using namespace replay;
 using Bytes = std::vector<unsigned char>;
@@ -46,7 +47,7 @@ void exercise() {
             offsets.push_back(all.size());
             all.insert(all.end(),data.begin(),data.end());
             h.append(gen,i,data.data(),data.size());
-            if (i==0 || i==118 || i==119 || i==120 || i==7199 || i==7200 || i==7319 ||
+            if (i==0 || i==118 || i==119 || i==120 || i==121 || i==7199 || i==7200 || i==7201 || i==7319 ||
                 i==10799 || i==10829 || rng()%233==0) {
                 if (pins.size()==2) pins.pop_front();
                 auto clip = h.snapshot();
@@ -54,6 +55,12 @@ void exercise() {
                 assert(clip.first==first && clip.last==i && clip.generation==gen);
                 pins.push_back({std::move(clip),Bytes(all.begin()+offsets[first],all.end())});
                 for (auto& check : pins) assert(flatten(check.pin)==check.expected);
+                std::unordered_set<const Page*> unique;
+                for (const auto& check:pins)
+                    for (const auto& page:check.pin.pages) unique.insert(page.get());
+                // The newest snapshot covers the entire visible range. Any
+                // other live pages must belong to an older pinned range.
+                assert(h.liveBytes()==32*unique.size());
                 assert(h.liveBytes()<=h.allocated() && h.allocated()<=1000000);
             }
             if (!pins.empty() && rng()%431==0) pins.pop_front();
@@ -103,7 +110,35 @@ void fixture(const char* folder) {
     std::cout<<"payload "<<all.size()<<" pages64 "<<small.allocated()<<" pages256 "<<large.allocated()<<'\n';
 }
 
+void fakeDriver() {
+    struct Input { bool mapped; unsigned generation, sequence; };
+    std::array<Input,2> ring{};
+    unsigned completed=0, generation=1;
+    auto notify = [&](unsigned gen, unsigned seq) {
+        auto& input=ring[seq%ring.size()];
+        if (!canReclaim(input,generation,completed,gen,seq)) return false;
+        input.mapped=false;
+        ++completed;
+        return true;
+    };
+    for (;generation<=64;++generation) {
+        const unsigned first=completed;
+        assert(!notify(generation,first));
+        ring[0]={true,generation,first};
+        ring[1]={true,generation,first+1};
+        assert(!notify(generation,first+1));
+        assert(!notify(generation-1,first));
+        if (first) assert(!notify(generation-1,first-2));
+        assert(notify(generation,first));
+        assert(!notify(generation,first));
+        assert(notify(generation,first+1));
+        assert(!ring[0].mapped && !ring[1].mapped);
+    }
+    assert(completed==128);
+}
+
 int main(int argc, char** argv) {
+    fakeDriver();
     // Real arrival pattern at slot 772. Two early future stamps surround
     // the timer wake. The previous texture and sample 655 must both survive.
     Inputs pending{};

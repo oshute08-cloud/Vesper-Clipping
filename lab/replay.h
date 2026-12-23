@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -10,11 +11,21 @@
 namespace replay {
 using Slot = int64_t;
 constexpr size_t reserveBytes = 32000000;
-constexpr size_t pageBudget = 480000000; // leave 32 MB outside payload for tables and staging
+// Decimal cap includes page slack. Leave 8 MB outside the pool for bounded
+// metadata and pipe staging. The 32 MB producer reserve is inside this limit.
+constexpr size_t pageBudget = 512000000-8000000;
 constexpr unsigned fps = 120;
 
+// Only the owner thread can reclaim a mapped input, in submission order.
+template<class Input>
+bool canReclaim(const Input& input, unsigned generation, unsigned completed,
+                unsigned gen, unsigned seq) {
+    return seq == completed && input.mapped && gen == generation &&
+           input.generation == gen && input.sequence == seq;
+}
+
 // First output deadline at or after the QPC mark, using the same integer
-// clock as DeadlinePicker. Inputs are bounded by the 120-second lab session.
+// clock as DeadlinePicker.
 inline Slot coveringSlot(Slot elapsed, Slot frequency) {
     if (elapsed < 0 || frequency <= 0) return -1;
     return (elapsed*fps + frequency-1)/frequency;
@@ -71,8 +82,12 @@ class History {
         bool sealed{};
     };
     const size_t pageSize, limit, reserve;
-    std::deque<std::shared_ptr<Page>> retired;
-    std::deque<Group> groups;
+    std::vector<std::shared_ptr<Page>> retired;
+    // Up to a minute and one extra closed GOP. Reuse each group's page
+    // vector when it wraps, including the capacity acquired during warm-up.
+    std::array<Group,61> groups{};
+    size_t head{}, visible{};
+    Group& group(size_t i) { return groups[(head+i)%groups.size()]; }
     size_t pageCount{};
     unsigned generation{};
     Slot next{};
@@ -81,13 +96,13 @@ class History {
     // A sole retired reference means no visible GOP or writer owns it.
     std::shared_ptr<Page> acquire() {
         for (size_t i = retired.size(); i; --i) {
-            auto page = std::move(retired.front());
-            retired.pop_front();
-            if (page.use_count() == 1) {
+            if (retired[i-1].use_count() == 1) {
+                auto page=std::move(retired[i-1]);
+                if (i!=retired.size()) retired[i-1]=std::move(retired.back());
+                retired.pop_back();
                 page->used = 0;
                 return page;
             }
-            retired.push_back(std::move(page));
         }
         if (pageCount == limit) throw std::runtime_error("Replay page budget exhausted");
         auto page = std::make_shared<Page>(pageSize);
@@ -95,13 +110,19 @@ class History {
         return page;
     }
     void retire() {
-        for (auto& page : groups.front().pages) retired.push_back(std::move(page));
-        groups.pop_front();
+        auto& g=group(0);
+        for (auto& page : g.pages) retired.push_back(std::move(page));
+        g.pages.clear();
+        g.bytes=0;
+        g.sealed=false;
+        head=(head+1)%groups.size();
+        --visible;
     }
 public:
     explicit History(size_t size = 65536, size_t cap = pageBudget, size_t margin = reserveBytes)
         : pageSize(size), limit(size ? cap/size : 0), reserve(margin) {
         if (!limit) throw std::invalid_argument("Invalid page budget");
+        retired.reserve(limit);
     }
     size_t liveBytes() const {
         return pageSize * (pageCount-std::count_if(retired.begin(),retired.end(),
@@ -109,7 +130,7 @@ public:
     }
     size_t allocated() const { return pageCount*pageSize; }
     void rearm(unsigned gen) {
-        while (!groups.empty()) retire();
+        while (visible) retire();
         next = 0;
         generation = gen;
     }
@@ -120,9 +141,12 @@ public:
         const bool key = randomAccess(data,n);
         if (key != (slot%fps == 0)) throw std::runtime_error("Unexpected random access cadence");
         const Slot cutoff = slot+1-60*fps;
-        while (groups.size() > 1 && groups[1].first <= cutoff) retire();
-        if (key) groups.push_back(Group{slot,{}});
-        auto& g = groups.back();
+        while (visible > 1 && group(1).first <= cutoff) retire();
+        if (key) {
+            if (visible==groups.size()) throw std::runtime_error("GOP index full");
+            group(visible++).first=slot;
+        }
+        auto& g = group(visible-1);
         try {
             while (n) {
                 if (g.sealed || g.pages.empty() || g.pages.back()->used == pageSize) {
@@ -145,17 +169,18 @@ public:
     }
     bool hasReserve() const { return limit*pageSize-liveBytes() >= reserve; }
     Clip snapshot() {
-        if (groups.empty()) throw std::runtime_error("Empty replay");
+        if (!visible) throw std::runtime_error("Empty replay");
         if (!hasReserve()) throw std::runtime_error("Producer reserve protected");
-        Clip clip{generation,groups.front().first,next-1,0,{}};
+        Clip clip{generation,group(0).first,next-1,0,{}};
         size_t pages = 0;
-        for (const auto& g : groups) pages += g.pages.size();
+        for (size_t i=0;i<visible;++i) pages += group(i).pages.size();
         clip.pages.reserve(pages);
-        for (const auto& g : groups) {
+        for (size_t i=0;i<visible;++i) {
+            const auto& g=group(i);
             clip.bytes += g.bytes;
             clip.pages.insert(clip.pages.end(),g.pages.begin(),g.pages.end());
         }
-        groups.back().sealed = true;
+        group(visible-1).sealed = true;
         return clip;
     }
 };

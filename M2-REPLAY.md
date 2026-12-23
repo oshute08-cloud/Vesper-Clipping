@@ -6,18 +6,18 @@ Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo bui
 
 1. Open **Capture → Game window replay**. The picker lists visible application windows, including non-games. Refresh after launching your game. Choose the intended window by process ID, executable and title.
 2. Select **Start window replay** to capture the whole selected window, including any visible in-window overlays. Keep it visible and at a fixed size. There is no automatic switch to a replacement window or desktop. Other tabs and the Library still show demo content.
-3. After warm-up, press **F8** or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. A session lasts at most two minutes. Use Refresh and select again for another session.
+3. After warm-up, press **F8** or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. Recording continues until stopped, the tray host exits or capture fails. The session has a defensive slot limit of about 207 days. Use Refresh and select again for another session.
 4. Use **Play latest clip** or **Open clip folder**. Published files remain in `runs/window-<session>/replay-<slot>.mp4` after exit. These are local project files in an ignored directory. Move clips you want to keep before cleaning runs.
 
-The selected path checks HWND, PID and process creation time. Titles and picker contents stay out of saved traces. The synthetic benchmark still requires the sibling counter. Never use the picker for a private window. The fixed 1080p120 profile scales to 16:9, so use a 16:9 game window. There is no audio yet. Low frame rates can repeat the last GPU input for up to half a second. A resize, source loss, missed deadline, encoder starvation or exhausted history can end the trial. There is no automatic rearm.
+The selected path checks HWND, PID and process creation time. Titles and picker contents stay out of saved traces. The synthetic benchmark still requires the sibling counter. Never use the picker for a private window. The fixed 1080p120 profile scales to 16:9, so use a 16:9 game window. There is no audio yet. Low frame rates can repeat the last GPU input for up to half a second. A resize, source loss, delay beyond three slots, encoder starvation or exhausted history can end the trial. There is no automatic rearm.
 
-Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers F8. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. Physical F8, live gameplay, sustained low-rate sources and independent tray operation still need manual validation.
+Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers F8. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. The following Siege tests also exercised global F8 with the game in focus.
 
 ## Siege shooting range
 
-On 23 December 2026 the on-device test used the 2560×1440 Rainbow Six window in the stationary aiming lane. The corrected UI executable is `target\release\Vesper-M2-controls.exe`. The older Vesper-M2.exe can still be running separately. The Capture controls popup, separate player window and correct Explorer session folder were all observed. F8 was sent through Computer Use with the game in focus. Only video from the selected window went to the recorder.
+On 23 December 2026 the on-device test used the 2560×1440 Rainbow Six window in the stationary aiming lane. The earlier bounded UI executable was `target\release\Vesper-M2-controls.exe`. The older Vesper-M2.exe can still be running separately. The Capture controls popup, separate player window and correct Explorer session folder were all observed. F8 was sent through Computer Use with the game in focus. Only video from the selected window went to the recorder.
 
-Use `py -3.12 -B lab\window_report.py runs\window-<session> --start 60 --seconds 60` to audit the second minute. Each run produces 7,200 output slots in this interval. The report separates distinct WGC input timestamps from intentional repeats. It checks input eligibility, packet order, encoder completion and the newest eligible frame at each saved endpoint. These counts cannot measure game FPS or prove visual uniqueness.
+For the earlier bounded traces only, use `py -3.12 -B lab\window_report.py runs\window-<session> --start 60 --seconds 60` to audit the second minute. Each run produces 7,200 output slots in this interval. The report separates distinct WGC input timestamps from intentional repeats. It checks input eligibility, packet order, encoder completion and the newest eligible frame at each saved endpoint. These counts cannot measure game FPS or prove visual uniqueness.
 
 The initial session 1797994397295037300 received about 29 WGC frames/s while the game was in the background. Use the foreground portion only for the comparison. The first two full saves took 1.996 and 1.840 seconds. PresentMon denied unprivileged trace access. There is no matched game overhead measurement.
 
@@ -33,11 +33,11 @@ The following measurements use the second minute of each stationary session with
 
 The buffered variant reduced repeats by 50.5% in this comparison. It costs an extra BGRA input texture and increases the age of fresh inputs that would otherwise have been discarded and followed by a repeat. The 8 ms threshold controls when to retain a newer frame for later use. It cannot bound the age of that frame when no newer input arrives. The fresh age target of 8.33 ms at p99 remains open. Check a moving route before generalizing this result.
 
-The final session completed all 14,400 output slots with zero NVENC starvation. The compressed page pool allocated 308,019,200 bytes. F8 published replay-9068.mp4 in 1.817 s, including 0.995 s validation. The 302,584,532-byte file lasted 60.575 s including IDR alignment. FFmpeg decoded all 7,269 frames with strict error handling. The grid and newest eligible endpoint checks passed. This proves the local video path only. Audio, continuous sessions, matched game frame-time costs and remaining M2 fault tests are still open.
+The final session completed all 14,400 output slots with zero NVENC starvation. The compressed page pool allocated 308,019,200 bytes. F8 published replay-9068.mp4 in 1.817 s, including 0.995 s validation. The 302,584,532-byte file lasted 60.575 s including IDR alignment. FFmpeg decoded all 7,269 frames with strict error handling. The grid and newest eligible endpoint checks passed. This proves the local video path only. See the continuous run below for subsequent results.
 
 ## F8 saves
 
-After building, run `py -3.12 -B lab\replay.py --seconds 30 --f8` to register global F8 temporarily for this synthetic session. Press F8 after warm-up. The console reports admission and then file readiness separately. No press means no clip. A conflicting hotkey owner causes a clear startup error. Registration ends when the capture loop exits or after 128 requests.
+After building, run `py -3.12 -B lab\replay.py --seconds 30 --f8` to register global F8 temporarily for this synthetic session. Press F8 after warm-up. The console reports admission and then file readiness separately. No press means no clip. A conflicting hotkey owner causes a clear startup error. Registration ends when the capture loop exits. The receipt ring keeps the latest 128 requests.
 
 The capture thread timestamps WM_HOTKEY dispatch with QPC and reserves one of two native transfers. It targets the first deadline at or after dispatch and waits for that exact encoded slot. Requests during warm-up, after the last deadline, at a duplicate slot or beyond capacity are declined. A separate thread prints the result. The native hotkeys array in replay.json includes the request ID, mark, target slot, decision and internal admission time. This timing excludes keyboard delivery, console output and file writing.
 
@@ -60,7 +60,7 @@ Pass the printed folder to the offline checker with `py -3.12 -B lab\audit_repla
 
 - Each mark is the last included zero-based slot at 120 Hz. A snapshot closes on that encoder completion. The oldest visible group starts at the most recent IDR at or before the desired start. Earlier saves include only available history. Frames cannot cross a generation or missing slot.
 - The native producer checks the expected SPS, PPS and IDR ordering and one-second cadence for this fixed NVENC configuration. Each complete access unit is copied once from locked compressed output into reusable 64 KiB pages. Groups begin on fresh pages. A mark seals the current page. Readers share immutable bytes across wrap and release references as each span leaves the pipe worker.
-- The page pool grows to at most 480,000,000 bytes rounded down to whole pages, leaving 32 MB of the 512 MB budget outside the payload. Admission also protects 32 MB of free or recyclable payload. These conservative limits do not measure total working set. The test tool keeps separate diagnostic traces.
+- The page pool grows to at most 504,000,000 bytes rounded down to whole pages, leaving 8 MB of the 512 MB budget for metadata and staging. Admission protects a 32 MB producer reserve within the pool. These conservative limits do not measure total working set. The test tool keeps separate diagnostic traces.
 - Two outstanding native transfers are allowed. The supervisor feeds FFmpeg in 256 KiB or 1 MiB batches with video stream copy. Only marked ranges go through stdout. The original M1 --nvenc mode still writes native.h264.
 - The writer flushes an adjacent temporary MP4, checks packet extents, H.264 dimensions, duration, keyframe, exact PTS/DTS grid and boundary decodes, then renames without replacement. A failed publish leaves a validated partial available for recovery. A failed mux or validation removes the untrusted partial. A rename alone gives no power-loss guarantee.
 - Ready times in replay.json start when the supervisor reads the clip header. They exclude waiting behind another save and cannot establish end-to-end hotkey latency.
@@ -89,4 +89,36 @@ The longer second save retains the preceding keyframe. An earlier 256 KiB trial 
 
 The native test exercises 64,000 generated packets across four generations with held snapshots, cancellations, page splits, wrap, malformed starts, reserve rejection and exhausted capacity. The M1 7,200-frame fixture round-tripped all 6,203,128 bytes with both page layouts. The 64 KiB layout allocated 7,864,320 bytes and the 256 KiB layout allocated 15,728,640 bytes for this unusually compressible scene.
 
-The next steps are sustained bitrate and allocation measurements, full writer backpressure and fault recovery. The lab fails a run on a gap, scheduled queue overflow or broken pipe. It has whole-operation watchdogs and does not yet resume at a new IDR after a fault. Production acceptance also needs real gameplay overhead measurements. Audio belongs to M3.
+## Continuous desktop validation
+
+The local review executable is `target/release/Vesper-M2-continuous.exe`. Continuous mode omits per-frame CSV traces. It keeps the latest 128 save summaries plus totals in replay.json on clean stop. The status file is replaced atomically and retried if the filesystem is unavailable. A failed clip is drained before the next header is read. The supervisor checks free space and times out stalled mux jobs.
+
+In window-1797995958311057200, the selected Siege window ran for 26,773 slots (223.1 s). Two F8 requests through Computer Use and a button save produced three validated video clips. The recorder stopped from the UI. The session included background time and 1,690 repeated frames. No deadline recovery was needed.
+
+| Slot | Frames | Dispatch to ready |
+| ---: | ---: | ---: |
+| 8293 | 7,214 | 1.839 s |
+| 15833 | 7,314 | 2.462 s |
+| 26307 | 7,228 | 1.452 s |
+
+The foreground clip at slot 15833 was 304,798,792 bytes. A strict FFmpeg decode of the entire 60.95 s file passed. All three packet grids passed. The native process alone held a working set of 390,459,392 bytes and 498 handles at each of 15 samples from 137 to 207 seconds. Its compressed pool allocated 307,953,664 bytes. The longer run preceded the reusable group index change. The final native build passed the synthetic desktop round trip in window-1797996641044519400.
+
+## M2 regression and pressure tests
+
+Run from the checkout after the native build. Replace the fixture path with a 60-second M1 native counter run containing native.h264 and encode.csv. The stress test creates temporary synthetic MP4 files. The isolated Loom crate needs its locked dependencies cached for offline use.
+
+~~~powershell
+$fixture = 'runs/P03-20261223-010230-267974'
+.\target\release\replay_test.exe $fixture
+.\target\release\arena_bench.exe
+py -3.12 -B lab/pipe_stress.py $fixture
+cargo test --manifest-path lab/queue-model/Cargo.toml --target-dir target/queue-model --locked --offline
+~~~
+
+- P24–P27 and P32. All six combinations of 30, 40 and 60 Mbps with 64 and 256 KiB pages retained the required minute and shared overlapping pages. At 40 Mbps, 64 KiB used 2,776,320 slack bytes and had 66.4 µs p99 insert time. The larger pages used 14,572,800 slack bytes and took 172.3 µs at p99. Peak sampled pinned storage was 471,597,056 bytes. Each case measured zero general C++ allocations across 1,200 warm inserts. This excludes the rest of the GPU pipeline, snapshot creation and variable real-game bursts. The native test checks mark boundaries around IDRs and the union of pinned pages against a byte model.
+- P28, P29 and P31. The accelerated 40 Mbps fixture withholds pipe reads through slot 11159. Two requests a quarter second apart were accepted and the third was declined as busy. Live pages grew from 302,776,320 bytes in the control to 317,980,672 with both saves held, falling to 302,841,856 after release. Producer p99 was 86.2 µs for the control, 84.6 µs for 256 KiB batches and 89.2 µs for 1 MiB. Maximum times were 101.9, 123.3 and 137.5 µs respectively. Writer times were 1275/1253 and 1380/1342 ms respectively. These are single runs with an artificial clock. They exclude queue delay and do not measure game hitches. After a simulated 250 ms stall and disk-full failure partway through the first clip, only the second clip was reported ready. No user disk was filled.
+- P33. A fake driver exercises the same completion guard as NVENC across 64 generations with reordered, late and duplicate notifications. Two Loom tests model publication, wrap, failure and shutdown with a three-preemption bound. These checks cannot exhaust all Windows or driver schedules.
+
+## Remaining validation
+
+A broken transport, persistent capture gap or exhausted history still ends recording and requires manual restart. A completely full volume can prevent status updates and final report publication until space returns. The two-transfer limit applies to native leases. A previously transferred clip may still be under validation. Audio and synchronized game-cost trials belong to M3. PresentMon trace access was unavailable without elevation. The optional overlapped writer, alternative queue and compiler comparisons remain open.

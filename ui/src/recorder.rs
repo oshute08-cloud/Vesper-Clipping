@@ -128,7 +128,7 @@ pub(super) struct Recorder {
     #[serde(skip)]
     player: Option<(Instant, std::process::Child)>,
     id: u128,
-    started: u64,
+    worker: u32,
     saved: usize,
     latest: String,
     #[serde(skip)]
@@ -178,16 +178,19 @@ impl Recorder {
                 &target.handle.to_string(),
                 &target.pid.to_string(),
                 &target.born.to_string(),
+                "--owner",
+                &std::env::var("VESPER_TRAY_PID")
+                    .unwrap_or_else(|_| std::process::id().to_string()),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        self.worker = child.id();
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         self.id = id;
-        self.started = (id / 1_000_000_000) as u64;
         self.status = "Starting window replay…".into();
         self.active = true;
         self.armed = false;
@@ -200,15 +203,28 @@ impl Recorder {
         if !self.active || (!stop && !self.armed) {
             return;
         }
-        self.status =
-            if fs::write(self.folder().join(if stop { "stop" } else { "save" }), []).is_err() {
-                "Command failed. Check storage."
-            } else if stop {
-                "Stopping…"
+        let action = if stop { "stop" } else { "save" };
+        let name: Vec<u16> = format!("Local\\Vesper-window-{}-{action}\0", self.id)
+            .encode_utf16()
+            .collect();
+        let sent = unsafe {
+            let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if handle.is_null() {
+                false
             } else {
-                "Save requested…"
+                let ok = SetEvent(handle) != 0;
+                CloseHandle(handle);
+                ok
             }
-            .into();
+        };
+        self.status = if !sent && (!stop || fs::write(self.folder().join("stop"), []).is_err()) {
+            "Command unavailable. Check capture."
+        } else if stop {
+            "Stopping…"
+        } else {
+            "Save requested…"
+        }
+        .into();
     }
     pub fn poll(&mut self) {
         if !self.active {
@@ -222,10 +238,28 @@ impl Recorder {
             self.armed = false;
             self.status = "Stopping…".into();
         }
-        if self.active && (nonce() / 1_000_000_000) as u64 > self.started + 195 {
-            self.active = false;
-            self.armed = false;
-            self.status = "Recorder timed out".into();
+        if self.active && self.worker != 0 {
+            let exited = unsafe {
+                let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, self.worker);
+                if process.is_null() {
+                    std::io::Error::last_os_error().raw_os_error() == Some(87)
+                } else {
+                    let ended = WaitForSingleObject(process, 0) == 0;
+                    CloseHandle(process);
+                    ended
+                }
+            };
+            if exited {
+                if let Ok(log) = fs::read_to_string(folder.join("events")) {
+                    self.apply(&log);
+                }
+                if self.active {
+                    self.active = false;
+                    self.armed = false;
+                    self.chosen = None;
+                    self.status = "Recorder exited unexpectedly".into();
+                }
+            }
         }
     }
     fn apply(&mut self, log: &str) {
@@ -233,9 +267,22 @@ impl Recorder {
         let mut reason = "Capture failed. Check GPU and source.";
         for event in log.lines() {
             match event {
+                s if s.starts_with("live ") => {
+                    let mut parts = s.split_whitespace().skip(1);
+                    count = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if let Some(name) = parts.next().filter(|v| valid_clip(v)) {
+                        self.latest = name.into();
+                    } else {
+                        count = 0;
+                    }
+                }
                 "armed" => {
                     self.armed = true;
                     self.status = "Buffering selected window".into();
+                }
+                "stopping" => {
+                    self.armed = false;
+                    self.status = "Finishing saves…".into();
                 }
                 "hotkey" => reason = "F8 is in use by another app",
                 "source" => reason = "Window changed or unavailable",
@@ -253,16 +300,15 @@ impl Recorder {
                 }
                 "request accepted" => self.status = "Saving replay…".into(),
                 "request busy" => self.status = "Writer busy. Try again.".into(),
+                "save-failed" => self.status = "Save failed. Replay still running.".into(),
+                "low-space" => self.status = "Free up disk space, then save again.".into(),
                 s if s.starts_with("request ") => self.status = "Save declined. Try again.".into(),
                 s if s.starts_with("ready replay-") => {
                     let file = &s[6..];
-                    if file
-                        .strip_prefix("replay-")
-                        .and_then(|s| s.strip_suffix(".mp4"))
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .is_some()
-                    {
-                        count += 1;
+                    if valid_clip(file) {
+                        if !log.starts_with("live ") {
+                            count += 1;
+                        }
                         self.latest = file.into();
                         self.status = format!("Saved {file}");
                     }
@@ -415,7 +461,7 @@ impl Recorder {
         }
         text(ui, x, 135., "Window replay", 26., WHITE);
         text(ui, x, 193., "1080p   /   120 fps   /   NVENC", 19., WHITE);
-        text(ui, x, 232., "60 s history   /   2 min session", 18., MUTED);
+        text(ui, x, 232., "60 s history   /   Until stopped", 18., MUTED);
         text(
             ui,
             x,
@@ -577,6 +623,12 @@ impl Recorder {
             self.controls = false;
         }
     }
+}
+fn valid_clip(file: &str) -> bool {
+    file.strip_prefix("replay-")
+        .and_then(|s| s.strip_suffix(".mp4"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some()
 }
 fn short(label: &str, n: usize) -> String {
     if label.chars().count() > n {

@@ -12,6 +12,7 @@ class SaveKeys {
     };
     std::array<Receipt,128> log{};
     std::atomic<unsigned> used{};
+    std::atomic<unsigned> announced{};
     std::counting_semaphore<129> notice{0};
     std::thread reporter;
     bool registered = false;
@@ -22,9 +23,9 @@ class SaveKeys {
         for (;;) {
             notice.acquire();
             if (i == used.load()) return;
-            const auto& r = log[i++];
+            const auto r = log[i%log.size()];
+            announced.store(++i);
             fprintf(stderr,"F8 #%u %s (slot %lld)\n",i,r.status.data(),r.slot);
-            if (i == log.size()) fprintf(stderr,"F8 session request limit reached\n");
         }
     }
 public:
@@ -46,8 +47,17 @@ public:
         notice.release();
         reporter.join();
     }
+    void request(Pipe& pipe, Slot origin, Slot frequency, Slot count) {
+        const Slot stamp = now();
+        if (used.load()-announced.load() >= log.size()) return;
+        const Slot slot = coveringSlot(stamp-origin,frequency);
+        const auto status = pipe.request(slot,count,stamp,origin,frequency);
+        log[used.load()%log.size()] = {stamp,slot,now(),status};
+        ++used;
+        notice.release();
+    }
     void poll(Pipe& pipe, Slot origin, Slot frequency, Slot count) {
-        if (used.load() == log.size()) return;
+        if (used.load()-announced.load() >= log.size()) return;
         // Long trials exercise wrap and the P28 double save at 90 and 90.25 s.
         const unsigned quarters = count >= 92*fps ? 360 : 6;
         if (test && posted < 2 && now() >= origin + frequency*(quarters+posted)/4) {
@@ -57,22 +67,18 @@ public:
         }
         MSG message{};
         while (PeekMessageW(&message,nullptr,WM_HOTKEY,WM_HOTKEY,PM_REMOVE)) {
-            const Slot stamp = now();
             if (message.wParam != keyId || HIWORD(message.lParam) != VK_F8) continue;
-            const Slot slot = coveringSlot(stamp-origin,frequency);
-            const auto status = pipe.request(slot,count);
-            log[used.load()] = {stamp,slot,now(),status};
-            ++used;
-            notice.release();
-            if (used.load() == log.size()) { release(); break; }
+            request(pipe,origin,frequency,count);
+            if (used.load()-announced.load() >= log.size()) break;
         }
     }
     void report() const {
         printf("\"hotkeys\":[");
-        for (unsigned i=0; i<used.load(); ++i) {
-            const auto& r = log[i];
+        const unsigned first=used.load()>log.size() ? used.load()-static_cast<unsigned>(log.size()) : 0;
+        for (unsigned i=first; i<used.load(); ++i) {
+            const auto& r = log[i%log.size()];
             printf("%s{\"id\":%u,\"qpc\":%lld,\"slot\":%lld,\"ack_qpc\":%lld,\"status\":\"%s\"}",
-                i ? "," : "",i+1,r.stamp,r.slot,r.ack,r.status.data());
+                i!=first ? "," : "",i+1,r.stamp,r.slot,r.ack,r.status.data());
         }
         printf("],");
     }

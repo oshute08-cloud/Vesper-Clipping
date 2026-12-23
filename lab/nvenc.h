@@ -42,6 +42,7 @@ class NvEncoder {
     bool endRegistered = false;
     FILE* stream{};
     replay::Pipe* sink{};
+    bool trace = true;
     bool eos = false;
     const GUID codec = NV_ENC_CODEC_H264_GUID;
     void check(NVENCSTATUS status, const char* op) const {
@@ -138,12 +139,9 @@ class NvEncoder {
             SetEvent(signal.get());
         }
     }
-    bool owns(const Slot& s, unsigned gen, unsigned seq) const {
-        return s.mapped && gen == generation && s.generation == gen && s.sequence == seq;
-    }
     bool reclaim(unsigned gen, unsigned seq, Tick ready) {
         auto& s = ring[seq%count];
-        if (seq != completed || !owns(s,gen,seq)) return false;
+        if (!replay::canReclaim(s,generation,completed,gen,seq)) return false;
         NV_ENC_LOCK_BITSTREAM lock{};
         lock.version = NV_ENC_LOCK_BITSTREAM_VER;
         lock.outputBitstream = s.output;
@@ -152,7 +150,7 @@ class NvEncoder {
         bool valid = lock.outputTimeStamp == static_cast<uint64_t>(s.deadlineSlot) && bytes;
         std::exception_ptr error;
         if (valid && sink) {
-            try { sink->append(gen,s.deadlineSlot,lock.bitstreamBufferPtr,bytes); }
+            try { sink->append(gen,s.deadlineSlot,lock.bitstreamBufferPtr,bytes,ready); }
             catch (...) { error = std::current_exception(); }
         } else if (valid) valid = fwrite(lock.bitstreamBufferPtr,1,bytes,stream) == bytes;
         check(api.nvEncUnlockBitstream(session,s.output),"unlock");
@@ -162,7 +160,7 @@ class NvEncoder {
         ++completed;
         if (error) std::rethrow_exception(error);
         if (!valid) throw std::runtime_error("Output timestamp mismatch or write failed");
-        packets.push_back({gen,seq,seq%count,bytes,s.deadlineSlot,s.beforeMap,
+        if (trace) packets.push_back({gen,seq,seq%count,bytes,s.deadlineSlot,s.beforeMap,
                            s.submit,s.returned,ready,now()});
         return true;
     }
@@ -203,6 +201,7 @@ public:
     void open(ID3D11Device* device, Conversion& gpu, unsigned slots, unsigned level, int seconds,
               unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output = nullptr) {
         sink = output;
+        trace = seconds!=0;
         count = slots;
         if (gpu.rgbInputToEncoder()) format = NV_ENC_BUFFER_FORMAT_ARGB;
         preset = level;
@@ -335,6 +334,7 @@ public:
         flush();
         auto file = std::exchange(stream,nullptr);
         if (file && fclose(file)) throw std::runtime_error("Encoded output flush failed");
+        if (!trace) return;
         FILE* out{};
         if (_wfopen_s(&out,(dir/L"encode.csv").c_str(),L"wx")) throw std::runtime_error("Trace exists");
         fprintf(out,"generation,sequence,index,bytes,slot,map_qpc,submit_qpc,return_qpc,ready_qpc,released_qpc\n");
