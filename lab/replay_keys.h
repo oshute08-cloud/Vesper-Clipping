@@ -6,6 +6,7 @@ namespace replay {
 // The test mode posts only to this thread's queue and never claims the key.
 class SaveKeys {
     static constexpr int keyId = 0x5653;
+    UINT vk = VK_F8;
     struct Receipt {
         Slot stamp, slot, ack;
         std::string_view status;
@@ -29,11 +30,27 @@ class SaveKeys {
         }
     }
 public:
-    explicit SaveKeys(bool simulate) : test(simulate) {
+    explicit SaveKeys(bool simulate, bool desktop) : test(simulate) {
+        UINT mods = 0;
+        wchar_t setting[16]{};
+        if (desktop) {
+            const DWORD length = GetEnvironmentVariableW(L"VESPER_CLIP_KEY",setting,16);
+            if (length) {
+                if (length >= 16) throw std::runtime_error("Invalid shortcut");
+                wchar_t* tail{};
+                const auto code = wcstoul(setting,&tail,10);
+                vk = code & 255;
+                mods = code >> 8;
+                if (*tail || mods > 7 || !((vk >= VK_F1 && vk <= VK_F10) ||
+                    ((mods & (MOD_ALT|MOD_CONTROL)) && ((vk >= 'A' && vk <= 'Z') ||
+                    (vk >= '0' && vk <= '9')))))
+                    throw std::runtime_error("Invalid shortcut");
+            }
+        }
         MSG message{};
         PeekMessageW(&message,nullptr,WM_HOTKEY,WM_HOTKEY,PM_NOREMOVE);
-        if (!test && !RegisterHotKey(nullptr,keyId,MOD_NOREPEAT,VK_F8))
-            throw std::runtime_error("F8 unavailable. Close the other hotkey owner or use scheduled marks.");
+        if (!test && !RegisterHotKey(nullptr,keyId,MOD_NOREPEAT|mods,vk))
+            throw std::runtime_error("Shortcut unavailable");
         registered = !test;
         try { reporter = std::thread([this]{ announce(); }); }
         catch (...) { release(); throw; }
@@ -67,7 +84,7 @@ public:
         }
         MSG message{};
         while (PeekMessageW(&message,nullptr,WM_HOTKEY,WM_HOTKEY,PM_REMOVE)) {
-            if (message.wParam != keyId || HIWORD(message.lParam) != VK_F8) continue;
+            if (message.wParam != keyId || HIWORD(message.lParam) != vk) continue;
             request(pipe,origin,frequency,count);
             if (used.load()-announced.load() >= log.size()) break;
         }

@@ -68,7 +68,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 event('stopping')
             elif msg.startswith('F8 #'):
                 event('request ' + msg.split()[2])
-            elif msg.startswith('F8 unavailable'):
+            elif msg.startswith(('F8 unavailable', 'Shortcut unavailable')):
                 event('hotkey')
             elif msg in ('Source resized', 'Window identity lost', 'Selected window unavailable',
                          'Selected process changed', 'Selected window too small'):

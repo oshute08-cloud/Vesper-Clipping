@@ -2,16 +2,20 @@
 
 ## Desktop preview
 
+The latest local review build is `target/release/Vesper-M2-shortcuts.exe`. Open **Settings → Clip shortcut → Change** or use the shortcut button in **Game window replay** before starting capture. Press F1–F10 or combine Ctrl or Alt with a letter or digit. Shift can be added. Esc cancels, and Reset restores F8. Windows checks availability when assigning and again when starting capture. The preference lives in `%LOCALAPPDATA%/Vesper/clip-key.txt`. Stop capture before rebinding.
+
+The source title stays blank until the selected window is armed. The UI checks the original window handle, PID and process creation time before displaying its current title. There is no automatic selection of an unrelated foreground window. Only the numeric identity is retained for tray restore.
+
 Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo build --release --workspace --target-dir target/m2-verify`. Launch `target\m2-verify\release\Vesper.exe`. This development build needs the checkout at build time and runtime, the local Python 3.12 installation under LocalAppData, the pinned FFmpeg tools and an NVENC GPU. Leave the native executables in target/release.
 
 1. Open **Capture → Game window replay**. The picker lists visible application windows, including non-games. Refresh after launching your game. Choose the intended window by process ID, executable and title.
 2. Select **Start window replay** to capture the whole selected window, including any visible in-window overlays. Keep it visible and at a fixed size. There is no automatic switch to a replacement window or desktop. Other tabs and the Library still show demo content.
-3. After warm-up, press **F8** or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. Recording continues until stopped, the tray host exits or capture fails. The session has a defensive slot limit of about 207 days. Use Refresh and select again for another session.
+3. After warm-up, press your **clip shortcut** (default **F8**) or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. Recording continues until stopped, the tray host exits or capture fails. The session has a defensive slot limit of about 207 days. Use Refresh and select again for another session.
 4. Use **Play latest clip** or **Open clip folder**. Published files remain in `runs/window-<session>/replay-<slot>.mp4` after exit. These are local project files in an ignored directory. Move clips you want to keep before cleaning runs.
 
 The selected path checks HWND, PID and process creation time. Titles and picker contents stay out of saved traces. The synthetic benchmark still requires the sibling counter. Never use the picker for a private window. The fixed 1080p120 profile scales to 16:9, so use a 16:9 game window. There is no audio yet. Low frame rates can repeat the last GPU input for up to half a second. A resize, source loss, delay beyond three slots, encoder starvation or exhausted history can end the trial. There is no automatic rearm.
 
-Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers F8. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. The following Siege tests also exercised global F8 with the game in focus.
+Run `cargo test -p vesper-ui selected_counter_roundtrip -- --ignored --nocapture` on the development desktop to exercise the selector with the synthetic window. This temporarily registers Ctrl+Shift+F9 and verifies that Windows releases it at stop. Run `cargo test -p vesper-ui editor_cancels -- --ignored` on a Windows desktop with Ctrl+Shift+F7 available to test rebinding and preferences in a temporary file. The test checks stale identity rejection, drives the actual egui controls, serializes and restores the tray session, saves and stops. Run window-1797989728018773600 saved 196 frames with zero grid errors and a 305.68 ms dispatch-to-ready interval. The following Siege tests also exercised global F8 with the game in focus.
 
 ## Siege shooting range
 
@@ -91,7 +95,7 @@ The native test exercises 64,000 generated packets across four generations with 
 
 ## Continuous desktop validation
 
-The local review executable is `target/release/Vesper-M2-continuous.exe`. Continuous mode omits per-frame CSV traces. It keeps the latest 128 save summaries plus totals in replay.json on clean stop. The status file is replaced atomically and retried if the filesystem is unavailable. A failed clip is drained before the next header is read. The supervisor checks free space and times out stalled mux jobs.
+The initial continuous run used `target/release/Vesper-M2-continuous.exe`. Continuous mode omits per-frame CSV traces. It keeps the latest 128 save summaries plus totals in replay.json on clean stop. The status file is replaced atomically and retried if the filesystem is unavailable. A failed clip is drained before the next header is read. The supervisor checks free space and times out stalled mux jobs.
 
 In window-1797995958311057200, the selected Siege window ran for 26,773 slots (223.1 s). Two F8 requests through Computer Use and a button save produced three validated video clips. The recorder stopped from the UI. The session included background time and 1,690 repeated frames. No deadline recovery was needed.
 

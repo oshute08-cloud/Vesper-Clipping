@@ -2,6 +2,7 @@
 mod chrome;
 mod density;
 mod glass;
+mod hotkey;
 #[cfg(test)]
 mod hover_tests;
 mod icons;
@@ -102,7 +103,7 @@ fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
         .animate_bool_with_time_and_easing(id, on, duration, emath::easing::quadratic_in_out)
 }
 fn button(ui: &mut Ui, r: Rect, s: impl Into<String>, lit: bool) -> bool {
-    draw_button(ui, r, s.into(), lit, false)
+    draw_button(ui, r, s.into(), lit, None)
 }
 
 fn replay_switch(ui: &Ui, r: Rect, on: bool) -> bool {
@@ -138,7 +139,8 @@ fn replay_switch(ui: &Ui, r: Rect, on: bool) -> bool {
     }
     response.clicked()
 }
-fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) -> bool {
+fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, shortcut: Option<String>) -> bool {
+    let primary = shortcut.is_some();
     let response = interaction(ui, r, &label);
     let active = tween(ui, response.id.with("on"), lit);
     let hover = tween(ui, response.id.with("hover"), response.hovered());
@@ -174,9 +176,13 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) ->
             StrokeKind::Outside,
         );
     }
-    if primary {
+    if let Some(shortcut) = shortcut {
         let ink = Color32::from_gray(22);
-        let key = Rect::from_center_size(r.right_center() - vec2(42., 0.), vec2(44., 29.));
+        let width = (shortcut.len() as f32 * 8.5 + 16.).max(44.);
+        let key = Rect::from_center_size(
+            r.right_center() - vec2(20. + width / 2., 0.),
+            vec2(width, 29.),
+        );
         p.rect(
             key,
             8,
@@ -187,8 +193,8 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, primary: bool) ->
         p.text(
             key.center(),
             Align2::CENTER_CENTER,
-            "F8",
-            FontId::proportional(16.),
+            shortcut,
+            FontId::proportional(15.),
             ink,
         );
         let center = r.left_center() + vec2(32., 0.);
@@ -429,20 +435,43 @@ impl App {
         };
     }
     fn source(&mut self) {
-        let next = match self.demo.source {
-            Source::Siege => Source::Lost,
-            Source::Lost => Source::Waiting,
-            Source::Waiting => Source::Siege,
-        };
-        self.demo
-            .target(next, self.demo.enabled, self.start.elapsed());
-        self.notice.clear();
+        self.go(2);
+        #[cfg(windows)]
+        {
+            self.recorder.open = true;
+            if !self.recorder.active {
+                self.recorder.refresh();
+            }
+        }
     }
-    fn name(&self) -> &'static str {
-        match self.demo.source {
-            Source::Siege => "Rainbow Six Siege",
-            Source::Lost => "Source lost",
-            Source::Waiting => "Select Siege",
+    fn shortcut(&self) -> hotkey::Hotkey {
+        #[cfg(windows)]
+        {
+            self.recorder.hotkey
+        }
+        #[cfg(not(windows))]
+        {
+            hotkey::Hotkey::default()
+        }
+    }
+    fn binding(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.recorder.editor.open
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn name(&self) -> String {
+        #[cfg(windows)]
+        {
+            recorder::short(self.recorder.title(), 22)
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
         }
     }
     fn toggle(&mut self) {
@@ -585,7 +614,7 @@ impl App {
         let state = if !self.demo.enabled {
             "Replay off"
         } else if self.demo.source != Source::Siege {
-            self.name()
+            "Waiting for game"
         } else if seconds < u64::from(self.demo.profile.seconds) {
             "Warming up"
         } else {
@@ -621,7 +650,7 @@ impl App {
         if button(
             ui,
             rect(1160. + dx, 812. + dy, 210., 40.),
-            "F8     Save demo clip",
+            format!("{}   Save demo", self.shortcut().label()),
             false,
         ) {
             self.save()
@@ -645,7 +674,7 @@ impl App {
                 ui,
                 55.,
                 511. + growth,
-                format!("Rainbow Six Siege    ·    {}", clock(latest.seconds)),
+                format!("Demo clip    ·    {}", clock(latest.seconds)),
                 18.,
                 MUTED,
             );
@@ -716,7 +745,7 @@ impl App {
                 )
             },
             true,
-            true,
+            Some(self.shortcut().label()),
         ) {
             self.save()
         }
@@ -855,7 +884,7 @@ impl App {
                 ui,
                 30.,
                 224.,
-                "No clips match. Clear filters or press F8.",
+                "No clips match. Clear filters or save a clip.",
                 22.,
                 MUTED,
             );
@@ -892,9 +921,7 @@ impl App {
         let (dx, dy) = extra(ui);
         panel(ui, rect(24., 86., 872. + dx, 495. + dy));
         text(ui, 50., 123., format!("{output:?} preview"), 25., WHITE);
-        if button(ui, rect(632. + dx, 102., 239., 42.), self.name(), false) {
-            self.source()
-        }
+        right(ui, 868. + dx, 123., self.name(), 20., WHITE);
         let r = rect(38., 157., 844. + dx, 409. + dy);
         media_slot(ui, r);
         if self.demo.source == Source::Siege {
@@ -1065,9 +1092,9 @@ impl App {
             944. + dx,
             594. + dy * 0.78,
             if self.demo.profile.payload_bytes() > 512_000_000 {
-                "Exceeds proposed 512 MB cap"
+                "Exceeds proposed 512 MB cap".to_owned()
             } else {
-                "F8     Save available history"
+                format!("{}     Save available history", self.shortcut().label())
             },
             18.,
             MUTED,
@@ -1084,8 +1111,7 @@ impl App {
             "Game window replay",
             false,
         ) {
-            self.recorder.open = true;
-            self.recorder.refresh();
+            self.source();
         }
         if row(
             ui,
@@ -1157,7 +1183,7 @@ impl App {
                 ui,
                 944. + dx,
                 199.,
-                "Save a clip with F8 to start editing.",
+                "Save a clip to start editing.",
                 19.,
                 MUTED,
             );
@@ -1257,12 +1283,12 @@ impl App {
     fn preferences(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         panel(ui, rect(24., 86., 1352. + dx, 694. + dy));
-        text(ui, 62., 141., "Demo settings", 29., WHITE);
+        text(ui, 62., 141., "Settings", 29., WHITE);
         text(
             ui,
             62.,
             186.,
-            "UI scale is saved on this PC. Recording and device controls are simulated.",
+            "Clip shortcut and UI scale are saved on this PC. Device controls are simulated.",
             20.,
             MUTED,
         );
@@ -1351,7 +1377,7 @@ impl App {
         );
         for (j, (key, action)) in [
             ("Ctrl + 1–5", "Change tab"),
-            ("F8", "Save demo clip"),
+            ("", "Save clip"),
             ("Esc", "Discard draft or close settings"),
             ("Tab", "Move keyboard focus"),
             ("Space", "Activate focused button"),
@@ -1362,6 +1388,33 @@ impl App {
         {
             let x = 680. + dx * 0.5;
             let y = 265. + j as f32 * 54.;
+            #[cfg(windows)]
+            if j == 1 {
+                if self.recorder.active {
+                    text(
+                        ui,
+                        x,
+                        y,
+                        format!(
+                            "{}    ·    Stop recording to change clip shortcut",
+                            self.shortcut().label()
+                        ),
+                        17.,
+                        MUTED,
+                    );
+                } else if button(
+                    ui,
+                    rect(x, y - 21., 430., 42.),
+                    format!(
+                        "Clip shortcut     {}     ·     Change",
+                        self.shortcut().label()
+                    ),
+                    false,
+                ) {
+                    self.recorder.editor.begin()
+                }
+                continue;
+            }
             let keycap = rect(x, y - 16., 98., 32.);
             ui.painter().rect(
                 keycap,
@@ -1651,6 +1704,7 @@ impl eframe::App for App {
             }
         }
         if self.review.is_none()
+            && !self.binding()
             && !self.confirm_stop
             && ctx.input(|i| {
                 i.events.iter().any(|e| {
@@ -1717,30 +1771,24 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.last = now;
-        if !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !self.binding() && !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.draft = None;
             self.settings = false;
             self.notice.clear();
         }
-        if !self.confirm_stop
+        if !self.binding()
+            && !self.confirm_stop
             && !self.window_active()
             && ctx.input(|i| {
                 i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        Event::Key {
-                            key: Key::F8,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        }
-                    )
+                    matches!(e, Event::Key { key, modifiers, pressed: true, repeat: false, .. }
+                        if hotkey::Hotkey::parse(*key, *modifiers) == Some(self.shortcut()))
                 })
             })
         {
             self.save()
         }
-        if self.draft.is_none() && !self.confirm_stop {
+        if !self.binding() && self.draft.is_none() && !self.confirm_stop {
             for (j, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
                 .into_iter()
                 .enumerate()
@@ -1830,6 +1878,10 @@ impl App {
             self.stop_dialog(ctx);
         }
         #[cfg(windows)]
+        if self.recorder.editor.open && !self.confirm_stop {
+            self.recorder.editor.show(ctx, &mut self.recorder.hotkey);
+        }
+        #[cfg(windows)]
         if self.recorder.controls && !self.confirm_stop {
             self.recorder.dialog(ctx);
         }
@@ -1866,6 +1918,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut app = app.restore(&session.data, session.started.elapsed())?;
                 if session.data.is_empty() && !session.measure {
                     app.ui_scale = density::Scale::load();
+                    app.recorder.hotkey = hotkey::Hotkey::load();
                 }
                 app.draws = session.measure.then_some(0);
                 return Ok(Box::new(app));

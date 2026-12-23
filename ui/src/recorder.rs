@@ -18,6 +18,7 @@ struct Window {
     pid: u32,
     born: u64,
     label: String,
+    title: String,
 }
 
 fn identify(hwnd: HWND) -> Option<Window> {
@@ -81,6 +82,7 @@ fn identify(hwnd: HWND) -> Option<Window> {
             pid,
             born,
             label,
+            title: title.replace(['\n', '\r'], " "),
         })
     }
 }
@@ -117,6 +119,10 @@ fn nonce() -> u128 {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Recorder {
+    pub hotkey: hotkey::Hotkey,
+    #[serde(skip)]
+    pub editor: hotkey::Editor,
+    identity: Option<(usize, u32, u64)>,
     pub open: bool,
     pub active: bool,
     pub armed: bool,
@@ -142,6 +148,13 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    pub fn title(&self) -> &str {
+        if self.active && self.armed {
+            self.chosen.as_ref().map_or("", |w| w.title.trim())
+        } else {
+            ""
+        }
+    }
     fn folder(&self) -> PathBuf {
         root().join("runs").join(format!("window-{}", self.id))
     }
@@ -169,6 +182,7 @@ impl Recorder {
         fs::create_dir_all(base.join("runs"))?;
         fs::create_dir(base.join("runs").join(&name))?;
         let mut child = Command::new(python)
+            .env("VESPER_CLIP_KEY", self.hotkey.0.to_string())
             .current_dir(&base)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -186,6 +200,7 @@ impl Recorder {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        self.identity = Some((target.handle, target.pid, target.born));
         self.worker = child.id();
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -230,6 +245,9 @@ impl Recorder {
         if !self.active {
             return;
         }
+        if let Some((hwnd, pid, born)) = self.identity {
+            self.chosen = identify(hwnd as HWND).filter(|w| w.pid == pid && w.born == born);
+        }
         let folder = self.folder();
         if let Ok(log) = fs::read_to_string(folder.join("events")) {
             self.apply(&log);
@@ -264,6 +282,7 @@ impl Recorder {
     }
     fn apply(&mut self, log: &str) {
         let mut count = 0;
+        let conflict = format!("{} unavailable. Change clip shortcut.", self.hotkey.label());
         let mut reason = "Capture failed. Check GPU and source.";
         for event in log.lines() {
             match event {
@@ -284,7 +303,7 @@ impl Recorder {
                     self.armed = false;
                     self.status = "Finishing saves…".into();
                 }
-                "hotkey" => reason = "F8 is in use by another app",
+                "hotkey" => reason = &conflict,
                 "source" => reason = "Window changed or unavailable",
                 "gap" => reason = "Capture interrupted. Check frame rate.",
                 "ended" | "failed" => {
@@ -357,7 +376,21 @@ impl Recorder {
         let x = 944. + dx;
         panel(ui, rect(24., 86., 872. + dx, 694. + dy));
         panel(ui, rect(916. + dx, 86., 460., 694. + dy));
-        text(ui, 54., 134., "Game window", 29., WHITE);
+        text(
+            ui,
+            54.,
+            134.,
+            if self.active {
+                "Capture preview"
+            } else {
+                "Game window"
+            },
+            29.,
+            WHITE,
+        );
+        if self.active {
+            right(ui, 860. + dx, 134., short(self.title(), 32), 21., WHITE);
+        }
         text(
             ui,
             54.,
@@ -399,7 +432,7 @@ impl Recorder {
                     selected,
                 ) {
                     self.chosen = Some(w.clone());
-                    self.status = short(&w.label, 29);
+                    self.status = "Window selected".into();
                 }
             }
             if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
@@ -417,9 +450,11 @@ impl Recorder {
                 ui,
                 54.,
                 270.,
-                self.chosen
-                    .as_ref()
-                    .map_or("Selected window".into(), |w| short(&w.label, 34)),
+                if self.armed {
+                    "Replay buffer active"
+                } else {
+                    ""
+                },
                 25.,
                 WHITE,
             );
@@ -427,7 +462,10 @@ impl Recorder {
                 ui,
                 54.,
                 348.,
-                "F8 saves up to the last minute, plus the preceding keyframe.",
+                format!(
+                    "{} saves the last minute plus keyframe alignment.",
+                    self.hotkey.label()
+                ),
                 20.,
                 MUTED,
             );
@@ -450,10 +488,10 @@ impl Recorder {
             if self.armed
                 && draw_button(
                     ui,
-                    rect(54., 525., 275., 60.),
+                    rect(54., 525., 385., 60.),
                     "Save replay".into(),
                     false,
-                    true,
+                    Some(self.hotkey.label()),
                 )
             {
                 self.command(false);
@@ -510,6 +548,16 @@ impl Recorder {
             if let Some((_, feedback)) = &self.feedback {
                 text(ui, x, 671., feedback, 16., MUTED);
             }
+        }
+        if !self.active
+            && button(
+                ui,
+                rect(x, 291., 402., 34.),
+                format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
+                false,
+            )
+        {
+            self.editor.begin();
         }
         if !self.active
             && button(
@@ -599,7 +647,7 @@ impl Recorder {
                     )
                     .clicked()
                 };
-                if self.armed && action(ui, "Save replay    F8") {
+                if self.armed && action(ui, &format!("Save replay    {}", self.hotkey.label())) {
                     self.command(false);
                     self.controls = false;
                 }
@@ -630,7 +678,7 @@ fn valid_clip(file: &str) -> bool {
         .and_then(|s| s.parse::<u32>().ok())
         .is_some()
 }
-fn short(label: &str, n: usize) -> String {
+pub(super) fn short(label: &str, n: usize) -> String {
     if label.chars().count() > n {
         format!("{}…", label.chars().take(n - 1).collect::<String>())
     } else {
@@ -655,8 +703,11 @@ mod tests {
             pid: 1,
             born: 1,
             label: "private title".into(),
+            title: "private title".into(),
         });
+        assert!(recorder.title().is_empty());
         recorder.apply("armed\nrequest accepted\nready replay-130.mp4\n");
+        assert_eq!(recorder.title(), "private title");
         let bytes = serde_json::to_string(&recorder).unwrap();
         assert!(!bytes.contains("private title"));
         let mut view: Recorder = serde_json::from_str(&bytes).unwrap();
@@ -678,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires Windows desktop, NVENC, native lab binaries and temporarily available F8"]
+    #[ignore = "Requires Windows desktop, NVENC, native lab binaries and available Ctrl+Shift+F9"]
     fn selected_counter_roundtrip() {
         let trace = root().join("runs").join(format!("counter-{}.csv", nonce()));
         let mut counter = Command::new(root().join("target/release/counter.exe"))
@@ -735,6 +786,10 @@ mod tests {
         click(&mut app, 250., 247.);
         assert_eq!(app.recorder.chosen.as_ref().unwrap().pid, counter.id());
         assert!(!app.recorder.active);
+        assert!(app.name().is_empty());
+        let shortcut = hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap();
+        assert!(shortcut.available());
+        app.recorder.hotkey = shortcut;
         click(&mut app, 1100., 407.);
         assert!(app.recorder.active);
         println!("Session {:?}", app.recorder.folder());
@@ -744,8 +799,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             app.recorder.poll();
             if app.recorder.armed && !requested && start.elapsed() > Duration::from_secs(3) {
+                assert!(!shortcut.available());
+                assert!(!app.name().is_empty());
+                let title = app.name();
                 let snapshot = serde_json::to_vec(&app).unwrap();
                 app = App::new(&ctx).restore(&snapshot, start.elapsed()).unwrap();
+                app.recorder.poll();
+                assert_eq!(title, app.name());
+                assert_eq!(app.shortcut(), shortcut);
                 click(&mut app, 172., 552.);
                 requested = true;
             }
@@ -772,6 +833,8 @@ mod tests {
         let recorder = &mut app.recorder;
         recorder.command(true);
         assert_eq!(recorder.status, "Session ended");
+        assert!(recorder.title().is_empty());
+        assert!(shortcut.available());
         assert_eq!(recorder.saved, 1);
         assert!(recorder.folder().join(&recorder.latest).is_file());
         assert!(counter.wait().unwrap().success());

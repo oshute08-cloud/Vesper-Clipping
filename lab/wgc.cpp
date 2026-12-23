@@ -191,7 +191,7 @@ int wmain(int argc, wchar_t** argv) try {
     verify(window, pid, selected);
     std::unique_ptr<replay::SaveKeys> keys;
     if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
-        keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0);
+        keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0,continuous);
     session.StartCapture();
     const Tick start = now();
     Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
