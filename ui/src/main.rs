@@ -560,7 +560,7 @@ impl App {
                 ui,
                 530. + dx * 0.5,
                 833. + dy,
-                &self.recorder.status,
+                self.recorder.message(),
                 17.,
                 MUTED,
             );
@@ -572,7 +572,12 @@ impl App {
                     false,
                 )
             {
-                self.go(2);
+                if self.tab == 2 && self.recorder.open && !self.settings {
+                    self.recorder.controls = true;
+                } else {
+                    self.recorder.open = true;
+                    self.go(2);
+                }
             }
             return;
         }
@@ -1823,6 +1828,10 @@ impl App {
             });
         if self.confirm_stop {
             self.stop_dialog(ctx);
+        }
+        #[cfg(windows)]
+        if self.recorder.controls && !self.confirm_stop {
+            self.recorder.dialog(ctx);
         }
     }
 }

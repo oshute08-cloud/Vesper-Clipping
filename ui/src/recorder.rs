@@ -121,6 +121,12 @@ pub(super) struct Recorder {
     pub active: bool,
     pub armed: bool,
     pub status: String,
+    #[serde(skip)]
+    pub controls: bool,
+    #[serde(skip)]
+    feedback: Option<(Instant, String)>,
+    #[serde(skip)]
+    player: Option<(Instant, std::process::Child)>,
     id: u128,
     started: u64,
     saved: usize,
@@ -267,6 +273,28 @@ impl Recorder {
         self.saved = count;
     }
     pub fn tick(&mut self, ctx: &Context) {
+        if let Some((started, child)) = &mut self.player {
+            match child.try_wait() {
+                Ok(None) if started.elapsed() < Duration::from_secs(5) => {
+                    ctx.request_repaint_after(Duration::from_millis(250))
+                }
+                Ok(Some(status)) if !status.success() => {
+                    self.feedback = Some((
+                        Instant::now(),
+                        "Playback failed. Open the clip folder.".into(),
+                    ));
+                    self.player = None;
+                }
+                _ => self.player = None,
+            }
+        }
+        if let Some((when, _)) = &self.feedback {
+            if when.elapsed() > Duration::from_secs(5) {
+                self.feedback = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
         if self.active {
             if self
                 .last_read
@@ -433,6 +461,9 @@ impl Recorder {
             if button(ui, rect(x, 599., 402., 45.), "Open clip folder", false) {
                 self.open_file(false);
             }
+            if let Some((_, feedback)) = &self.feedback {
+                text(ui, x, 671., feedback, 16., MUTED);
+            }
         }
         if !self.active
             && button(
@@ -445,13 +476,105 @@ impl Recorder {
             self.open = false;
         }
     }
+    pub fn message(&self) -> &str {
+        self.feedback.as_ref().map_or(&self.status, |(_, s)| s)
+    }
     fn open_file(&mut self, play: bool) {
-        let mut path = self.folder();
-        if play {
-            path.push(&self.latest);
-        }
-        if !path.exists() || Command::new("explorer.exe").arg(path).spawn().is_err() {
-            self.status = "Could not open saved clips".into();
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let folder = self.folder();
+        let clip = folder.join(&self.latest);
+        let message = if !folder.is_dir() {
+            "Clip folder is missing".into()
+        } else if play && !clip.is_file() {
+            "Saved clip is missing".into()
+        } else if play {
+            match Command::new(root().join(".tools/ffplay.exe"))
+                .args([
+                    "-autoexit",
+                    "-window_title",
+                    "Vesper replay",
+                    "-x",
+                    "1152",
+                    "-y",
+                    "648",
+                ])
+                .arg(&clip)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    self.player = Some((Instant::now(), child));
+                    format!("Opening {}", self.latest)
+                }
+                Err(e) => format!("Player unavailable ({})", e.raw_os_error().unwrap_or(0)),
+            }
+        } else {
+            let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    windows_sys::w!("open"),
+                    wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            } as isize;
+            if result <= 32 {
+                format!("Folder open failed ({result})")
+            } else {
+                "Opened clip folder".into()
+            }
+        };
+        self.feedback = Some((Instant::now(), message));
+    }
+    pub fn dialog(&mut self, ctx: &Context) {
+        let dialog = Modal::new(Id::new("window-controls"))
+            .frame(
+                Frame::popup(&ctx.style())
+                    .corner_radius(18)
+                    .inner_margin(24)
+                    .fill(Color32::from_gray(25)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(360.);
+                ui.heading("Capture controls");
+                ui.add_space(8.);
+                ui.label(self.message());
+                ui.add_space(12.);
+                let action = |ui: &mut Ui, label: &str| {
+                    ui.add_sized(
+                        [360., 40.],
+                        Button::new(RichText::new(label).size(16.)).corner_radius(15),
+                    )
+                    .clicked()
+                };
+                if self.armed && action(ui, "Save replay    F8") {
+                    self.command(false);
+                    self.controls = false;
+                }
+                if self.saved > 0 {
+                    if action(ui, "Play latest clip") {
+                        self.open_file(true);
+                    }
+                    if action(ui, "Open clip folder") {
+                        self.open_file(false);
+                    }
+                }
+                if self.active && action(ui, "Stop capture") {
+                    self.command(true);
+                    self.controls = false;
+                }
+                if action(ui, "Close") {
+                    self.controls = false;
+                }
+            });
+        if dialog.should_close() {
+            self.controls = false;
         }
     }
 }
@@ -575,6 +698,22 @@ mod tests {
                 requested = true;
             }
             if app.recorder.saved > 0 && app.recorder.armed {
+                click(&mut app, 1250., 833.);
+                assert!(app.recorder.controls);
+                app.recorder.controls = false;
+                click(&mut app, 1100., 562.);
+                let (_, mut player) = app.recorder.player.take().expect("Play latest clip");
+                let limit = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(exit) = player.try_wait().unwrap() {
+                        assert!(exit.success());
+                        break;
+                    }
+                    assert!(Instant::now() < limit);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                click(&mut app, 1100., 620.);
+                assert_eq!(app.recorder.message(), "Opened clip folder");
                 click(&mut app, 1100., 407.);
             }
         }
