@@ -62,6 +62,40 @@ fn auto_compacts_only_large_maximized_or_fullscreen_views() {
 }
 
 #[test]
+fn half_scale_uses_the_available_width_and_keeps_native_window_controls() {
+    for dpi in [1., 1.25, 1.5] {
+        let ctx = Context::default();
+        let mut density = density::Density::default();
+        let physical = vec2(960., 622.) * dpi;
+        for step in 0..6 {
+            let mut input = RawInput {
+                time: Some(step as f64 / 20.),
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    physical / (ctx.zoom_factor() * dpi),
+                )),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            viewport.native_pixels_per_point = Some(dpi);
+            viewport.fullscreen = Some(false);
+            let _ = ctx.run(input, |ctx| {
+                let factor = Scale::Percent50.factor(ctx);
+                density.fit(ctx, factor);
+                if step == 5 {
+                    let area = ctx.input(chrome::content);
+                    let (size, scale) = density::canvas(area.size(), factor);
+                    assert!(density.ready());
+                    assert!((area.top() * ctx.pixels_per_point() - 32. * dpi).abs() < 0.01);
+                    assert!((size.x - 2800.).abs() < 0.01);
+                    assert!((scale - 1.).abs() < 0.001);
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn fullscreen_scale_changes_hit_targets_and_survives_restore() {
     let ctx = Context::default();
     let mut app = App::new(&ctx);
@@ -69,8 +103,8 @@ fn fullscreen_scale_changes_hit_targets_and_survives_restore() {
     app.settings = true;
     render(&mut app, &ctx, vec![]);
     assert_eq!(app.ui_scale.factor(&ctx), 0.9);
-    for i in [1, 2, 3, 0] {
-        click(&mut app, &ctx, pos2(258. + i as f32 * 85., 508.));
+    for i in (1..Scale::OPTIONS.len()).chain([0]) {
+        click(&mut app, &ctx, pos2(247. + i as f32 * 62., 508.));
         let chosen = Scale::OPTIONS[i].0;
         assert_eq!(app.ui_scale, chosen);
         let snapshot = serde_json::to_vec(&app).unwrap();

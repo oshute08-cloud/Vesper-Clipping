@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod chrome;
 mod density;
 mod glass;
 #[cfg(test)]
@@ -318,6 +319,15 @@ impl App {
         });
         let mut demo = Demo::default();
         demo.target(Source::Siege, true, Duration::ZERO);
+        let mut ui_scale = density::Scale::Auto;
+        if review.is_some()
+            && let Ok(requested) = std::env::var("VESPER_REVIEW_UI_SCALE")
+            && let Some((choice, _)) = density::Scale::OPTIONS
+                .iter()
+                .find(|(_, label)| *label == requested)
+        {
+            ui_scale = *choice;
+        }
         if review.is_some() && std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_none() {
             // Exercise rasterisation at different pixel densities without
             // touching Windows display settings or the interactive demo.
@@ -326,13 +336,15 @@ impl App {
                 Ok("150") => 1.5,
                 _ => 1.,
             };
-            ctx.set_zoom_factor(scale / ctx.native_pixels_per_point().unwrap_or(1.));
+            ctx.set_zoom_factor(
+                scale * ui_scale.factor(ctx) / ctx.native_pixels_per_point().unwrap_or(1.),
+            );
         }
         Self {
             demo,
             motion: motion::Motion::default(),
             density: density::Density::default(),
-            ui_scale: density::Scale::Auto,
+            ui_scale,
             tab: 0,
             selected: 0,
             draft: None,
@@ -542,7 +554,7 @@ impl App {
     }
     fn home(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
-        let growth = dy * 0.65;
+        let growth = dy - (dy * 0.35).min(90.);
         let r = rect(24., 86., 872. + dx, 460. + growth);
         media_slot(ui, r);
         if let Some(latest) = self.demo.clips.first() {
@@ -770,7 +782,7 @@ impl App {
             );
         }
         let columns = ((1368. + dx) / 400.).floor() as usize;
-        let rows = if dy >= 80. { 3 } else { 2 };
+        let rows = ((616. + dy) / 230.).floor() as usize;
         let capacity = columns * rows;
         let step = (1368. + dx) / columns as f32;
         let height = (616. + dy) / rows as f32;
@@ -1194,9 +1206,11 @@ impl App {
             self.toggle()
         }
         text(ui, 63., 508., "UI scale", 18., MUTED);
-        surface(ui, rect(211., 484., 350., 48.), 24, Surface::Well);
+        let segment = 62.;
+        let width = segment * density::Scale::OPTIONS.len() as f32;
+        surface(ui, rect(211., 484., width + 10., 48.), 24, Surface::Well);
         for (index, (choice, label)) in density::Scale::OPTIONS.into_iter().enumerate() {
-            let bounds = rect(216. + index as f32 * 85., 489., 85., 38.);
+            let bounds = rect(216. + index as f32 * segment, 489., segment, 38.);
             let hit = interaction(ui, bounds, label);
             let selected = self.ui_scale == choice;
             if selected {
@@ -1636,7 +1650,7 @@ impl App {
             .frame(Frame::NONE.fill(Color32::from_gray(8)))
             .show(ctx, |ui| {
                 glass::background(ui);
-                let screen = ui.max_rect();
+                let screen = ctx.input(chrome::content);
                 let (size, scale) = density::canvas(screen.size(), self.ui_scale.factor(ctx));
                 let offset = screen.center().to_vec2() - 0.5 * size * scale;
                 let layer = LayerId::new(Order::Middle, Id::new("shell"));
@@ -1697,6 +1711,7 @@ impl App {
                 if !editing {
                     accessible_layer(ctx, layer, "footer", || self.footer(&mut shell));
                 }
+                chrome::show(ui, screen);
             });
         if self.confirm_stop {
             self.stop_dialog(ctx);
@@ -1719,8 +1734,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 width: 128,
                 height: 128,
             })
-            .with_inner_size([1400., 860.])
-            .with_min_inner_size([960., 590.]),
+            .with_decorations(false)
+            .with_inner_size([1400., 860. + chrome::HEIGHT])
+            .with_min_inner_size([960., 590. + chrome::HEIGHT]),
         ..Default::default()
     };
     eframe::run_native(

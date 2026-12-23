@@ -132,15 +132,19 @@ $handle=$view.MainWindowHandle
 Start-Sleep -Seconds 1
 Invoke-VesperReviewButton 'Capture'
 Invoke-VesperReviewButton ('120 fps     '+[char]0x203A)
+Invoke-VesperReviewButton 'Maximise'
+Invoke-VesperReviewButton 'Restore'
+Invoke-VesperReviewButton 'Maximise' -CheckOnly
 $results=@()
 $results+=Measure-VesperPhase 'Open'
-[void][VesperWindowCheck]::ShowWindow($handle,6)
+Invoke-VesperReviewButton 'Minimise'
 $results+=Measure-VesperPhase 'Minimised'
 if(![VesperWindowCheck]::IsIconic($handle)){throw 'Minimise failed'}
 [void][VesperWindowCheck]::ShowWindow($handle,9)
 Start-Sleep -Milliseconds 500
 for($cycle=1;$cycle -le $Cycles;$cycle++){
-    if(![VesperWindowCheck]::PostMessageW($handle,16,0,0)){throw 'Close failed'}
+    if($cycle -eq 1){Invoke-VesperReviewButton 'Close to tray'}
+    elseif(![VesperWindowCheck]::PostMessageW($handle,16,0,0)){throw 'Close failed'}
     if(!$view.WaitForExit(8000)){throw 'UI did not exit'}
     if($root.HasExited){throw 'Tray owner exited with the view'}
     $results+=Measure-VesperPhase 'Tray'
@@ -176,7 +180,7 @@ for($cycle=1;$cycle -le $Cycles;$cycle++){
     $results+=Measure-VesperPhase 'Restored'
 }
 Invoke-VesperReviewButton 'Settings'
-foreach($choice in '80%', '90%', '100%', 'Auto'){
+foreach($choice in '50%', '60%', '70%', '80%', '90%', '100%', 'Auto'){
     Invoke-VesperReviewButton $choice
 }
 Invoke-VesperReviewButton 'On'
@@ -216,7 +220,7 @@ if($Displays){
         $all=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
         $bounds=$window.Current.BoundingRectangle
         $controls=@($all | Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button})
-        if($controls.Count -lt 18){throw 'Incomplete Capture controls'}
+        if($controls.Count -lt 21){throw 'Incomplete Capture or window controls'}
         foreach($control in $controls){
             $box=$control.Current.BoundingRectangle
             if($box.IsEmpty -or !$bounds.Contains($box)){

@@ -16,7 +16,8 @@ Run `.\target\release\Vesper.exe` from the checkout. The shell simulates local a
 | Close and restore from the white V tray icon | The UI exits. The tray retains the in-memory session and recreates the view with playback paused. |
 | Right-click the tray icon | Open Vesper, save a demo clip to Library, switch demo replay on or off, stop a simulated recording, open Library, Capture or Settings, or confirm Quit. While editing, Resume preserves the draft and shortcuts that would discard it are disabled. |
 | Press F11 or maximise and restore | Text adapts to the physical window resolution. F11 toggles borderless fullscreen. |
-| Open Settings and change UI scale | Auto uses 90% when fullscreen or maximised at 1540 × 946 physical pixels or larger. Smaller windows keep 100%. The 80%, 90% and 100% overrides apply in every window mode. |
+| Open Settings and change UI scale | Auto uses 90% when fullscreen or maximised with at least 1540 × 946 physical pixels of content. Other windows keep 100%. Choose 50% through 100% in 10% steps to override Auto in every window mode. |
+| Drag or double-click the top of the window | The neutral grey backdrop extends behind the window buttons. Drag to move, double-click to maximise or restore, or resize from an edge or corner. The buttons follow Windows display scaling. F11 hides the whole title area. |
 | Record on Home, then choose **Stop demo and quit** in Settings | **Keep open** and Escape preserve the session. F8 and page shortcuts are blocked while confirming. **Stop and quit** exits and discards the session. |
 
 `.\lab\check-tray.ps1 -Cycles 1 -Seconds 2 -Displays` checks a fresh process tree. In `runs/Displays-20261222-193809-764.json`, Windows UI Automation found all 18 Capture buttons inside the window on 3440 × 1440, both 2560 × 1440 monitors and the portrait 1080 × 1920 display. The first portrait check had exposed unscaled accessibility coordinates. The fix applies the same transform as the painted controls, including the page animation. All physical monitors reported 96 DPI. Mixed-DPI migration still requires a hardware check.
@@ -25,7 +26,15 @@ In `runs/P23-20261222-193815-788.json` the static and minimised windows drew zer
 
 Run `.\lab\review-ui.ps1` for the demo's own five tab screenshots, two editor drafts and Settings. The 24 PNGs in `runs/M1-20261222-194244-398/{100,125,150}/` use egui pixel densities of 1, 1.25 and 1.5 on the same 1400 × 860 surface. The separate input and accessibility tests exercise 1080p and 1440p with each scale. No Windows display settings are changed.
 
-## Fullscreen layout and glass
+## Integrated title bar and compact layouts · 23 December 2026
+
+The app draws its title area above the tabs, including on the overlay editor. Close still sends the demo to the tray. The windowed review surface is now 1400 × 892 at 96 DPI, reserving 32 display units for the title area. The 50% layout expands the working area and adds more Library rows.
+
+Run `.\lab\review-ui.ps1 -UiScale '50%'` with or without `-Fullscreen`. The windowed Auto and 50% sets are in `runs/M1-20261223-003702-447/` and `runs/M1-20261223-003704-477/`. Fullscreen 50% and Auto are in `runs/M1-20261223-003706-152/` and `runs/M1-20261223-003707-138/`. All 16 fullscreen images measured 2560 × 1440.
+
+The Windows test exercised minimise, maximise, restore, close to tray, the tray menu and all seven scale choices. All 21 buttons on Capture were in bounds on four displays at 96 DPI. See `runs/Displays-20261223-003842-150.json` and `runs/P23-20261223-003848-156.json`. Simulated pointer tests cover title drag, double-click and corner resize commands. The minimum-size 50% test uses simulated 100%, 125% and 150% Windows scaling.
+
+## Earlier fullscreen layout and glass
 
 The new navigation bar bends light from Vesper's own graphite background. The selected tab stretches as it moves, with pointer highlights on raised controls. The renderer follows the Windows animation preference. Media stays blank until the demo has content.
 

@@ -9,14 +9,20 @@ pub fn fit_scale(size: Vec2) -> f32 {
 pub enum Scale {
     #[default]
     Auto,
+    Percent50,
+    Percent60,
+    Percent70,
     Small,
     Medium,
     Original,
 }
 
 impl Scale {
-    pub const OPTIONS: [(Self, &'static str); 4] = [
+    pub const OPTIONS: [(Self, &'static str); 7] = [
         (Self::Auto, "Auto"),
+        (Self::Percent50, "50%"),
+        (Self::Percent60, "60%"),
+        (Self::Percent70, "70%"),
         (Self::Small, "80%"),
         (Self::Medium, "90%"),
         (Self::Original, "100%"),
@@ -24,13 +30,17 @@ impl Scale {
 
     pub fn factor(self, ctx: &Context) -> f32 {
         match self {
+            Self::Percent50 => 0.5,
+            Self::Percent60 => 0.6,
+            Self::Percent70 => 0.7,
             Self::Small => 0.8,
             Self::Medium => 0.9,
             Self::Original => 1.,
             Self::Auto => ctx.input(|i| {
                 let v = i.viewport();
                 let large = v.fullscreen == Some(true) || v.maximized == Some(true);
-                if large && fit_scale(i.screen_rect().size() * i.pixels_per_point) >= 1.1 {
+                if large && fit_scale(super::chrome::content(i).size() * i.pixels_per_point) >= 1.1
+                {
                     0.9
                 } else {
                     1.
@@ -66,7 +76,9 @@ impl Scale {
 pub fn canvas(size: Vec2, factor: f32) -> (Vec2, f32) {
     let scale = fit_scale(size) * factor;
     let width = if factor < 1. {
-        (size.x / scale).clamp(1400., 2040.)
+        // Keep the ultrawide limit proportional below 80% so selecting
+        // 50% doesn't leave a third of a 16:9 window empty.
+        (size.x / scale).clamp(1400., 2040. * (0.8 / factor).max(1.))
     } else {
         1400.
     };
@@ -89,11 +101,11 @@ impl Density {
     // resize, let the layers handle small changes until the drag settles so
     // that we don't rebuild the font atlas on every mouse movement.
     pub fn fit(&mut self, ctx: &Context, factor: f32) -> bool {
-        let (size, now) = ctx.input(|i| (i.screen_rect().size(), i.time));
+        let (size, now) = ctx.input(|i| (super::chrome::content(i).size(), i.time));
         let actual = ctx.pixels_per_point();
         let changed_atlas = self.actual != actual;
         self.actual = actual;
-        let target = (fit_scale(size * actual) * factor).max(0.5);
+        let target = (fit_scale(size * actual) * factor).max(0.3);
         if (self.target - target).abs() >= 0.001 {
             self.target = target;
             self.changed = now;

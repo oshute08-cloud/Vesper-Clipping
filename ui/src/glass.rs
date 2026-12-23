@@ -33,7 +33,7 @@ fn field(ctx: &Context, name: &'static str, sample: impl Fn(f32, f32) -> Color32
 
 fn graphite(light: f32, alpha: u8) -> Color32 {
     let v = light.round() as u8;
-    Color32::from_rgba_unmultiplied(v, v.saturating_add(1), v.saturating_add(3), alpha)
+    Color32::from_rgba_unmultiplied(v, v, v, alpha)
 }
 
 fn backdrop(ctx: &Context) -> TextureId {
@@ -47,7 +47,7 @@ fn backdrop(ctx: &Context) -> TextureId {
             + 42. * soft((x - 0.49) * 5., arc * 45.)
             + 30. * soft(band * 12., (y - 0.35) * 2.3)
             + 13. * soft((x - 0.06) * 3., (y - 1.08) * 4.);
-        Color32::from_rgb(light as u8, (light * 1.055) as u8, (light * 1.16) as u8)
+        Color32::from_gray((light * 1.06).round() as u8)
     })
 }
 
