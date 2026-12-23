@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <mfplay.h>
+#include <array>
 #include <propkey.h>
 #include <wrl/client.h>
 #include <new>
@@ -21,13 +22,36 @@ struct Player {
     ComPtr<IMFPMediaPlayer> media;
     ComPtr<IMFPMediaItem> item;
     DWORD tracks{};
-    int initial=0;
+    std::array<DWORD,4> audio{};
+    bool videoSelected() const {
+        BOOL present{},enabled{};
+        return item && SUCCEEDED(item->HasVideo(&present,&enabled)) && present && enabled;
+    }
+    bool identifyStreams(DWORD count) {
+        // MFPlay can enumerate audio before video even in a video-first MP4.
+        // Probe the single video stream before attaching the item to playback.
+        if (count>audio.size() || !videoSelected()) return false;
+        for (DWORD i=0;i<=count;++i) {
+            BOOL selected{};
+            if (FAILED(item->GetStreamSelection(i,&selected))) return false;
+            if (selected) {
+                if (FAILED(item->SetStreamSelection(i,FALSE))) return false;
+                BOOL present{},enabled{};
+                const auto hr=item->HasVideo(&present,&enabled);
+                if (FAILED(item->SetStreamSelection(i,TRUE)) || FAILED(hr) || !present) return false;
+                if (!enabled) continue;
+            }
+            if (tracks>=count) return false;
+            audio[tracks++]=i;
+        }
+        return tracks==count && videoSelected();
+    }
     bool select(DWORD track) {
         if (!item || track>=tracks) return false;
         for (DWORD i=0;i<tracks;++i) {
-            if (FAILED(item->SetStreamSelection(i+1,i==track))) return false;
+            if (FAILED(item->SetStreamSelection(audio[i],i==track))) return false;
         }
-        return SUCCEEDED(media->SetMediaItem(item.Get()));
+        return videoSelected() && SUCCEEDED(media->SetMediaItem(item.Get()));
     }
     ~Player() {
         item.Reset();
@@ -115,10 +139,9 @@ Player* vesper_open(HWND owner, const wchar_t* path, unsigned tracks) {
             delete p;
             return nullptr;
         }
-        p->tracks=tracks;
-        for (DWORD i=0;i<tracks;++i) {
-            BOOL enabled{};
-            if (SUCCEEDED(p->item->GetStreamSelection(i+1,&enabled)) && enabled) p->initial|=1<<i;
+        if (!p->identifyStreams(tracks)) {
+            delete p;
+            return nullptr;
         }
     }
     if (tracks && (!p->select(0) || FAILED(p->media->Play()))) {
@@ -157,14 +180,18 @@ int vesper_control(Player* p, int action, double value) {
         case 4: return SUCCEEDED(media->SetRate(static_cast<float>(value)));
         case 5: return SUCCEEDED(media->FrameStep());
         case 6: return p->select(static_cast<DWORD>(value));
-        case 7: return p->initial;
+        case 7: {
+            SIZE size{};
+            return p->videoSelected() && SUCCEEDED(media->GetNativeVideoSize(&size,nullptr)) &&
+                   size.cx>0 && size.cy>0;
+        }
         case 8: {
             ComPtr<IMFPMediaItem> item;
             if (FAILED(media->GetMediaItem(&item)) || !item) return -1;
             int selected=-1;
             for (DWORD i=0;i<p->tracks;++i) {
                 BOOL enabled{};
-                if (FAILED(item->GetStreamSelection(i+1,&enabled))) return -1;
+                if (FAILED(item->GetStreamSelection(p->audio[i],&enabled))) return -1;
                 if (enabled) { if (selected!=-1) return -1; selected=int(i); }
             }
             return selected;

@@ -11,7 +11,7 @@ Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1
 
 ## Library
 
-Vesper explicitly starts multitrack Vesper clips on Mix. Windows can otherwise choose the last audio stream, including Discord alone. Use the Audio button beside Fullscreen to cycle through the isolated tracks and return to Mix. This works with existing Vesper recordings without rewriting them. The pinned ffprobe executable must be available to identify the track layout.
+Vesper explicitly starts multitrack Vesper clips on Mix. Windows Media Foundation may enumerate video after the audio streams. Vesper identifies video before assigning the audio controls and checks that video stays selected on each change. Use the Audio button beside Fullscreen to cycle through the isolated tracks and return to Mix. This works with existing Vesper recordings without rewriting them. The pinned ffprobe executable must be available to identify the track layout.
 
 Scroll through one continuous grid. Search and favourites stay above it. Open a clip and choose Fullscreen or press F or F11. The controls hide after two seconds during playback. Move the pointer to reveal them. Esc exits clip fullscreen first and returns to the grid on a second press. Space pauses and the left and right arrows skip five seconds.
 

@@ -465,6 +465,7 @@ mod tests {
             )
         };
         assert!(!hwnd.is_null());
+        let video_ready = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 7, 0.) == 1 };
         let mut movie = Player::open(hwnd as usize, path).expect("Media Foundation open");
         movie.place([0, 0, 640, 360]);
         let wait = |movie: &mut Player, check: fn(&Player) -> bool| {
@@ -498,13 +499,12 @@ mod tests {
         if std::env::var_os("VESPER_MULTITRACK_TEST").is_some() {
             assert_eq!(movie.tracks, ["Mix", "Game", "Mic", "Discord"]);
             let selected = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 8, 0.) };
-            println!("Windows initial audio mask {}", unsafe {
-                vesper_control(movie.handle.as_ptr(), 7, 0.)
-            });
+            assert!(video_ready(&movie), "Mix must preserve the video renderer");
             assert_eq!(selected(&movie), 0);
             movie.cycle_audio();
             wait(&mut movie, |m| m.state == 2 && m.position > 0.55);
             assert_eq!(selected(&movie), 1);
+            assert!(video_ready(&movie), "Game must preserve video");
         }
         assert!(movie.command(0, 0.));
         wait(&mut movie, |m| m.state == 3);
@@ -518,6 +518,7 @@ mod tests {
                 wait(&mut movie, |m| {
                     m.state == 3 && (7.9..8.2).contains(&m.position)
                 });
+                assert!(video_ready(&movie), "Video lost on audio track {index}");
                 assert_eq!(
                     unsafe { vesper_control(movie.handle.as_ptr(), 8, 0.) },
                     index
@@ -526,6 +527,9 @@ mod tests {
         }
         assert!(movie.command(1, 0.));
         wait(&mut movie, |m| m.state == 2 && m.position > 8.3);
+        if !movie.tracks.is_empty() {
+            assert!(video_ready(&movie));
+        }
         let ctx = Context::default();
         let mut app = App::new(&ctx);
         app.go(1);
