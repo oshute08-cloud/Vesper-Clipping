@@ -159,12 +159,14 @@ int wmain(int argc, wchar_t** argv) try {
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
-    winrt::handle stopRequest, saveRequest;
+    winrt::handle stopRequest, saveRequest, recordRequest;
     if (continuous) {
         const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();
         stopRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-stop").c_str()));
         saveRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-save").c_str()));
-        if (!stopRequest || !saveRequest) winrt::throw_last_error();
+        recordRequest.attach(CreateEventW(nullptr,TRUE,FALSE,(prefix+L"-record").c_str()));
+        if (!stopRequest || !saveRequest || !recordRequest) winrt::throw_last_error();
+        ResetEvent(recordRequest.get());
     }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
@@ -208,6 +210,7 @@ int wmain(int argc, wchar_t** argv) try {
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0,continuous);
     session.StartCapture();
     const Tick start = now();
+    if (continuous) sink->recording(recordRequest.get(),start+f,f);
     Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
@@ -221,6 +224,7 @@ int wmain(int argc, wchar_t** argv) try {
     Tick nextControlCheck = start;
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     while (now() < end && (!picker || !picker->done())) {
+        if (continuous) sink->reportRecording();
         const DWORD result = keys
             ? MsgWaitForMultipleObjectsEx(eventCount,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);

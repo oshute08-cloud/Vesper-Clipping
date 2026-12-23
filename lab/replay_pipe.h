@@ -1,4 +1,8 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include "replay.h"
 #include <array>
 #include <atomic>
@@ -19,6 +23,43 @@ class Pipe {
     std::deque<Slot> marks;
     struct Timing { Slot mark{}, ready{}, origin{}, frequency{}; };
     Timing pending[2]{}, timing[2]{};
+    unsigned acceptedCount{}, serviced{};
+    HANDLE recordEvent{};
+    Slot partStart=-1, sessionStart{}, sessionFreq{}, last=-1, lastReady{};
+    bool part[2]{};
+    const char* notice{};
+    // A full queue abandons the optional recording, never a reserved F8 save.
+    bool split() {
+        if (partStart<0 || last<partStart) return true;
+        const unsigned i=submitted.load();
+        const Slot from=partStart;
+        partStart=-1;
+        if (!failed && i-completed.load()+marks.size()<jobs.size() && history.hasReserve()) {
+            try {
+                jobs[i%2]=history.snapshot(from);
+                timing[i%2]={sessionStart+last*sessionFreq/rate,lastReady,sessionStart,sessionFreq};
+                part[i%2]=true;
+                ++submitted;
+                available.release();
+                return true;
+            } catch (const std::exception&) {}
+        }
+        ResetEvent(recordEvent);
+        notice="PART_FAILED";
+        return false;
+    }
+    void boundary(Slot slot) {
+        bool enabled=WaitForSingleObject(recordEvent,0)==WAIT_OBJECT_0;
+        if (partStart>=0 && (!enabled || slot-partStart>=Slot(rate)*10)) {
+            if (!split()) return;
+            if (!enabled) notice="PART_OFF";
+            else partStart=slot;
+        }
+        if (enabled && partStart<0) {
+            partStart=slot;
+            notice="PART_ON";
+        }
+    }
     const bool continuous;
     Slot previous = -1;
     std::array<std::optional<Clip>,2> jobs;
@@ -35,7 +76,7 @@ class Pipe {
             auto& job = jobs[i%jobs.size()];
             const auto& t = timing[i%2];
             bool ok = !failed && (continuous
-                ? fprintf(stdout,"LIVE %lld %lld %zu %lld %lld %lld %lld\n",
+                ? fprintf(stdout,part[i%2] ? "PART %lld %lld %zu %lld %lld %lld %lld\n" : "LIVE %lld %lld %zu %lld %lld %lld %lld\n",
                     job->first,job->last,job->bytes,t.mark,t.ready,t.origin,t.frequency)
                 : fprintf(stdout,"CLIP %lld %lld %zu\n",job->first,job->last,job->bytes)) > 0;
             for (auto& p : job->pages) {
@@ -75,6 +116,18 @@ public:
         worker = std::thread([this]{ drain(); });
     }
     ~Pipe() { join(); }
+    // Called outside the encoder lock on the capture owner thread.
+    void reportRecording() {
+        if (notice) {
+            fprintf(stderr,"%s\n",notice);
+            notice=nullptr;
+        }
+    }
+    void recording(HANDLE event, Slot start, Slot freq) {
+        recordEvent=event;
+        sessionStart=start;
+        sessionFreq=freq;
+    }
     size_t liveBytes() const { return history.liveBytes(); }
     bool marked(Slot slot) const { return !marks.empty() && marks.front()==slot; }
     // Called on the same owner as append, before dispatching a deadline.
@@ -84,27 +137,36 @@ public:
         const auto active = submitted.load()-completed.load();
         std::string_view status = admission(slot,count,previous,active+marks.size());
         if (status != "accepted") return status;
+        // Leave one slot for the next automatic segment while recording.
+        if (partStart>=0 && active+marks.size()>=1) return "busy";
         if (failed) return "writer-failed";
         if (!history.hasReserve()) return "reserve";
-        pending[(submitted.load()+marks.size())%2]={stamp,0,origin,frequency};
+        pending[acceptedCount++%2]={stamp,0,origin,frequency};
         marks.push_back(slot);
         previous = slot;
         return status;
     }
     void append(unsigned gen, Slot slot, const void* data, size_t n, Slot ready) {
+        // Cut before adding the next IDR. No frame is shared between parts.
+        if (recordEvent && slot%rate==0) boundary(slot);
         history.append(gen,slot,data,n);
+        last=slot;
+        lastReady=ready;
         if (marks.empty() || marks.front() != slot) return;
         const unsigned i = submitted.load();
         if (failed || i-completed.load() >= jobs.size())
             throw std::runtime_error("Replay output failed or queue full");
         jobs[i%jobs.size()] = history.snapshot();
-        timing[i%2] = pending[i%2];
+        part[i%2]=false;
+        timing[i%2] = pending[serviced++%2];
         timing[i%2].ready = ready;
         ++submitted;
         available.release();
         marks.pop_front();
     }
     void finish() {
+        if (partStart>=0 && split()) notice="PART_OFF";
+        reportRecording();
         join();
         if (!marks.empty() || failed || completed.load()!=submitted.load())
             throw std::runtime_error("Incomplete replay output");

@@ -96,7 +96,9 @@ impl Clip {
         let modified = metadata.modified().ok()?;
         let bytes = metadata.len();
         let name = path.file_name()?.to_string_lossy();
-        let title = if recorder::valid_clip(&name) {
+        let title = if name.starts_with("Recording-") && recorder::valid_clip(&name) {
+            format!("Recording   {}", date(modified))
+        } else if recorder::valid_clip(&name) {
             format!("Replay   {}", date(modified))
         } else {
             path.file_stem()?.to_string_lossy().into_owned()

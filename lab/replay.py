@@ -87,7 +87,7 @@ def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
     stamps = {'writer': ticks()}
     if path.exists():
         raise FileExistsError(path)
-    live = re.fullmatch(r'Vesper-[0-9]+-[0-9]+', path.stem)
+    live = re.fullmatch(r'(?:Vesper|Recording-[0-9]+)-[0-9]+-[0-9]+', path.stem)
     mask = sum(1 << i for i, name in enumerate(sound.ROUTES) if name in (tracks or {}))
     metadata = f'-v1-{frames}-{fps}-{mask}' if live else ''
     temp = path.with_name(f'.{path.stem}{metadata}-{uuid.uuid4().hex}.partial')
@@ -205,24 +205,33 @@ class Payload:
 def receive_live(source, folder, event, batch=262144, session=None, audio=None, fps=120, history=60):
     recent = deque(maxlen=128)
     saved = failed = 0
-    previous = -1
+    previous = part_end = -1
     while True:
         header = source.readline(192)
         end = re.fullmatch(rb'END (\d+) (\d+)\n', header)
         if end:
             break
-        match = re.fullmatch(rb'LIVE (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\n', header)
+        part = header.startswith(b'PART ')
+        match = re.fullmatch(rb'(?:LIVE|PART) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\n', header)
         if not match:
             raise ValueError('Invalid live replay stream')
         first, last, size, mark, ready, origin, freq = map(int, match.groups())
-        if (not previous < last < 2**31 or first != max(0, last+1-history*fps)//fps*fps
+        if part:
+            valid = (session and part_end < first <= last and first % fps == 0
+                     and last-first < 10*fps)
+            part_end = last
+        else:
+            valid = previous < last and first == max(0, last+1-history*fps)//fps*fps
+            previous = last
+        if (not valid or last >= 2**31
                 or not 0 < size <= 480000000 or freq <= 0 or not origin <= mark <= ready
                 or (mark-origin)*fps > last*freq or (mark-origin)*fps <= (last-1)*freq):
             raise ValueError('Invalid live replay timing or extent')
-        previous = last
         payload = Payload(source, size)
         # Keep UI events ASCII-only. The destination folder can contain Unicode.
         filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
+        if part:
+            filename = f'Recording-{session}-{first}-{last}.mp4'
         path = folder / filename
         try:
             # Budget every AAC stream, including Mix, for the actual save length.
@@ -242,7 +251,10 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
             # Keep the reader aligned without retaining a second copy of the clip.
             payload.drain()
             failed += 1
-            event('low-space' if getattr(error, 'errno', None) == 28 else 'save-failed')
+            if part:
+                event('part-failed')
+            else:
+                event('low-space' if getattr(error, 'errno', None) == 28 else 'save-failed')
             continue
         if payload.remaining:
             raise ValueError('Writer returned without consuming the snapshot')

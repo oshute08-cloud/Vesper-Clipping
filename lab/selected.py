@@ -89,14 +89,29 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     saved = 0
     reason = ''
     phase = ''
+    recording = 'part-off'
 
     def event(message):
-        nonlocal latest, saved, reason, phase
+        nonlocal latest, saved, reason, phase, recording
         with lock:
             if not owner:
                 with (folder / 'events').open('a', encoding='ascii') as out:
                     print(message, file=out)
                 return
+            if message == 'part-failed':
+                kernel = ct.windll.kernel32
+                kernel.OpenEventW.restype = ct.c_void_p
+                handle = kernel.OpenEventW(2, False, f'Local\\Vesper-{folder.name}-record')
+                if handle:
+                    kernel.ResetEvent(ct.c_void_p(handle))
+                    kernel.CloseHandle(ct.c_void_p(handle))
+                recording = 'part-failed'
+            elif message == 'part-on':
+                recording = message
+            elif message in ('recovering', 'failed') and recording == 'part-on':
+                recording = 'part-interrupted'
+            elif message in ('part-off', 'ended') and recording == 'part-on':
+                recording = 'part-off'
             if message.startswith('ready '):
                 saved += 1
                 latest = message[6:]
@@ -106,14 +121,16 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n'
             status.flush(state)
 
     def listen(child):
         nonlocal interruption
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
-            if msg == 'ARMED':
+            if msg in ('PART_ON', 'PART_OFF', 'PART_FAILED'):
+                event(msg.lower().replace('_', '-'))
+            elif msg == 'ARMED':
                 event('armed')
             elif msg == 'STOPPING':
                 event('stopping')
@@ -187,7 +204,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     audio.start(BIN / 'audio.exe', pid, born, child.pid)
                     destination = os.environ.get('VESPER_CLIP_DIR')
                     report = receive_live(child.stdout, Path(destination) if destination else folder,
-                                          event, session=session if destination or attempts else None, audio=audio,
+                                          event, session=session, audio=audio,
                                           fps=fps, history=history)
                     report.update(fps=fps, mbps=mbps, history=history)
                 else:

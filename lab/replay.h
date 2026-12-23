@@ -170,14 +170,20 @@ public:
         ++next;
     }
     bool hasReserve() const { return limit*pageSize-liveBytes() >= reserve; }
-    Clip snapshot() {
+    Clip snapshot(Slot from = -1) {
         if (!visible) throw std::runtime_error("Empty replay");
         if (!hasReserve()) throw std::runtime_error("Producer reserve protected");
-        Clip clip{generation,group(0).first,next-1,0,{}};
+        size_t begin=0;
+        if (from>=0) {
+            while (begin<visible && group(begin).first<from) ++begin;
+            if (begin==visible || group(begin).first!=from)
+                throw std::runtime_error("Recording boundary expired");
+        }
+        Clip clip{generation,group(begin).first,next-1,0,{}};
         size_t pages = 0;
-        for (size_t i=0;i<visible;++i) pages += group(i).pages.size();
+        for (size_t i=begin;i<visible;++i) pages += group(i).pages.size();
         clip.pages.reserve(pages);
-        for (size_t i=0;i<visible;++i) {
+        for (size_t i=begin;i<visible;++i) {
             const auto& g=group(i);
             clip.bytes += g.bytes;
             clip.pages.insert(clip.pages.end(),g.pages.begin(),g.pages.end());

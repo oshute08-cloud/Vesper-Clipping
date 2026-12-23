@@ -11,15 +11,20 @@ import time
 from replay import validate_clip, PROBE, HIDDEN
 from sound import ROUTES
 
-PARTIAL = re.compile(r'\.(Vesper-[0-9]{1,39}-([0-9]{1,10}))-v1-([0-9]{1,5})-'
+PARTIAL = re.compile(r'\.((?:Vesper|Recording-[0-9]{1,39})-[0-9]{1,39}-([0-9]{1,10}))-v1-([0-9]{1,5})-'
                      r'(30|60|120|144|240)-([0-7])-[0-9a-f]{32}\.partial')
 
 
 def publish(path, match):
     stem, mark, frames, fps, mask = match.groups()
     frames, fps, mask, mark = map(int, (frames, fps, mask, mark))
-    if not any(frames == mark+1-max(0, mark+1-history*fps)//fps*fps
-               for history in (15, 30, 60, 120)) or mark >= 2**31:
+    if stem.startswith('Recording-'):
+        first = int(stem.split('-')[2])
+        valid = first % fps == 0 and frames == mark-first+1 and 0 < frames <= 10*fps
+    else:
+        valid = any(frames == mark+1-max(0, mark+1-history*fps)//fps*fps
+                    for history in (15, 30, 60, 120))
+    if not valid or mark >= 2**31:
         raise ValueError('Unknown replay duration')
     before = path.lstat()
     if (not stat.S_ISREG(before.st_mode) or before.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT

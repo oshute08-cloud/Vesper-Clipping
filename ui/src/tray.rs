@@ -254,6 +254,7 @@ const LIBRARY: i32 = 5;
 const CAPTURE: i32 = 6;
 const SETTINGS: i32 = 7;
 const QUIT: i32 = 8;
+const STOP_FILE: i32 = 9;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -266,6 +267,7 @@ fn act(state: &mut App, choice: i32) -> Outcome {
     match choice {
         OPEN => return Outcome::Open,
         QUIT => return Outcome::ConfirmQuit,
+        STOP_FILE if state.recorder.active => state.recorder.set_recording(false),
         STOP if state.recorder.active => state.recorder.command(true),
         SAVE if state.recorder.active => state.recorder.command(false),
         REPLAY => state.toggle(),
@@ -312,6 +314,9 @@ impl Menu {
         menu.separator()?;
         if state.recorder.active {
             menu.add(SAVE, "&Save window replay", state.recorder.armed)?;
+            if state.recorder.recording {
+                menu.add(STOP_FILE, "Stop &recording · Keep replay", true)?;
+            }
             menu.add(STOP, "S&top window capture", true)?;
         }
         if state.recording && !state.recorder.active {

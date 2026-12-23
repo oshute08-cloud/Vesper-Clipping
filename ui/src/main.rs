@@ -615,7 +615,15 @@ impl App {
                 ui,
                 30.,
                 833. + dy,
-                format!("Window replay    /    {}", self.recorder.audio_label()),
+                format!(
+                    "{}    /    {}",
+                    if self.recorder.recording {
+                        "● Recording"
+                    } else {
+                        "Window replay"
+                    },
+                    self.recorder.audio_label()
+                ),
                 17.,
                 WHITE,
             );

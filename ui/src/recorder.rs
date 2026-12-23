@@ -188,6 +188,9 @@ pub(super) struct Recorder {
     pub open: bool,
     pub active: bool,
     pub armed: bool,
+    pub recording: bool,
+    #[serde(skip)]
+    recording_request: Option<(Instant, bool)>,
     pub status: String,
     #[serde(skip)]
     pub controls: bool,
@@ -362,6 +365,8 @@ impl Recorder {
         });
         self.id = id;
         self.mixer.open = false;
+        self.recording = false;
+        self.recording_request = None;
         self.status = "Starting window replay…".into();
         self.active = true;
         self.levels = [-2; 3];
@@ -370,6 +375,33 @@ impl Recorder {
         self.latest.clear();
         self.targets.clear();
         Ok(())
+    }
+    pub fn set_recording(&mut self, on: bool) {
+        if !self.active || !self.armed {
+            return;
+        }
+        let name: Vec<u16> = format!("Local\\Vesper-window-{}-record\0", self.id)
+            .encode_utf16()
+            .collect();
+        let sent = unsafe {
+            let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if handle.is_null() {
+                false
+            } else {
+                let result = if on {
+                    SetEvent(handle)
+                } else {
+                    ResetEvent(handle)
+                };
+                CloseHandle(handle);
+                result != 0
+            }
+        };
+        if sent {
+            self.recording_request = Some((Instant::now(), on));
+        } else {
+            self.feedback = Some((Instant::now(), "Recording control unavailable".into()));
+        }
     }
     pub fn command(&mut self, stop: bool) {
         if !self.active || (!stop && !self.armed) {
@@ -496,6 +528,17 @@ impl Recorder {
                     }
                     .into();
                 }
+                "part-on" => self.recording = true,
+                "part-off" => self.recording = false,
+                "part-failed" | "part-interrupted" => {
+                    self.recording = false;
+                    self.status = if event == "part-failed" {
+                        "Recording part failed · Check disk space or writer load"
+                    } else {
+                        "Recording interrupted · Earlier parts kept"
+                    }
+                    .into();
+                }
                 "request accepted" => self.status = "Saving replay…".into(),
                 "request busy" => self.status = "Writer busy. Try again.".into(),
                 "save-failed" => self.status = "Save failed. Replay still running.".into(),
@@ -514,11 +557,25 @@ impl Recorder {
                             count += 1;
                         }
                         self.latest = file.into();
-                        self.status = "Replay saved to Library".into();
+                        self.status = if file.starts_with("Recording-") {
+                            "Recording part saved"
+                        } else {
+                            "Replay saved to Library"
+                        }
+                        .into();
                     }
                 }
                 _ => {}
             }
+        }
+        if !self.active || !self.armed {
+            self.recording = false;
+            self.recording_request = None;
+        } else if self
+            .recording_request
+            .is_some_and(|(at, on)| on == self.recording || at.elapsed() > Duration::from_secs(3))
+        {
+            self.recording_request = None;
         }
         self.saved = count;
     }
@@ -825,7 +882,9 @@ impl Recorder {
             ui,
             x + 402.,
             390.,
-            if self.armed {
+            if self.recording {
+                "Recording"
+            } else if self.armed {
                 "Buffering"
             } else if self.status.starts_with("Reconnecting") && self.active {
                 "Reconnecting"
@@ -876,31 +935,66 @@ impl Recorder {
                 "Cannot start. Check capture tools.".into()
             };
         }
-        text(ui, x, 512., "Video buffer", 18., MUTED);
-        right(
-            ui,
-            x + 402.,
-            512.,
-            format!(
-                "≈ {} MB",
-                u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
-            ),
-            19.,
-            WHITE,
-        );
-        text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
-        text(
-            ui,
-            x,
-            590.,
-            if self.active {
-                format!("{}   ·   Save replay", self.hotkey.label())
-            } else {
-                "Keep the game visible while recording".into()
-            },
-            17.,
-            MUTED,
-        );
+        if self.armed {
+            let desired = self.recording_request.map_or(self.recording, |(_, on)| on);
+            if button(
+                ui,
+                rect(x, 492., 402., 46.),
+                if desired {
+                    "Stop recording · Keep replay"
+                } else {
+                    "Record to disk · 10s parts"
+                },
+                desired,
+            ) {
+                self.set_recording(!desired);
+            }
+            text(
+                ui,
+                x,
+                565.,
+                format!(
+                    "≈ {:.1} GB/hour   ·   MP4 parts",
+                    f32::from(self.profile.mbps) * 0.45
+                ),
+                18.,
+                MUTED,
+            );
+            text(
+                ui,
+                x,
+                599.,
+                "Starts and stops at the next keyframe",
+                17.,
+                MUTED,
+            );
+        } else {
+            text(ui, x, 512., "Video buffer", 18., MUTED);
+            right(
+                ui,
+                x + 402.,
+                512.,
+                format!(
+                    "≈ {} MB",
+                    u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
+                ),
+                19.,
+                WHITE,
+            );
+            text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
+            text(
+                ui,
+                x,
+                590.,
+                if self.active {
+                    format!("{}   ·   Save replay", self.hotkey.label())
+                } else {
+                    "Keep the game visible while recording".into()
+                },
+                17.,
+                MUTED,
+            );
+        }
         let y = 646. + dy * 0.6;
         panel(ui, rect(x - 28., y, 460., 134. + dy * 0.4));
         text(ui, x, y + 37., "Storage", 24., WHITE);
@@ -1001,6 +1095,10 @@ impl Recorder {
                         self.open_file(false);
                     }
                 }
+                if self.recording && action(ui, "Stop recording · Keep replay") {
+                    self.set_recording(false);
+                    self.controls = false;
+                }
                 if self.active && action(ui, "Stop capture") {
                     self.command(true);
                     self.controls = false;
@@ -1015,6 +1113,16 @@ impl Recorder {
     }
 }
 pub(super) fn valid_clip(file: &str) -> bool {
+    if let Some(part) = file
+        .strip_prefix("Recording-")
+        .and_then(|s| s.strip_suffix(".mp4"))
+    {
+        let mut fields = part.split('-');
+        return fields.next().is_some_and(|s| s.parse::<u128>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_none();
+    }
     file.strip_prefix("replay-")
         .or_else(|| {
             let (id, slot) = file.strip_prefix("Vesper-")?.split_once('-')?;
