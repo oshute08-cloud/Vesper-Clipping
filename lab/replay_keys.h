@@ -48,7 +48,9 @@ public:
     }
     void poll(Pipe& pipe, Slot origin, Slot frequency, Slot count) {
         if (used.load() == log.size()) return;
-        if (test && posted < 2 && now() >= origin + frequency*(6+posted)/4) {
+        // Long trials exercise wrap and the P28 double save at 90 and 90.25 s.
+        const unsigned quarters = count >= 92*fps ? 360 : 6;
+        if (test && posted < 2 && now() >= origin + frequency*(quarters+posted)/4) {
             if (!PostThreadMessageW(GetCurrentThreadId(),WM_HOTKEY,keyId,MAKELPARAM(MOD_NOREPEAT,VK_F8)))
                 winrt::throw_last_error();
             ++posted;

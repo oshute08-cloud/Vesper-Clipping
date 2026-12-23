@@ -9,6 +9,22 @@ import replay
 
 
 class ReplayWriter(unittest.TestCase):
+    def test_queue_and_publish_are_counted(self):
+        native = dict(frequency=10000, hotkeys=[
+            dict(status='accepted', slot=200, qpc=1000, ack_qpc=1005)])
+        clip = dict(last=200, qpc=dict(writer=3100, muxed=4100, flushed=4200,
+                                       validated=5000, published=5010))
+        rows = [dict(slot='200', ready_qpc='1100')]
+        replay.measure_saves(native, [clip], rows)
+        self.assertEqual(clip['timing_ms'], dict(final_packet=10, queue=200, stream_copy=100,
+                                                  flush=10, validation=80, publish=1,
+                                                  dispatch_to_ready=401))
+        with self.assertRaises(ValueError):
+            replay.measure_saves(native, [clip], [])
+        clip['qpc']['published'] = 4900
+        with self.assertRaises(ValueError):
+            replay.measure_saves(native, [clip], rows)
+
     def test_f8_receipts(self):
         native = dict(frequency=10000000, origin=100, hotkeys=[
             dict(id=1, qpc=99, ack_qpc=101, slot=-1, status='warming'),

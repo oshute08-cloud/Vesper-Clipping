@@ -1,5 +1,7 @@
 """M2 synthetic-only replay. Save marks are inclusive 120 Hz slot indices."""
 import argparse
+import csv
+import ctypes
 from datetime import datetime
 from fractions import Fraction
 import json
@@ -18,6 +20,15 @@ BIN = ROOT / 'target' / 'release'
 FF = ROOT / '.tools' / 'ffmpeg.exe'
 PROBE = FF.with_name('ffprobe.exe')
 HIDDEN = getattr(sp, 'CREATE_NO_WINDOW', 0)
+
+
+def ticks():
+    if os.name != 'nt':
+        return time.perf_counter_ns()
+    value = ctypes.c_longlong()
+    if not ctypes.windll.kernel32.QueryPerformanceCounter(ctypes.byref(value)):
+        raise ctypes.WinError()
+    return value.value
 
 
 def validate(path, frames):
@@ -51,10 +62,11 @@ def validate(path, frames):
 
 
 def mux(source, size, path, frames, batch=262144):
+    stamps = {'writer': ticks()}
     if path.exists():
         raise FileExistsError(path)
     temp = path.with_name(f'.{path.stem}-{uuid.uuid4().hex}.partial')
-    started = time.monotonic()
+    started = time.perf_counter()
     checked = False
     try:
         with sp.Popen([FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
@@ -75,9 +87,12 @@ def mux(source, size, path, frames, batch=262144):
                     raise RuntimeError('MP4 stream copy failed')
             finally:
                 watchdog.cancel()
+        stamps['muxed'] = ticks()
         with temp.open('r+b') as file:
             os.fsync(file.fileno())
+        stamps['flushed'] = ticks()
         report = validate(temp, frames)
+        stamps['validated'] = ticks()
         checked = True
         # Windows rename is non-replacing. Preserve validated partials on failure.
         if os.name == 'nt':
@@ -85,7 +100,8 @@ def mux(source, size, path, frames, batch=262144):
         else:
             os.link(temp, path)
             temp.unlink()
-        return dict(report, file=path.name, ready_ms=round((time.monotonic()-started)*1000, 2))
+        stamps['published'] = ticks()
+        return dict(report, file=path.name, qpc=stamps, ready_ms=round((time.perf_counter()-started)*1000, 2))
     finally:
         if not checked:
             temp.unlink(missing_ok=True)
@@ -105,6 +121,38 @@ def check_receipts(native, clips):
             accepted.append(event['slot'])
     if accepted != [clip['last'] for clip in clips]:
         raise ValueError('F8 acknowledgements do not match saved clips')
+
+
+def measure_saves(native, clips, rows):
+    events = {e['slot']: e for e in native.get('hotkeys', []) if e['status'] == 'accepted'}
+    by_slot = {clip['last']: clip for clip in clips}
+    frequency = native['frequency']
+    for row in rows:
+        slot = int(row['slot'])
+        clip = by_slot.pop(slot, None)
+        if clip is None:
+            continue
+        event = events.get(slot)
+        packet = int(row['ready_qpc'])
+        stages = [('queue', packet)]
+        if event:
+            if event['ack_qpc'] > packet:
+                raise ValueError('Encoder completion predates F8 admission')
+            stages.insert(0, ('final_packet', event['qpc']))
+        stamps = clip['qpc']
+        stages.extend((name, stamps[key]) for name, key in [
+            ('stream_copy', 'writer'), ('flush', 'muxed'), ('validation', 'flushed'),
+            ('publish', 'validated'), ('end', 'published')])
+        durations = {}
+        for (name, start), (_, end) in zip(stages, stages[1:]):
+            if end < start:
+                raise ValueError('Out-of-order replay timings')
+            durations[name] = round((end-start)*1000/frequency, 4)
+        if event:
+            durations['dispatch_to_ready'] = round((stamps['published']-event['qpc'])*1000/frequency, 4)
+        clip['timing_ms'] = durations
+    if by_slot:
+        raise ValueError('Missing encoder completion for replay')
 
 
 def receive(source, folder, marks, batch):
@@ -166,6 +214,8 @@ def run(seconds, marks, batch, mode=None):
                 watchdog.cancel()
         if counter.wait(timeout=10) or (folder / 'native.h264').exists():
             raise RuntimeError('Unexpected counter or continuous output')
+    with (folder / 'encode.csv').open() as trace:
+        measure_saves(report['native'], report['clips'], csv.DictReader(trace))
     (folder / 'replay.json').write_text(json.dumps(report, indent=2))
 
 

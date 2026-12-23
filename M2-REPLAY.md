@@ -12,6 +12,8 @@ Run `py -3.12 -B lab\replay.py --test-f8` for two thread-local messages without 
 
 ## Reproduce
 
+For the full F8 timing trial use `py -3.12 -B lab\replay.py --test-f8 --seconds 93`. Test mode uses 90 and 90.25 seconds for sessions at least 92 seconds long, otherwise 1.5 and 1.75 seconds. These are message targets. The recorded QPC dispatch determines the actual slot. Look for timing_ms on each clip. The final packet interval starts at dispatch and includes admission. Queue time runs from NVENC completion notification to the start of writing, including the handoff and any wait behind the preceding save. Stream copy includes launching FFmpeg and finalizing the MP4. Flush, validation and publication are timed separately. Dispatch-to-ready includes every stage.
+
 Use the M1 tools and NVIDIA machine from [M1 acceptance](M1-ACCEPTANCE.md). Run these commands from the repository root. The synthetic counter window closes automatically. The first line of the Python run identifies the new folder.
 
 ~~~powershell
@@ -31,6 +33,15 @@ Pass the printed folder to the offline checker with `py -3.12 -B lab\audit_repla
 - Ready times in replay.json start when the supervisor reads the clip header. They exclude waiting behind another save and cannot establish end-to-end hotkey latency.
 
 ## Evidence and remaining scope
+
+The 93-second thread-local F8 run in runs/M2-20261223-012512-433918 measured the following QPC intervals in milliseconds. The two messages were dispatched 250.40 ms apart. The older ready_ms field used a coarse timer in that run. Use timing_ms for this comparison.
+
+| Slot | Final packet | Queue | Stream copy | Flush | Validation | Publish | Dispatch to ready |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10801 | 9.99 | 0.56 | 96.11 | 3.40 | 303.41 | 0.51 | 413.97 |
+| 10831 | 9.41 | 154.34 | 93.78 | 3.43 | 338.53 | 0.43 | 599.91 |
+
+The offline audit decoded 7,202 and 7,232 distinct counter IDs with no timing errors. Every shared packet matched. At roughly 6.25 MB each these clips exercise the rolling timeline and concurrent saves but cannot establish throughput for a 300 MB gameplay clip.
 
 The 93-second run in runs/M2-20261223-011415-299537 used 1 MiB batches and returned 11,160 encoded frames with no encoder starvation. The pool allocated 8,060,928 bytes. All four saves had zero timing errors and every frame in each clip decoded to a distinct presented counter ID. All 7,200 packets shared by the two long clips were byte-identical. No continuous H.264 file was written.
 
