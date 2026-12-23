@@ -158,7 +158,7 @@ pub struct Library {
     first: bool,
     clips: Vec<Clip>,
     favorites: HashSet<String>,
-    page: usize,
+    scroll: f32,
     error: String,
     previews: HashMap<String, (Option<TextureHandle>, f64)>,
     pending: Option<Receiver<Preview>>,
@@ -228,7 +228,7 @@ impl Library {
             first,
             clips: vec![],
             favorites: read(&config.join("favorites.json")).unwrap_or_default(),
-            page: 0,
+            scroll: 0.,
             error: String::new(),
             previews: HashMap::new(),
             pending: None,
@@ -267,7 +267,7 @@ impl Library {
     fn switch(&mut self, earlier: bool, ctx: &Context) {
         self.earlier = earlier;
         self.first = false;
-        self.page = 0;
+        self.scroll = 0.;
         self.error.clear();
         self.clips.clear();
         self.previews.clear();
@@ -482,7 +482,7 @@ impl Library {
         let (dx, dy) = extra(ui);
         self.tick(ui.ctx());
         if reset {
-            self.page = 0;
+            self.scroll = 0.;
         }
         if button(ui, rect(783., 96., 177., 43.), "Choose folder", false) {
             self.choose(ui.ctx(), rec)
@@ -532,19 +532,6 @@ impl Library {
             .map(|(i, _)| i)
             .collect();
         let cols = (((1368. + dx) / 410.) as usize).clamp(1, 6);
-        let rows = (((580. + dy) / 260.) as usize).clamp(1, 4);
-        let capacity = cols * rows;
-        let width = (1368. + dx) / cols as f32;
-        let height = (580. + dy) / rows as f32;
-        self.page = self.page.min(ids.len().saturating_sub(1) / capacity);
-        if self.page > 0 && button(ui, rect(1122. + dx, 96., 127., 43.), "Previous", false) {
-            self.page -= 1;
-        }
-        if (self.page + 1) * capacity < ids.len()
-            && button(ui, rect(1258. + dx, 96., 113., 43.), "Next", false)
-        {
-            self.page += 1;
-        }
         if ids.is_empty() {
             let empty = if self.loading.is_some() {
                 "Looking for clips…"
@@ -555,20 +542,46 @@ impl Library {
             };
             text(ui, 36., 260., empty, 21., MUTED);
         }
-        let visible = &ids[(self.page * capacity)..ids.len().min((self.page + 1) * capacity)];
-        if self.previews.len() > 36 {
-            self.previews
-                .retain(|key, _| visible.iter().any(|&i| self.clips[i].id == *key));
+        let viewport = rect(24., 205., 1354. + dx, 584. + dy);
+        // The page is painted on a transformed layer. Hit-test the viewport in
+        // screen coordinates so the shell above it cannot swallow wheel events.
+        let screen = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        let area = screen * viewport;
+        if !rec.controls && ui.input(|i| i.pointer.hover_pos().is_some_and(|p| area.contains(p))) {
+            let delta = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            self.scroll = (self.scroll - delta / screen.scaling).max(0.);
         }
-        for (j, &i) in visible.iter().enumerate() {
-            let r = rect(
-                25. + (j % cols) as f32 * width,
-                211. + (j / cols) as f32 * height,
-                width - 18.,
-                height - 69.,
-            );
-            self.tile(ui, i, r, false);
-        }
+        let width = (viewport.width() - 12.) / cols as f32;
+        let height = ((width - 16.) * 9. / 16.).clamp(170., 345.) + 69.;
+        let mut body = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt("clip-scroll"));
+        body.set_clip_rect(viewport.intersect(ui.clip_rect()));
+        body.spacing_mut().item_spacing.y = 0.;
+        let view = ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .vertical_scroll_offset(self.scroll)
+            .show_rows(&mut body, height, ids.len().div_ceil(cols), |ui, rows| {
+                let first = rows.start * cols;
+                let end = (rows.end * cols).min(ids.len());
+                let visible = &ids[first.min(end)..end];
+                if self.previews.len() > 36 {
+                    self.previews
+                        .retain(|key, _| visible.iter().any(|&i| self.clips[i].id == *key));
+                }
+                let top = ui.cursor().top();
+                for (j, &index) in visible.iter().enumerate() {
+                    let r = rect(
+                        25. + (j % cols) as f32 * width,
+                        top + 5. + (j / cols) as f32 * height,
+                        width - 16.,
+                        height - 69.,
+                    );
+                    ui.push_id(index, |ui| self.tile(ui, index, r, false));
+                }
+            });
+        self.scroll = view.state.offset.y;
     }
 }
 
@@ -580,6 +593,52 @@ fn select_root(dir: &Path, config: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_scrolls_past_first_screen_and_resets_on_filter() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.go(1);
+        let mut lib = Library::load();
+        lib.last = Some(Instant::now());
+        for i in 0..50 {
+            let id = format!("Replay {i}");
+            lib.previews.insert(id.clone(), (None, 1.));
+            lib.clips.push(Clip {
+                path: PathBuf::from(format!("{i}.mp4")),
+                title: id.clone(),
+                id,
+                bytes: 1,
+                modified: SystemTime::now(),
+            });
+        }
+        app.shelf = Some(lib);
+        let draw = |app: &mut App, scroll: f32| {
+            let mut events = vec![Event::PointerMoved(pos2(600., 440.))];
+            if scroll != 0. {
+                events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., scroll),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(rect(0., 0., 1400., 860.)),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            );
+        };
+        draw(&mut app, 0.);
+        for _ in 0..25 {
+            draw(&mut app, -160.);
+        }
+        assert!(app.shelf.as_ref().unwrap().scroll > 600.);
+        app.shelf.as_mut().unwrap().clips.truncate(1);
+        draw(&mut app, 0.);
+        assert_eq!(app.shelf.as_ref().unwrap().scroll, 0.);
+    }
     #[test]
     fn folders_bookmarks_and_incomplete_saves() {
         let root = std::env::temp_dir().join(format!(

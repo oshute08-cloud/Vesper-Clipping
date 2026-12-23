@@ -116,9 +116,20 @@ fn nonce() -> u128 {
         .as_nanos()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Routes([bool; 3]);
+impl Default for Routes {
+    fn default() -> Self {
+        Self([true, false, false])
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Recorder {
+    routes: Routes,
+    #[serde(skip)]
+    levels: [i16; 3],
     pub hotkey: hotkey::Hotkey,
     #[serde(skip)]
     pub editor: hotkey::Editor,
@@ -151,6 +162,70 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    pub fn audio_label(&self) -> String {
+        let names: Vec<_> = TRACKS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| self.routes.0[i].then_some(*name))
+            .collect();
+        if names.is_empty() {
+            "Video only".into()
+        } else {
+            names.join(" + ")
+        }
+    }
+    pub fn audio_panel(&mut self, ui: &mut Ui, area: Rect) {
+        let width = (area.width() - 16.) / 3.;
+        for (i, name) in TRACKS.iter().enumerate() {
+            let x = area.left() + (width + 8.) * i as f32;
+            let enabled = self.routes.0[i];
+            let level = self.levels[i];
+            if self.active {
+                let state = if !enabled {
+                    "Off"
+                } else if level == -1 {
+                    "Unavailable"
+                } else if level < 0 {
+                    "Connecting"
+                } else {
+                    "On"
+                };
+                text(
+                    ui,
+                    x,
+                    area.top() + 16.,
+                    format!("{name}   ·   {state}"),
+                    18.,
+                    if enabled && level == -1 {
+                        Color32::LIGHT_RED
+                    } else {
+                        WHITE
+                    },
+                );
+                for k in 0..25 {
+                    let on =
+                        enabled && level > 0 && (k as f32) < 25. * (level as f32 / 100.).sqrt();
+                    ui.painter().rect_filled(
+                        rect(
+                            x + k as f32 * width / 25.,
+                            area.top() + 40.,
+                            width / 25. - 3.,
+                            12.,
+                        ),
+                        2,
+                        if on { WHITE } else { LINE },
+                    );
+                }
+            } else if button(
+                ui,
+                rect(x, area.top(), width, 39.),
+                format!("{name}  {}", if enabled { "On" } else { "Off" }),
+                enabled,
+            ) {
+                self.routes.0[i] = !enabled;
+            }
+        }
+    }
     pub fn title(&self) -> &str {
         if self.active && self.armed {
             self.chosen.as_ref().map_or("", |w| w.title.trim())
@@ -198,6 +273,7 @@ impl Recorder {
         fs::create_dir_all(base.join("runs"))?;
         fs::create_dir(base.join("runs").join(&name))?;
         let mut child = command
+            .env("VESPER_AUDIO", self.audio_label().replace(" + ", ","))
             .env("VESPER_CLIP_KEY", self.hotkey.0.to_string())
             .current_dir(&base)
             .creation_flags(CREATE_NO_WINDOW)
@@ -225,6 +301,7 @@ impl Recorder {
         self.id = id;
         self.status = "Starting window replay…".into();
         self.active = true;
+        self.levels = [-2; 3];
         self.armed = false;
         self.saved = 0;
         self.latest.clear();
@@ -266,6 +343,11 @@ impl Recorder {
             self.chosen = identify(hwnd as HWND).filter(|w| w.pid == pid && w.born == born);
         }
         let folder = self.folder();
+        if let Ok(meters) = fs::read_to_string(folder.join("levels")) {
+            for (level, value) in self.levels.iter_mut().zip(meters.split_whitespace()) {
+                *level = value.parse::<i16>().unwrap_or(-1).clamp(-2, 100);
+            }
+        }
         if let Ok(log) = fs::read_to_string(folder.join("events")) {
             self.apply(&log);
         }
@@ -398,7 +480,7 @@ impl Recorder {
             54.,
             182.,
             if self.active {
-                "Only the selected window is captured. No audio is recorded."
+                "Only the selected window and enabled audio sources are captured."
             } else {
                 "Choose one visible window. Capture starts only when you press Start."
             },
@@ -487,6 +569,7 @@ impl Recorder {
                 20.,
                 MUTED,
             );
+            self.audio_panel(ui, rect(54., 626. + dy, 790. + dx, 62.));
             if self.armed
                 && draw_button(
                     ui,
@@ -502,14 +585,11 @@ impl Recorder {
         text(ui, x, 135., "Window replay", 26., WHITE);
         text(ui, x, 193., "1080p   /   120 fps   /   NVENC", 19., WHITE);
         text(ui, x, 232., "60 s history   /   Until stopped", 18., MUTED);
-        text(
-            ui,
-            x,
-            271.,
-            "Video only   ·   Includes window content",
-            18.,
-            MUTED,
-        );
+        if self.active {
+            text(ui, x, 271., self.audio_label(), 18., MUTED);
+        } else {
+            self.audio_panel(ui, rect(x, 250., 402., 42.));
+        }
         text(
             ui,
             x,
@@ -558,7 +638,7 @@ impl Recorder {
         if !self.active
             && button(
                 ui,
-                rect(x, 291., 402., 34.),
+                rect(x, 294., 402., 32.),
                 format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
                 false,
             )
@@ -623,6 +703,7 @@ impl Recorder {
             .show(ctx, |ui| {
                 ui.set_width(360.);
                 ui.heading("Capture controls");
+                ui.label(self.audio_label());
                 ui.add_space(8.);
                 ui.label(self.message());
                 ui.add_space(12.);
@@ -829,6 +910,10 @@ mod tests {
         assert_eq!(recorder.saved, 1);
         assert!(recorder.latest_path().unwrap().is_file());
         assert!(recorder.latest.starts_with("Vesper-"));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(recorder.folder().join("replay.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["clips"][0]["tracks"], serde_json::json!(["Game"]));
         assert!(!recorder.folder().join(&recorder.latest).exists());
         assert!(counter.wait().unwrap().success());
     }

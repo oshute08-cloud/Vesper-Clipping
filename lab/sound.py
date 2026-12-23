@@ -1,0 +1,225 @@
+"""Timestamped, bounded replay audio. Only named, explicitly enabled routes."""
+from collections import deque
+import contextlib
+import ctypes as ct
+import os
+import struct
+import subprocess as sp
+import threading
+import time
+import uuid
+
+RATE = 48000
+ROUTES = ('Game', 'Mic', 'Discord')
+
+
+class Track:
+    def __init__(self, name):
+        self.name = name
+        self.packets = deque(maxlen=20000)
+        self.lock = threading.Lock()
+        self.end = self.missing = self.discontinuities = 0
+        self.live = False
+        self.opened = False
+        self.peak = 0
+        self.buffered = 0
+
+    def append(self, stamp, position, flags, data):
+        # Audio timestamps use QPC in 100 ns units. Ignore packets the
+        # endpoint explicitly labels untrustworthy instead of shifting time.
+        if not stamp or flags & 4:
+            self.missing += len(data)//4
+            return
+        start = (stamp*RATE+5000000)//10000000
+        count = len(data)//4
+        with self.lock:
+            if self.packets:
+                prev, pos, pcm = self.packets[-1]
+                # Some process loopbacks return a fixed zero device position.
+                if flags & 1 or ((pos or position) and pos+len(pcm)//4 != position):
+                    self.discontinuities += 1
+                elif abs(start-self.end) <= 2:
+                    start = self.end
+                if start < prev:
+                    self.missing += count
+                    return
+            self.end = start+count
+            if len(self.packets)==self.packets.maxlen:
+                self.buffered -= len(self.packets.popleft()[2])
+            self.packets.append((start, position, data))
+            self.buffered += len(data)
+            while self.packets and (self.packets[0][0] < start-100*RATE or self.buffered>100*RATE*4):
+                self.buffered -= len(self.packets.popleft()[2])
+        samples = memoryview(data).cast('h')
+        self.peak = max(self.peak, max(samples), -min(samples))
+
+    def read(self, child):
+        with child.stdout as source:
+            if source.read(4) != b'PCM1':
+                return
+            self.opened = self.live = True
+            try:
+                while True:
+                    header = source.read(24)
+                    if len(header) != 24:
+                        break
+                    stamp, position, frames, flags = struct.unpack('<QQII', header)
+                    if not 0 < frames <= RATE:
+                        break
+                    pcm = source.read(frames*4)
+                    if len(pcm) != frames*4:
+                        break
+                    self.append(stamp, position, flags, pcm)
+            finally:
+                self.live = False
+
+    def cut(self, start, count):
+        with self.lock:
+            packets = list(self.packets)
+        result = bytearray(count*4)
+        written = cursor = 0
+        for stamp, _, data in packets:
+            offset = stamp-start
+            if offset >= count:
+                break
+            begin = max(cursor, offset)
+            end = min(count, offset+len(data)//4)
+            if end > begin:
+                result[begin*4:end*4] = data[(begin-offset)*4:(end-offset)*4]
+                written += end-begin
+                cursor = end
+        return result, count-written
+
+
+class Audio:
+    def __init__(self):
+        self.tracks = []
+        self.workers = []
+
+    def start(self, binary, pid, born, owner):
+        for name in ROUTES:
+            if name not in os.environ.get('VESPER_AUDIO', '').split(','):
+                continue
+            track = Track(name)
+            self.tracks.append(track)
+            try:
+                child = sp.Popen([binary, name, str(pid), str(born), str(owner), str(os.getpid())],
+                                 creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.DEVNULL)
+            except OSError:
+                continue
+            worker = threading.Thread(target=track.read, args=(child,), daemon=True)
+            self.workers.append((child, worker))
+            worker.start()
+
+    def close(self):
+        for child, worker in self.workers:
+            try:
+                child.wait(timeout=1)
+            except sp.TimeoutExpired:
+                child.kill()
+                child.wait()
+            worker.join(timeout=1)
+
+    def meters(self):
+        values = []
+        for name in ROUTES:
+            track = next((t for t in self.tracks if t.name == name), None)
+            if not track:
+                values.append(-2)
+            else:
+                values.append(min(100, track.peak*100//32768) if track.live else -1)
+                track.peak = 0
+        return ' '.join(map(str, values))
+
+    def snapshot(self, first, last, origin, freq):
+        start = (origin*RATE+freq//2)//freq + first*400
+        samples = (last-first+1)*400
+        # Let the trailing WASAPI event arrive, without delaying the GPU thread.
+        limit = time.monotonic()+.085
+        while any(t.live and t.end < start+samples for t in self.tracks) and time.monotonic()<limit:
+            time.sleep(.004)
+        tracks, report = {}, {}
+        for t in self.tracks:
+            if not t.opened:
+                report[t.name] = {'unavailable': True}
+                continue
+            pcm, gap = t.cut(start, samples)
+            report[t.name] = dict(samples=samples, padded=gap, discontinuities=t.discontinuities,
+                                  rejected_samples=t.missing)
+            tracks[t.name] = pcm
+        return tracks, report
+
+
+# Unidirectional local pipes keep raw voice data out of temporary files.
+# The mux process has its own watchdog. Only these per-save workers write to it.
+class Feed:
+    def __init__(self, data):
+        self.path = '\\\\.\\pipe\\vesper-' + uuid.uuid4().hex
+        self.data = data
+        self.cancel = threading.Event()
+        self.sent = False
+        self.kernel = k = ct.WinDLL('kernel32', use_last_error=True)
+        k.CreateNamedPipeW.restype = ct.c_void_p
+        self.handle = ct.c_void_p(k.CreateNamedPipeW(self.path, 2 | 0x80000, 1 | 8, 1,
+                                                    262144, 0, 0, None))
+        if self.handle.value == ct.c_void_p(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        self.thread = threading.Thread(target=self.write, daemon=True)
+        self.thread.start()
+
+    def write(self):
+        k, handle = self.kernel, self.handle
+        try:
+            while not self.cancel.is_set():
+                if k.ConnectNamedPipe(handle, None) or ct.get_last_error() == 535:
+                    break
+                if ct.get_last_error() != 536:
+                    return
+                self.cancel.wait(.003)
+            offset = 0
+            written = ct.c_ulong()
+            buf = (ct.c_char*len(self.data)).from_buffer(self.data)
+            while offset < len(buf) and not self.cancel.is_set():
+                if not k.WriteFile(handle, ct.byref(buf, offset), min(65536, len(buf)-offset),
+                                   ct.byref(written), None):
+                    return
+                offset += written.value
+                if not written.value:
+                    self.cancel.wait(.002)
+            if offset == len(buf):
+                self.sent = bool(k.FlushFileBuffers(handle))
+        finally:
+            k.CloseHandle(handle)
+
+    def close(self):
+        self.cancel.set()
+        self.thread.join(timeout=1)
+
+
+@contextlib.contextmanager
+def inputs(tracks):
+    with contextlib.ExitStack() as stack:
+        args, maps, feeds = [], [], []
+        for index, (name, data) in enumerate(tracks.items(), 1):
+            feed = Feed(data)
+            stack.callback(feed.close)
+            feeds.append(feed)
+            args += ['-f', 's16le', '-ar', '48000', '-ac', '2', '-i', feed.path]
+            maps += ['-map', f'{index}:a:0']
+        names = list(tracks)
+        if len(names)>1:
+            sources = ''.join(f'[{i}:a]' for i in range(1,len(names)+1))
+            args += ['-filter_complex', sources+f'amix=inputs={len(names)}:normalize=0,alimiter=latency=1[mix]']
+            maps = ['-map', '[mix]'] + maps
+            names.insert(0, 'Mix')
+        for i, name in enumerate(names):
+            maps += [f'-metadata:s:a:{i}', 'handler_name='+name, f'-b:a:{i}',
+                     '128k' if name=='Mic' else '192k', f'-ac:a:{i}', '1' if name=='Mic' else '2',
+                     f'-disposition:a:{i}', 'default' if i==0 else '0']
+        if names:
+            maps += ['-c:a', 'aac', '-ar', '48000']
+        yield args, maps, names
+        for feed in feeds:
+            feed.thread.join(timeout=1)
+            if not feed.sent:
+                raise OSError('Audio transfer failed')

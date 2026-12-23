@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import threading
+from sound import Audio
 
 from replay import ROOT, BIN, HIDDEN, receive, receive_live, measure_saves
 
@@ -35,6 +36,7 @@ class StatusFile:
 
 
 def record(folder, hwnd, pid, born, seconds=120, owner=None):
+    audio = Audio()
     status = StatusFile(folder)
     lock = threading.Lock()
     latest = ''
@@ -82,6 +84,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
 
     def control(child):
         polls = 0
+        previous = None
         while not done.wait(.04):
             try:
                 if (folder / 'stop').exists():
@@ -90,6 +93,16 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     return
                 if owner:
                     polls += 1
+                    if polls % 4 == 0 and audio.tracks:
+                        levels = audio.meters()
+                        if levels != previous:
+                            try:
+                                temp = folder / 'levels.new'
+                                temp.write_text(levels, encoding='ascii')
+                                temp.replace(folder / 'levels')
+                                previous = levels
+                            except OSError:
+                                pass
                     if polls % 25 == 0:
                         status.flush()
                     continue
@@ -119,15 +132,17 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
             thread.start()
         try:
             if owner:
+                audio.start(BIN / 'audio.exe', pid, born, child.pid)
                 destination = os.environ.get('VESPER_CLIP_DIR')
                 report = receive_live(child.stdout, Path(destination) if destination else folder,
-                                      event, session=folder.name[7:] if destination else None)
+                                      event, session=folder.name[7:] if destination else None, audio=audio)
             else:
                 report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
             if child.wait(timeout=10):
                 raise RuntimeError('Capture failed')
         finally:
             done.set()
+            audio.close()
             child.stdout.close()
             try:
                 child.wait(timeout=10)

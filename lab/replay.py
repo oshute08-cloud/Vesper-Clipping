@@ -16,6 +16,7 @@ import time
 import uuid
 
 from measure import packet_grid
+import sound
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'target' / 'release'
@@ -35,7 +36,7 @@ def ticks():
 
 def validate(path, frames):
     info = json.loads(sp.check_output([
-        PROBE, '-v', 'error', '-show_entries',
+        PROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
         'stream=time_base,codec_name,width,height,has_b_frames,duration_ts:packet=pts,dts,duration,flags,pos,size',
         '-of', 'json', path], timeout=20, creationflags=HIDDEN))
     grid = packet_grid(info, Fraction(frames, 120))
@@ -63,7 +64,7 @@ def validate(path, frames):
     return grid
 
 
-def mux(source, size, path, frames, batch=262144):
+def mux(source, size, path, frames, batch=262144, tracks=None):
     stamps = {'writer': ticks()}
     if path.exists():
         raise FileExistsError(path)
@@ -71,8 +72,9 @@ def mux(source, size, path, frames, batch=262144):
     started = time.perf_counter()
     checked = False
     try:
-        with sp.Popen([FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
-                       '-r', '120', '-i', 'pipe:0', '-map', '0:v:0', '-an', '-c:v', 'copy',
+        with sound.inputs(tracks or {}) as (inputs, maps, names), sp.Popen([
+                       FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
+                       '-r', '120', '-i', 'pipe:0', *inputs, '-map', '0:v:0', *maps, '-c:v', 'copy',
                        '-video_track_timescale', '120000', '-f', 'mp4', temp],
                       stdin=sp.PIPE, creationflags=HIDDEN) as writer:
             watchdog = threading.Timer(30, writer.kill)
@@ -94,6 +96,20 @@ def mux(source, size, path, frames, batch=262144):
             os.fsync(file.fileno())
         stamps['flushed'] = ticks()
         report = validate(temp, frames)
+        if names:
+            streams = json.loads(sp.check_output([
+                PROBE, '-v', 'error', '-select_streams', 'a', '-show_streams',
+                '-of', 'json', temp], timeout=10, creationflags=HIDDEN))['streams']
+            if len(streams) != len(names):
+                raise ValueError('Missing audio stream')
+            for name, stream in zip(names, streams):
+                if (stream['codec_name'] != 'aac' or stream['sample_rate'] != '48000'
+                        or stream['channels'] != (1 if name == 'Mic' else 2)
+                        or stream['tags']['handler_name'] != name
+                        or abs(float(stream['duration'])-frames/120) > .022
+                        or abs(float(stream['start_time'])) > .002):
+                    raise ValueError('Invalid audio track')
+            report['tracks'] = names
         stamps['validated'] = ticks()
         checked = True
         # Windows rename is non-replacing. Preserve validated partials on failure.
@@ -177,7 +193,7 @@ class Payload:
             self.read(262144)
 
 
-def receive_live(source, folder, event, batch=262144, session=None):
+def receive_live(source, folder, event, batch=262144, session=None, audio=None):
     recent = deque(maxlen=128)
     saved = failed = 0
     previous = -1
@@ -200,9 +216,15 @@ def receive_live(source, folder, event, batch=262144, session=None):
         filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
         path = folder / filename
         try:
-            if shutil.disk_usage(folder).free < size+2_000_000:
+            if shutil.disk_usage(folder).free < size+(10_000_000 if audio and audio.tracks else 2_000_000):
                 raise OSError(28, 'Insufficient free space')
-            clip = mux(payload, size, path, last-first+1, batch)
+            if audio and audio.tracks:
+                tracks, diagnostics = audio.snapshot(first,last,origin,freq)
+                clip = mux(payload, size, path, last-first+1, batch, tracks)
+                clip['audio'] = diagnostics
+                del tracks
+            else:
+                clip = mux(payload, size, path, last-first+1, batch)
         except (OSError, sp.SubprocessError, ValueError, RuntimeError, KeyError) as error:
             # Keep the reader aligned without retaining a second copy of the clip.
             payload.drain()

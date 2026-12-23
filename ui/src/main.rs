@@ -603,7 +603,7 @@ impl App {
                 ui,
                 30.,
                 833. + dy,
-                "Window replay    /    1080p    /    120 fps",
+                format!("Window replay    /    {}", self.recorder.audio_label()),
                 17.,
                 WHITE,
             );
@@ -738,10 +738,11 @@ impl App {
             if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
                 self.source();
             }
+            let sound = self.recorder.audio_label();
             for (i, (label, value)) in [
                 ("Quality", "1080p    ·    120 fps"),
                 ("History", "60 seconds"),
-                ("Audio", "Video only"),
+                ("Audio", sound.as_str()),
             ]
             .into_iter()
             .enumerate()
@@ -1111,6 +1112,20 @@ impl App {
             23.,
             WHITE,
         );
+        #[cfg(windows)]
+        if self.shelf.is_some() && output == Output::Capture {
+            self.recorder
+                .audio_panel(ui, rect(48., 665. + dy, 813. + dx, 60.));
+            text(
+                ui,
+                48.,
+                740. + dy,
+                "Game uses the selected application. Mic uses your default input. Set before recording.",
+                17.,
+                MUTED,
+            );
+            return;
+        }
         for (i, name) in TRACKS.iter().enumerate() {
             let track = 250. + dx / 3.;
             let x = 48. + i as f32 * (track + 29.);
@@ -1866,6 +1881,10 @@ impl eframe::App for App {
         }
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         #[cfg(windows)]
+        let watching = self.shelf.as_ref().is_some_and(|s| s.player.is_some());
+        #[cfg(not(windows))]
+        let watching = false;
+        #[cfg(windows)]
         {
             let rounded = !full && !ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             if self.rounded != Some(rounded) {
@@ -1874,6 +1893,7 @@ impl eframe::App for App {
             }
         }
         if self.review.is_none()
+            && !watching
             && !self.binding()
             && !self.confirm_stop
             && ctx.input(|i| {
@@ -1945,6 +1965,13 @@ impl App {
                 self.query.clear();
                 self.favorite_only = false;
             }
+        }
+        #[cfg(windows)]
+        if let Some(movie) = self.shelf.as_mut().and_then(|s| s.player.as_mut())
+            && movie.fullscreen
+        {
+            movie.immersive(ctx);
+            return;
         }
         let now = Instant::now();
         if self.playing

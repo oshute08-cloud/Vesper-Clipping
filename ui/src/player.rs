@@ -83,6 +83,9 @@ pub struct Player {
     rate: usize,
     scrub: Option<f64>,
     error: bool,
+    pub fullscreen: bool,
+    restore_full: bool,
+    last_move: Instant,
 }
 
 impl Drop for Player {
@@ -108,6 +111,9 @@ impl Player {
             rate: 1,
             scrub: None,
             error: false,
+            fullscreen: false,
+            restore_full: false,
+            last_move: Instant::now(),
         })
     }
     fn poll(&mut self) {
@@ -128,11 +134,72 @@ impl Player {
             unsafe { vesper_place(self.handle.as_ptr(), x, y, w, h) }
         }
     }
+    fn toggle_full(&mut self, ctx: &Context) {
+        if !self.fullscreen {
+            self.restore_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        }
+        self.fullscreen = !self.fullscreen;
+        self.last_move = Instant::now();
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+            self.fullscreen || self.restore_full,
+        ));
+        ctx.request_repaint();
+    }
+    pub fn immersive(&mut self, ctx: &Context) {
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                let area = ui.max_rect();
+                let scale = (area.width() / 1400.).min(area.height() / 860.);
+                let size = area.size() / scale;
+                let layer = LayerId::new(Order::Middle, Id::new("fullscreen-clip"));
+                ctx.set_transform_layer(layer, emath::TSTransform::new(area.min.to_vec2(), scale));
+                let bounds = Rect::from_min_size(Pos2::ZERO, size);
+                let mut canvas = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(bounds));
+                canvas.set_clip_rect(bounds);
+                self.show(&mut canvas, "", false);
+            });
+    }
     pub fn show(&mut self, ui: &mut Ui, title: &str, blocked: bool) -> bool {
         self.poll();
-        let (dx, dy) = extra(ui);
-        if button(ui, rect(25., 96., 174., 43.), "‹   Library", false)
-            || (!blocked && ui.input(|i| i.key_pressed(Key::Escape)))
+        let full = self.fullscreen;
+        let (dx, mut dy) = extra(ui);
+        if full {
+            dy -= 16.;
+        }
+        if ui.input(|i| {
+            i.pointer.delta() != Vec2::ZERO || i.pointer.any_down() || !i.keys_down.is_empty()
+        }) {
+            self.last_move = Instant::now();
+        }
+        let hide = full && self.state == 2 && self.last_move.elapsed() > Duration::from_secs(2);
+        let toggle = !blocked
+            && ui.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event,
+            Event::Key{key,pressed:true,repeat:false,modifiers,..}
+            if modifiers.is_none() && (matches!(key,Key::F|Key::F11)||(full && *key==Key::Escape)))
+                })
+            });
+        if toggle
+            || (!hide
+                && button(
+                    ui,
+                    rect(602. + dx * 0.5, 733. + dy, 178., 44.),
+                    if full {
+                        "Exit fullscreen"
+                    } else {
+                        "Fullscreen"
+                    },
+                    false,
+                ))
+        {
+            self.toggle_full(ui.ctx());
+            return false;
+        }
+        if !full
+            && (button(ui, rect(25., 96., 174., 43.), "‹   Library", false)
+                || (!blocked && ui.input(|i| i.key_pressed(Key::Escape))))
         {
             return true;
         }
@@ -147,18 +214,32 @@ impl Player {
                 MUTED,
             );
         }
-        let video = rect(26., 155., 1348. + dx, 525. + dy);
-        media_slot(ui, video);
+        let video = if full {
+            let mut area = ui.max_rect();
+            if !hide {
+                area.max.y -= 128.;
+            }
+            area
+        } else {
+            let r = rect(26., 155., 1348. + dx, 525. + dy);
+            media_slot(ui, r);
+            r.shrink(5.)
+        };
         let map = ui
             .ctx()
             .layer_transform_to_global(ui.layer_id())
             .unwrap_or_default();
-        let screen = map * video.shrink(5.);
+        let screen = map * video;
         let scale = ui.ctx().pixels_per_point();
         self.place(
             [screen.left(), screen.top(), screen.width(), screen.height()]
                 .map(|v| (v * scale).round() as i32),
         );
+        if hide {
+            ui.ctx().set_cursor_icon(CursorIcon::None);
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+            return false;
+        }
         let track = rect(33., 695. + dy, 1334. + dx, 26.);
         let response = ui
             .interact(track, ui.id().with("timeline"), Sense::click_and_drag())
@@ -279,7 +360,7 @@ mod tests {
                 0,
                 windows_sys::w!("STATIC"),
                 windows_sys::w!("Vesper playback test"),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW,
                 100,
                 100,
                 680,
@@ -328,6 +409,64 @@ mod tests {
         wait(&mut movie, |m| (7.9..8.2).contains(&m.position));
         assert!(movie.command(1, 0.));
         wait(&mut movie, |m| m.state == 2 && m.position > 8.3);
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.go(1);
+        let mut shelf = library::Library::load();
+        shelf.player = Some(movie);
+        app.shelf = Some(shelf);
+        let draw = |app: &mut App, full: bool, key: Option<Key>| {
+            let mut input = RawInput {
+                screen_rect: Some(rect(0., 0., 1920., 1080.)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .fullscreen = Some(full);
+            if key.is_none() {
+                input.events.push(Event::Key {
+                    key: Key::F,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            if let Some(key) = key {
+                input.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            ctx.run(input, |ctx| app.draw(ctx))
+        };
+        let entering = draw(&mut app, false, Some(Key::F));
+        assert!(
+            entering.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Fullscreen(true)))
+        );
+        let movie = app.shelf.as_mut().unwrap().player.as_mut().unwrap();
+        assert!(movie.fullscreen);
+        movie.last_move -= Duration::from_secs(4);
+        draw(&mut app, true, None);
+        let movie = app.shelf.as_ref().unwrap().player.as_ref().unwrap();
+        assert_eq!(movie.bounds, [0, 0, 1920, 1080]);
+        let leaving = draw(&mut app, true, Some(Key::Escape));
+        assert!(
+            leaving.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Fullscreen(false)))
+        );
+        let movie = app.shelf.as_mut().unwrap().player.take().unwrap();
+        assert!(!movie.fullscreen);
         drop(movie);
         unsafe {
             DestroyWindow(hwnd);

@@ -1,0 +1,23 @@
+# Audio and playback
+
+Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1` and keep `audio.exe` alongside `wgc.exe`. The checkout, Python and pinned FFmpeg tools are still required.
+
+## Recording
+
+1. Open **Capture → Game window replay**. Choose a window and check Game, Mic and Discord before pressing Start. Stop capture to change sources. The selections follow the running session into the tray. A fresh launch enables only Game.
+2. Game includes the selected process and its descendants. Mic uses the Windows default recording endpoint. Discord needs a running Discord.exe with one identifiable root. The two application routes use process loopback. There is no desktop fallback. Capturing a non-game application can include all of its process-tree audio, even outside the selected window.
+3. Check the live level indicators. Unavailable sources that never opened are omitted. Gaps on an opened route are padded with silence. Restart capture after a disconnect, default device change or Discord restart. Stop capture before leaving a session if you enabled a microphone. Closing to tray keeps capture active.
+4. Save with the configured shortcut or Save replay. A single available source is the default AAC track. Multiple available sources produce a default Mix for playback plus independent named Game, Mic and/or Discord tracks for editing. Muting the player does not mute recording. Previously silent MP4s remain silent.
+
+## Library
+
+Scroll through one continuous grid. Search and favourites stay above it. Open a clip and choose Fullscreen or press F or F11. The controls hide after two seconds during playback. Move the pointer to reveal them. Esc exits clip fullscreen first and returns to the grid on a second press. Space pauses and the left and right arrows skip five seconds.
+
+## Implementation and evidence
+
+Each active source has a WASAPI helper tied to both the capture worker and Python bridge. Windows supplies 48 kHz signed stereo PCM and QPC timestamps in 100 ns units. The bridge keeps up to 100 seconds, 20,000 packets and 19.2 MB of PCM per source, separate from the compressed video arena. A snapshot uses the actual first and last video slots, including the preceding keyframe. Each slot covers 400 samples. Untrusted timestamps are rejected. Short gaps are padded and overlaps trimmed. Named pipes feed FFmpeg on save without writing raw audio files. Video stays stream copied. The writer checks track order, codec, sample rate, channel count, start, duration and the 120 Hz video grid before publishing.
+
+- Run the regular verify command for synthetic tone isolation, clock alignment, wrap, the video grid and scrolling. A separate 60 s fixture produced 7,200 video frames with zero grid errors and all four AAC streams in about 1.38 s of writer time. This is a synthetic measurement.
+- `py -3.12 -B lab/audio_probe.py` plays a quiet three-second synthetic tone and captures only its own player tree. The 600 Hz component measured 40.61 against 0.04 at 900 Hz. The sampled second needed zero padding.
+- The desktop counter test saved 185 video frames and 74,000 Game samples in session 1798036495993432700. The counter has no intended sound. The separate desktop playback test exercises seek, pause, fullscreen sizing and Esc on a silent Siege recording.
+- Live mic and Discord conversations were not recorded for testing. Long-run drift, endpoint recovery, real simultaneous route isolation, FilmCraft edits and gameplay cost still need validation. This implementation encodes AAC at save time. Continuous AAC encoding, gradual clock correction and per-track playback controls remain open.
