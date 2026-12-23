@@ -1,0 +1,153 @@
+"""M2 synthetic-only replay. Save marks are inclusive 120 Hz slot indices."""
+import argparse
+from datetime import datetime
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import threading
+import time
+import uuid
+
+from measure import packet_grid
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / 'target' / 'release'
+FF = ROOT / '.tools' / 'ffmpeg.exe'
+PROBE = FF.with_name('ffprobe.exe')
+HIDDEN = getattr(sp, 'CREATE_NO_WINDOW', 0)
+
+
+def validate(path, frames):
+    info = json.loads(sp.check_output([
+        PROBE, '-v', 'error', '-show_entries',
+        'stream=time_base,codec_name,width,height,has_b_frames,duration_ts:packet=pts,dts,duration,flags,pos,size',
+        '-of', 'json', path], timeout=20, creationflags=HIDDEN))
+    grid = packet_grid(info, Fraction(frames, 120))
+    s = grid['stream']
+    if (grid['grid_errors'] or not grid['expected_packet_count']
+            or (s['codec_name'], s['width'], s['height'], s['has_b_frames']) != ('h264', 1920, 1080, 0)
+            or int(s['duration_ts']) * Fraction(s['time_base']) != Fraction(frames, 120)
+            or 'K' not in info['packets'][0]['flags']):
+        raise ValueError('Unexpected replay stream or timeline')
+    limit = path.stat().st_size
+    end = 0
+    for packet in info['packets']:
+        start, size = int(packet['pos']), int(packet['size'])
+        if start < end or size <= 0 or start + size > limit:
+            raise ValueError('Invalid MP4 packet extent')
+        end = start + size
+    for index in {0, frames-1}:
+        # Seek just before the requested PTS to avoid rounding past the end.
+        pixel = sp.check_output([
+            FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/120),
+            '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
+            '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=HIDDEN)
+        if len(pixel) != 4:
+            raise ValueError('Replay boundary did not decode')
+    return grid
+
+
+def mux(source, size, path, frames, batch=262144):
+    if path.exists():
+        raise FileExistsError(path)
+    temp = path.with_name(f'.{path.stem}-{uuid.uuid4().hex}.partial')
+    started = time.monotonic()
+    checked = False
+    try:
+        with sp.Popen([FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
+                       '-r', '120', '-i', 'pipe:0', '-map', '0:v:0', '-an', '-c:v', 'copy',
+                       '-video_track_timescale', '120000', '-f', 'mp4', temp],
+                      stdin=sp.PIPE, creationflags=HIDDEN) as writer:
+            watchdog = threading.Timer(30, writer.kill)
+            watchdog.start()
+            try:
+                with writer.stdin as pipe:
+                    while size:
+                        block = source.read(min(batch, size))
+                        if not block:
+                            raise EOFError('Truncated snapshot')
+                        pipe.write(block)
+                        size -= len(block)
+                if writer.wait(timeout=30):
+                    raise RuntimeError('MP4 stream copy failed')
+            finally:
+                watchdog.cancel()
+        with temp.open('r+b') as file:
+            os.fsync(file.fileno())
+        report = validate(temp, frames)
+        checked = True
+        # Windows rename is non-replacing. Preserve validated partials on failure.
+        if os.name == 'nt':
+            temp.rename(path)
+        else:
+            os.link(temp, path)
+            temp.unlink()
+        return dict(report, file=path.name, ready_ms=round((time.monotonic()-started)*1000, 2))
+    finally:
+        if not checked:
+            temp.unlink(missing_ok=True)
+
+
+def receive(source, folder, marks, batch):
+    clips = []
+    for mark in marks:
+        header = source.readline(128)
+        match = re.fullmatch(rb'CLIP (\d+) (\d+) (\d+)\n', header)
+        if not match:
+            raise ValueError(f'Missing replay at slot {mark}')
+        first, last, size = map(int, match.groups())
+        if (first != max(0, mark+1-7200)//120*120 or last != mark
+                or not 0 < size <= 480000000):
+            raise ValueError('Unexpected save range')
+        report = mux(source, size, folder / f'replay-{mark}.mp4', last-first+1, batch)
+        clips.append(dict(report, first=first, last=last, bytes=size))
+        print('Ready', clips[-1], flush=True)
+    end = re.fullmatch(rb'END (\d+) (\d+)\n', source.readline(128))
+    if not end:
+        raise ValueError('Incomplete replay session')
+    allocated, live = map(int, end.groups())
+    return dict(clips=clips, allocated=allocated, live=live, native=json.load(source))
+
+
+def run(seconds, marks, batch):
+    folder = ROOT / 'runs' / datetime.now().strftime('M2-%Y%m%d-%H%M%S-%f')
+    folder.mkdir(parents=True)
+    print(folder, flush=True)
+    with sp.Popen([BIN / 'counter.exe', '240', str(seconds+5), folder / 'trace.csv', '--levels'],
+                  stdout=sp.PIPE, text=True, creationflags=HIDDEN) as counter:
+        for line in counter.stdout:
+            match = re.match(r'hwnd=(\d+)', line)
+            if match:
+                break
+        else:
+            raise RuntimeError('Synthetic counter unavailable')
+        time.sleep(1)
+        command = [BIN / 'wgc.exe', match[1], str(counter.pid), str(seconds), '2', '20000',
+                   folder / 'wgc.csv', '--replay', '6', '1', '0', 'cs16', ','.join(map(str, marks))]
+        with sp.Popen(command, stdout=sp.PIPE, creationflags=HIDDEN) as capture:
+            watchdog = threading.Timer(seconds+65, capture.kill)
+            watchdog.start()
+            try:
+                report = receive(capture.stdout, folder, marks, batch)
+                if capture.wait(timeout=5) or report['native']['converted'] != seconds*120:
+                    raise RuntimeError('Incomplete native session')
+            finally:
+                watchdog.cancel()
+        if counter.wait(timeout=10) or (folder / 'native.h264').exists():
+            raise RuntimeError('Unexpected counter or continuous output')
+    (folder / 'replay.json').write_text(json.dumps(report, indent=2))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seconds', type=int, default=5)
+    parser.add_argument('--marks', type=int, nargs='+', default=[239, 269])
+    parser.add_argument('--batch', type=int, choices=[262144, 1048576], default=262144)
+    args = parser.parse_args()
+    if not (1 <= args.seconds <= 120 and args.marks == sorted(set(args.marks))
+            and 0 <= args.marks[0] <= args.marks[-1] < args.seconds*120 and len(args.marks) <= 32):
+        parser.error('Specify 1–120 seconds and up to 32 increasing slot numbers in that range')
+    run(args.seconds, args.marks, args.batch)

@@ -1,5 +1,6 @@
 #pragma once
 #include <nvEncodeAPI.h>
+#include "replay_pipe.h"
 #include <algorithm>
 #include <semaphore>
 #include <thread>
@@ -40,6 +41,7 @@ class NvEncoder {
     winrt::handle signal, endEvent;
     bool endRegistered = false;
     FILE* stream{};
+    replay::Pipe* sink{};
     bool eos = false;
     const GUID codec = NV_ENC_CODEC_H264_GUID;
     void check(NVENCSTATUS status, const char* op) const {
@@ -147,16 +149,21 @@ class NvEncoder {
         lock.outputBitstream = s.output;
         check(api.nvEncLockBitstream(session,&lock),"lock");
         const unsigned bytes = lock.bitstreamSizeInBytes;
-        const bool valid = lock.outputTimeStamp == static_cast<uint64_t>(s.deadlineSlot)
-            && bytes && fwrite(lock.bitstreamBufferPtr,1,bytes,stream) == bytes;
+        bool valid = lock.outputTimeStamp == static_cast<uint64_t>(s.deadlineSlot) && bytes;
+        std::exception_ptr error;
+        if (valid && sink) {
+            try { sink->append(gen,s.deadlineSlot,lock.bitstreamBufferPtr,bytes); }
+            catch (...) { error = std::current_exception(); }
+        } else if (valid) valid = fwrite(lock.bitstreamBufferPtr,1,bytes,stream) == bytes;
         check(api.nvEncUnlockBitstream(session,s.output),"unlock");
         check(api.nvEncUnmapInputResource(session,s.mapped),"unmap");
         s.mapped = nullptr;
         s.ready.store(0);
+        ++completed;
+        if (error) std::rethrow_exception(error);
         if (!valid) throw std::runtime_error("Output timestamp mismatch or write failed");
         packets.push_back({gen,seq,seq%count,bytes,s.deadlineSlot,s.beforeMap,
                            s.submit,s.returned,ready,now()});
-        ++completed;
         return true;
     }
     void drain() {
@@ -194,7 +201,8 @@ class NvEncoder {
     }
 public:
     void open(ID3D11Device* device, Conversion& gpu, unsigned slots, unsigned level, int seconds,
-              unsigned resetInterval, const std::filesystem::path& dir) {
+              unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output = nullptr) {
+        sink = output;
         count = slots;
         if (gpu.rgbInputToEncoder()) format = NV_ENC_BUFFER_FORMAT_ARGB;
         preset = level;
@@ -252,7 +260,7 @@ public:
         endParams.completionEvent = endEvent.get();
         check(api.nvEncRegisterAsyncEvent(session,&endParams),"register EOS");
         endRegistered = true;
-        if (_wfopen_s(&stream,(dir/L"native.h264").c_str(),L"wbx"))
+        if (!sink && _wfopen_s(&stream,(dir/L"native.h264").c_str(),L"wbx"))
             throw std::runtime_error("Cannot create encoded output");
         signal.attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
         if (!signal) winrt::throw_last_error();
@@ -325,7 +333,7 @@ public:
     void finish(const std::filesystem::path& dir) {
         flush();
         auto file = std::exchange(stream,nullptr);
-        if (fclose(file)) throw std::runtime_error("Encoded output flush failed");
+        if (file && fclose(file)) throw std::runtime_error("Encoded output flush failed");
         FILE* out{};
         if (_wfopen_s(&out,(dir/L"encode.csv").c_str(),L"wx")) throw std::runtime_error("Trace exists");
         fprintf(out,"generation,sequence,index,bytes,slot,map_qpc,submit_qpc,return_qpc,ready_qpc,released_qpc\n");

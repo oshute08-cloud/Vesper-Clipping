@@ -1,0 +1,109 @@
+#include "replay.h"
+#include <cassert>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+
+using namespace replay;
+using Bytes = std::vector<unsigned char>;
+
+template<class F> void rejects(F action) {
+    try { action(); }
+    catch (const std::runtime_error&) { return; }
+    throw std::logic_error("Expected rejection");
+}
+
+Bytes flatten(const Clip& clip) {
+    Bytes bytes;
+    for (const auto& page : clip.pages)
+        bytes.insert(bytes.end(),page->data.get(),page->data.get()+page->used);
+    assert(bytes.size()==clip.bytes);
+    return bytes;
+}
+
+Bytes packet(Slot slot, unsigned gen) {
+    Bytes data = slot%120 ? Bytes{0,0,1,65} : Bytes{0,0,1,103,0,0,1,104,0,0,1,101};
+    data.resize(17+slot%43,static_cast<unsigned char>(gen+2));
+    data.back() = static_cast<unsigned char>(slot);
+    return data;
+}
+
+void exercise() {
+    History h(32,1000000,32);
+    std::mt19937 rng(124);
+    struct Check { Clip pin; Bytes expected; };
+    std::deque<Check> pins;
+    for (unsigned gen=0; gen<4; ++gen) {
+        h.rearm(gen);
+        rejects([&]{ h.snapshot(); });
+        Bytes all;
+        std::vector<size_t> offsets;
+        for (Slot i=0; i<16000; ++i) {
+            auto data = packet(i,gen);
+            offsets.push_back(all.size());
+            all.insert(all.end(),data.begin(),data.end());
+            h.append(gen,i,data.data(),data.size());
+            if (i==0 || i==118 || i==119 || i==120 || i==7199 || i==7200 || i==7319 ||
+                i==10799 || i==10829 || rng()%233==0) {
+                if (pins.size()==2) pins.pop_front();
+                auto clip = h.snapshot();
+                const Slot first = std::max<Slot>(0,i+1-7200)/120*120;
+                assert(clip.first==first && clip.last==i && clip.generation==gen);
+                pins.push_back({std::move(clip),Bytes(all.begin()+offsets[first],all.end())});
+                for (auto& check : pins) assert(flatten(check.pin)==check.expected);
+                assert(h.liveBytes()<=h.allocated() && h.allocated()<=1000000);
+            }
+            if (!pins.empty() && rng()%431==0) pins.pop_front();
+        }
+    }
+    pins.clear();
+    h.rearm(4);
+    assert(!h.liveBytes());
+    auto key = packet(0,4);
+    rejects([&]{ h.append(3,0,key.data(),key.size()); });
+    rejects([&]{ h.append(4,1,key.data(),key.size()); });
+    rejects([&]{ h.append(4,0,key.data()+8,key.size()-8); });
+    History tight(32,64,33);
+    tight.append(0,0,key.data(),key.size());
+    rejects([&]{ tight.snapshot(); });
+    History full(32,32,0);
+    full.append(0,0,key.data(),key.size());
+    auto pinned = full.snapshot();
+    const auto delta = packet(1,0);
+    rejects([&]{ full.append(0,1,delta.data(),delta.size()); });
+    assert(flatten(pinned)==key);
+    rejects([&]{ full.snapshot(); });
+}
+
+// Optional input from the original 7200-frame M1 NVENC probe.
+void fixture(const char* folder) {
+    std::ifstream stream(std::string(folder)+"/native.h264",std::ios::binary);
+    std::ifstream csv(std::string(folder)+"/encode.csv");
+    std::string line;
+    std::getline(csv,line);
+    History small, large(262144);
+    Bytes all;
+    Slot index = 0;
+    while (std::getline(csv,line)) {
+        std::istringstream row(line);
+        std::string field;
+        for (int i=0; i<4; ++i) std::getline(row,field,',');
+        Bytes data(std::stoul(field));
+        if (!stream.read(reinterpret_cast<char*>(data.data()),data.size())) throw std::runtime_error("Short fixture");
+        small.append(0,index,data.data(),data.size());
+        large.append(0,index,data.data(),data.size());
+        all.insert(all.end(),data.begin(),data.end());
+        ++index;
+    }
+    assert(index==7200 && stream.peek()==EOF);
+    assert(flatten(small.snapshot())==all && flatten(large.snapshot())==all);
+    std::cout<<"payload "<<all.size()<<" pages64 "<<small.allocated()<<" pages256 "<<large.allocated()<<'\n';
+}
+
+int main(int argc, char** argv) {
+    exercise();
+    if (argc==2) fixture(argv[1]);
+    std::cout<<"Replay history checks passed\n";
+}

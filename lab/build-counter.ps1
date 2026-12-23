@@ -20,4 +20,8 @@ try {
     if ($LASTEXITCODE) {throw "Silent render clock build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\chart.cpp /Fo:target\release\chart.obj /Fe:target\release\chart.exe d3d11.lib windowsapp.lib d3dcompiler.lib"
     if ($LASTEXITCODE) {throw "Chart build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\replay_test.cpp /Fo:target\release\replay_test.obj /Fe:target\release\replay_test.exe"
+    if ($LASTEXITCODE) {throw "Replay test build failed ($LASTEXITCODE)"}
+    & .\target\release\replay_test.exe
+    if ($LASTEXITCODE) {throw "Replay history test failed ($LASTEXITCODE)"}
 } finally { Pop-Location }

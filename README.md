@@ -1,5 +1,7 @@
 # Vesper
 
+M2 is in progress. See [the replay lab](M2-REPLAY.md) for the first live rolling saves from Vesper’s synthetic window. The desktop app still runs the M1 demo.
+
 Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup. The production recorder is pending.
 
 ## Resume locally

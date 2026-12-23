@@ -66,8 +66,9 @@ static void verify(HWND window, DWORD pid) {
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
-    const bool native = (argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0;
-    const bool timed = native && argc == 12;
+    const bool rolling = argc == 13 && wcscmp(argv[7], L"--replay") == 0;
+    const bool native = rolling || ((argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0);
+    const bool timed = native && argc >= 12;
     const unsigned mode = !timed || wcscmp(argv[11],L"video")==0 ? 0 :
         wcscmp(argv[11],L"rgb")==0 ? 1 : wcscmp(argv[11],L"cs8")==0 ? 8 :
         wcscmp(argv[11],L"cs16")==0 ? 16 : 99;
@@ -75,6 +76,7 @@ int wmain(int argc, wchar_t** argv) try {
     const unsigned slots = native ? _wtoi(argv[8]) : 1;
     const unsigned preset = native ? _wtoi(argv[9]) : 3;
     const unsigned reset = native ? _wtoi(argv[10]) : 0;
+    if (rolling && reset) return 1;
     if (native && ((slots != 4 && slots != 6 && slots != 8) ||
         (preset != 1 && preset != 3 && preset != 5) || (reset && reset != 30))) return 1;
     const bool arrivals = argc == 8 && wcscmp(argv[7], L"--arrivals") == 0;
@@ -118,10 +120,12 @@ int wmain(int argc, wchar_t** argv) try {
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, mode, timed ? seconds : 0);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
+    std::unique_ptr<replay::Pipe> sink;
+    if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*120);
     std::unique_ptr<NvEncoder> encoder;
     if (native) {
         encoder = std::make_unique<NvEncoder>();
-        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir);
+        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get());
     }
     std::unique_ptr<StripeReader> stripes;
     if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
@@ -205,6 +209,7 @@ int wmain(int argc, wchar_t** argv) try {
     subscription.revoke();
     const Footprint captured(adapter.get());
     if (encoder) encoder->finish(dir);
+    if (sink) sink->finish();
     if (geometry) stripes->stageGeometry(d3d, conversion->convertedTexture());
     const unsigned converted = conversion ? conversion->finish() : 0;
     if (geometry && converted == 0) throw std::runtime_error("No converted geometry sample");
