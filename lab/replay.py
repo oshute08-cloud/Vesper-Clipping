@@ -36,7 +36,7 @@ def ticks():
 
 def validate(path, frames, fps=120):
     info = json.loads(sp.check_output([
-        PROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+        PROBE, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
         'stream=time_base,codec_name,width,height,has_b_frames,duration_ts:packet=pts,dts,duration,flags,pos,size',
         '-of', 'json', path], timeout=20, creationflags=HIDDEN))
     grid = packet_grid(info, Fraction(frames, fps), fps)
@@ -57,18 +57,40 @@ def validate(path, frames, fps=120):
         # Seek just before the requested PTS to avoid rounding past the end.
         pixel = sp.check_output([
             FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/fps),
-            '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
+            '-protocol_whitelist', 'file', '-f', 'mov', '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
             '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=HIDDEN)
         if len(pixel) != 4:
             raise ValueError('Replay boundary did not decode')
     return grid
 
 
+def validate_clip(temp, frames, fps, names):
+    report = validate(temp, frames, fps)
+    if names:
+        streams = json.loads(sp.check_output([
+            PROBE, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-select_streams', 'a', '-show_streams',
+            '-of', 'json', temp], timeout=10, creationflags=HIDDEN))['streams']
+        if len(streams) != len(names):
+            raise ValueError('Missing audio stream')
+        for name, stream in zip(names, streams):
+            if (stream['codec_name'] != 'aac' or stream['sample_rate'] != '48000'
+                    or stream['channels'] != (1 if name == 'Mic' else 2)
+                    or stream['tags']['handler_name'] != name
+                    or abs(float(stream['duration'])-frames/fps) > .022
+                    or abs(float(stream['start_time'])) > .002):
+                raise ValueError('Invalid audio track')
+        report['tracks'] = names
+    return report
+
+
 def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
     stamps = {'writer': ticks()}
     if path.exists():
         raise FileExistsError(path)
-    temp = path.with_name(f'.{path.stem}-{uuid.uuid4().hex}.partial')
+    live = re.fullmatch(r'Vesper-[0-9]+-[0-9]+', path.stem)
+    mask = sum(1 << i for i, name in enumerate(sound.ROUTES) if name in (tracks or {}))
+    metadata = f'-v1-{frames}-{fps}-{mask}' if live else ''
+    temp = path.with_name(f'.{path.stem}{metadata}-{uuid.uuid4().hex}.partial')
     started = time.perf_counter()
     checked = False
     try:
@@ -95,21 +117,7 @@ def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
         with temp.open('r+b') as file:
             os.fsync(file.fileno())
         stamps['flushed'] = ticks()
-        report = validate(temp, frames, fps)
-        if names:
-            streams = json.loads(sp.check_output([
-                PROBE, '-v', 'error', '-select_streams', 'a', '-show_streams',
-                '-of', 'json', temp], timeout=10, creationflags=HIDDEN))['streams']
-            if len(streams) != len(names):
-                raise ValueError('Missing audio stream')
-            for name, stream in zip(names, streams):
-                if (stream['codec_name'] != 'aac' or stream['sample_rate'] != '48000'
-                        or stream['channels'] != (1 if name == 'Mic' else 2)
-                        or stream['tags']['handler_name'] != name
-                        or abs(float(stream['duration'])-frames/fps) > .022
-                        or abs(float(stream['start_time'])) > .002):
-                    raise ValueError('Invalid audio track')
-            report['tracks'] = names
+        report = validate_clip(temp, frames, fps, names)
         stamps['validated'] = ticks()
         checked = True
         # Windows rename is non-replacing. Preserve validated partials on failure.
@@ -121,7 +129,8 @@ def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
         stamps['published'] = ticks()
         return dict(report, file=path.name, qpc=stamps, ready_ms=round((time.perf_counter()-started)*1000, 2))
     finally:
-        if not checked:
+        # A completed mux may still need validation after a drive interruption.
+        if not checked and not (live and 'muxed' in stamps):
             temp.unlink(missing_ok=True)
 
 
@@ -216,7 +225,11 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
         filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
         path = folder / filename
         try:
-            if shutil.disk_usage(folder).free < size+(10_000_000 if audio and audio.tracks else 2_000_000):
+            # Budget every AAC stream, including Mix, for the actual save length.
+            routes = len(audio.tracks) if audio else 0
+            seconds = (last-first+fps)//fps
+            reserve = 2_000_000 + (routes+int(routes>1))*seconds*32_000
+            if shutil.disk_usage(folder).free < size+reserve:
                 raise OSError(28, 'Insufficient free space')
             if audio and audio.tracks:
                 tracks, diagnostics = audio.snapshot(first,last,origin,freq,fps)

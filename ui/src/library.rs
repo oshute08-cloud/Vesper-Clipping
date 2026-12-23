@@ -163,6 +163,8 @@ pub struct Library {
     previews: HashMap<String, (Option<TextureHandle>, f64)>,
     pending: Option<Receiver<Preview>>,
     loading: Option<Receiver<io::Result<Vec<Clip>>>>,
+    recovery: Option<Receiver<Option<(usize, usize)>>>,
+    recovery_status: String,
     last: Option<Instant>,
     pub latest: Option<PathBuf>,
 }
@@ -233,6 +235,8 @@ impl Library {
             previews: HashMap::new(),
             pending: None,
             loading: None,
+            recovery: None,
+            recovery_status: String::new(),
             last: None,
             latest: None,
         }
@@ -265,6 +269,9 @@ impl Library {
         });
     }
     fn switch(&mut self, earlier: bool, ctx: &Context) {
+        if self.recovery.is_none() {
+            self.recovery_status.clear();
+        }
         self.earlier = earlier;
         self.first = false;
         self.scroll = 0.;
@@ -273,7 +280,47 @@ impl Library {
         self.previews.clear();
         self.refresh(ctx);
     }
+    fn recover(&mut self, ctx: &Context) {
+        use std::os::windows::process::CommandExt;
+        let (tx, rx) = mpsc::channel();
+        self.recovery = Some(rx);
+        self.error.clear();
+        self.recovery_status = "Checking interrupted saves…".into();
+        let ctx = ctx.clone();
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join(r"Python\pythoncore-3.12-64\python.exe");
+            let result = std::process::Command::new(python)
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .current_dir(recorder::root())
+                .args(["-B", "lab/recover.py"])
+                .arg(root)
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|v| v.status.success())
+                .and_then(|v| {
+                    let s = std::str::from_utf8(&v.stdout).ok()?;
+                    let (a, b) = s.trim().split_once(' ')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
     fn tick(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.recovery
+            && let Ok(result) = rx.try_recv()
+        {
+            self.recovery = None;
+            self.recovery_status = match result {
+                Some((0, 0)) => "No interrupted saves found.".into(),
+                Some((n, m)) => format!("Recovered {n} clips · {m} left unchanged"),
+                None => "Recovery unavailable. Check folder and capture tools.".into(),
+            };
+            self.refresh(ctx);
+        }
         if let Some(rx) = &self.loading
             && let Ok(result) = rx.try_recv()
         {
@@ -320,6 +367,10 @@ impl Library {
         }
     }
     pub(super) fn choose(&mut self, ctx: &Context, rec: &mut recorder::Recorder) {
+        if self.recovery.is_some() {
+            self.error = "Wait for recovery to finish before changing folders.".into();
+            return;
+        }
         if rec.active {
             self.error = "Stop recording before changing the save folder.".into();
             return;
@@ -487,7 +538,29 @@ impl Library {
         if button(ui, rect(783., 96., 177., 43.), "Choose folder", false) {
             self.choose(ui.ctx(), rec)
         }
+        if !self.earlier
+            && button(
+                ui,
+                rect(1124., 96., 244., 43.),
+                if self.recovery.is_some() {
+                    "Checking saves…"
+                } else {
+                    "Recover saves"
+                },
+                false,
+            )
+            && self.recovery.is_none()
+        {
+            if rec.active {
+                self.error = "Stop recording before recovering saves.".into();
+            } else {
+                self.recover(ui.ctx());
+            }
+        }
         if button(ui, rect(972., 96., 139., 43.), "Refresh", false) {
+            if self.recovery.is_none() {
+                self.recovery_status.clear();
+            }
             self.error.clear();
             self.refresh(ui.ctx());
         }
@@ -505,7 +578,9 @@ impl Library {
             query.clear();
         }
         let dir = self.root.display().to_string();
-        let message = if self.error.is_empty() {
+        let message = if !self.recovery_status.is_empty() && self.error.is_empty() {
+            self.recovery_status.clone()
+        } else if self.error.is_empty() {
             format!(
                 "Save folder    {}",
                 recorder::short(&dir, ((840. + dx) / 9.) as usize)
