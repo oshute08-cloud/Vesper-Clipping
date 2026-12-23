@@ -3005,6 +3005,7 @@ dependencies = [
 name = "vesper-ui"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "eframe",
  "image",
  "raw-window-handle",

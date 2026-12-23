@@ -300,7 +300,6 @@ impl Menu {
         }
         let menu = Self(handle);
         let nav = state.draft.is_none();
-        let history = state.demo.available(state.start.elapsed());
         menu.add(
             OPEN,
             if nav {
@@ -314,22 +313,7 @@ impl Menu {
         if state.recorder.active {
             menu.add(SAVE, "&Save window replay", state.recorder.armed)?;
             menu.add(STOP, "S&top window capture", true)?;
-        } else {
-            menu.add(
-                SAVE,
-                "&Save demo clip and open Library",
-                nav && !history.is_zero() && !state.demo.low_space,
-            )?;
         }
-        menu.add(
-            REPLAY,
-            if state.demo.enabled {
-                "Turn off demo re&play"
-            } else {
-                "Turn on demo re&play"
-            },
-            true,
-        )?;
         if state.recording && !state.recorder.active {
             menu.add(STOP, "S&top demo recording", true)?;
         }

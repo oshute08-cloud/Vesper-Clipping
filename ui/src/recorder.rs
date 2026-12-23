@@ -132,7 +132,10 @@ pub(super) struct Recorder {
     #[serde(skip)]
     feedback: Option<(Instant, String)>,
     #[serde(skip)]
-    player: Option<(Instant, std::process::Child)>,
+    pub play: Option<PathBuf>,
+    #[serde(skip)]
+    pub destination: Option<PathBuf>,
+    output: Option<PathBuf>,
     id: u128,
     worker: u32,
     saved: usize,
@@ -154,6 +157,12 @@ impl Recorder {
         } else {
             ""
         }
+    }
+    pub fn latest_path(&self) -> Option<PathBuf> {
+        (self.saved > 0 && valid_clip(&self.latest)).then(|| self.clip_folder().join(&self.latest))
+    }
+    fn clip_folder(&self) -> PathBuf {
+        self.output.clone().unwrap_or_else(|| self.folder())
     }
     fn folder(&self) -> PathBuf {
         root().join("runs").join(format!("window-{}", self.id))
@@ -179,9 +188,16 @@ impl Recorder {
         let base = root();
         let id = nonce();
         let name = format!("window-{id}");
+        let mut command = Command::new(python);
+        command.env_remove("VESPER_CLIP_DIR");
+        if let Some(dir) = &self.destination {
+            super::library::check_folder(dir)
+                .map_err(|_| io::Error::other("Check the folder in Library."))?;
+            command.env("VESPER_CLIP_DIR", dir);
+        }
         fs::create_dir_all(base.join("runs"))?;
         fs::create_dir(base.join("runs").join(&name))?;
-        let mut child = Command::new(python)
+        let mut child = command
             .env("VESPER_CLIP_KEY", self.hotkey.0.to_string())
             .current_dir(&base)
             .creation_flags(CREATE_NO_WINDOW)
@@ -201,6 +217,7 @@ impl Recorder {
             .stderr(Stdio::null())
             .spawn()?;
         self.identity = Some((target.handle, target.pid, target.born));
+        self.output = self.destination.clone();
         self.worker = child.id();
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -322,14 +339,14 @@ impl Recorder {
                 "save-failed" => self.status = "Save failed. Replay still running.".into(),
                 "low-space" => self.status = "Free up disk space, then save again.".into(),
                 s if s.starts_with("request ") => self.status = "Save declined. Try again.".into(),
-                s if s.starts_with("ready replay-") => {
+                s if s.starts_with("ready ") => {
                     let file = &s[6..];
                     if valid_clip(file) {
                         if !log.starts_with("live ") {
                             count += 1;
                         }
                         self.latest = file.into();
-                        self.status = format!("Saved {file}");
+                        self.status = "Replay saved to Library".into();
                     }
                 }
                 _ => {}
@@ -338,21 +355,6 @@ impl Recorder {
         self.saved = count;
     }
     pub fn tick(&mut self, ctx: &Context) {
-        if let Some((started, child)) = &mut self.player {
-            match child.try_wait() {
-                Ok(None) if started.elapsed() < Duration::from_secs(5) => {
-                    ctx.request_repaint_after(Duration::from_millis(250))
-                }
-                Ok(Some(status)) if !status.success() => {
-                    self.feedback = Some((
-                        Instant::now(),
-                        "Playback failed. Open the clip folder.".into(),
-                    ));
-                    self.player = None;
-                }
-                _ => self.player = None,
-            }
-        }
         if let Some((when, _)) = &self.feedback {
             if when.elapsed() > Duration::from_secs(5) {
                 self.feedback = None;
@@ -526,9 +528,13 @@ impl Recorder {
             }
         } else if self.chosen.is_some()
             && button(ui, rect(x, 384., 402., 52.), "Start window replay", true)
-            && self.start().is_err()
+            && let Err(error) = self.start()
         {
-            self.status = "Cannot start. Refresh or check tools.".into();
+            self.status = if error.kind() == io::ErrorKind::Other {
+                error.to_string()
+            } else {
+                "Cannot start. Refresh or check tools.".into()
+            };
         }
         text(
             ui,
@@ -576,36 +582,16 @@ impl Recorder {
     fn open_file(&mut self, play: bool) {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        let folder = self.folder();
+        let folder = self.clip_folder();
         let clip = folder.join(&self.latest);
         let message = if !folder.is_dir() {
             "Clip folder is missing".into()
         } else if play && !clip.is_file() {
             "Saved clip is missing".into()
         } else if play {
-            match Command::new(root().join(".tools/ffplay.exe"))
-                .args([
-                    "-autoexit",
-                    "-window_title",
-                    "Vesper replay",
-                    "-x",
-                    "1152",
-                    "-y",
-                    "648",
-                ])
-                .arg(&clip)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => {
-                    self.player = Some((Instant::now(), child));
-                    format!("Opening {}", self.latest)
-                }
-                Err(e) => format!("Player unavailable ({})", e.raw_os_error().unwrap_or(0)),
-            }
+            self.controls = false;
+            self.play = Some(clip);
+            return;
         } else {
             let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
             let result = unsafe {
@@ -672,8 +658,13 @@ impl Recorder {
         }
     }
 }
-fn valid_clip(file: &str) -> bool {
+pub(super) fn valid_clip(file: &str) -> bool {
     file.strip_prefix("replay-")
+        .or_else(|| {
+            let (id, slot) = file.strip_prefix("Vesper-")?.split_once('-')?;
+            id.parse::<u128>().ok()?;
+            Some(slot)
+        })
         .and_then(|s| s.strip_suffix(".mp4"))
         .and_then(|s| s.parse::<u32>().ok())
         .is_some()
@@ -790,6 +781,12 @@ mod tests {
         let shortcut = hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap();
         assert!(shortcut.available());
         app.recorder.hotkey = shortcut;
+        app.recorder.destination = Some(
+            root()
+                .join("runs")
+                .join(format!("test library ü {}", nonce())),
+        );
+        fs::create_dir(app.recorder.destination.as_ref().unwrap()).unwrap();
         click(&mut app, 1100., 407.);
         assert!(app.recorder.active);
         println!("Session {:?}", app.recorder.folder());
@@ -815,16 +812,10 @@ mod tests {
                 assert!(app.recorder.controls);
                 app.recorder.controls = false;
                 click(&mut app, 1100., 562.);
-                let (_, mut player) = app.recorder.player.take().expect("Play latest clip");
-                let limit = Instant::now() + Duration::from_secs(5);
-                loop {
-                    if let Some(exit) = player.try_wait().unwrap() {
-                        assert!(exit.success());
-                        break;
-                    }
-                    assert!(Instant::now() < limit);
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                assert_eq!(
+                    app.recorder.play.take().unwrap(),
+                    app.recorder.latest_path().unwrap()
+                );
                 click(&mut app, 1100., 620.);
                 assert_eq!(app.recorder.message(), "Opened clip folder");
                 click(&mut app, 1100., 407.);
@@ -836,7 +827,9 @@ mod tests {
         assert!(recorder.title().is_empty());
         assert!(shortcut.available());
         assert_eq!(recorder.saved, 1);
-        assert!(recorder.folder().join(&recorder.latest).is_file());
+        assert!(recorder.latest_path().unwrap().is_file());
+        assert!(recorder.latest.starts_with("Vesper-"));
+        assert!(!recorder.folder().join(&recorder.latest).exists());
         assert!(counter.wait().unwrap().success());
     }
 }

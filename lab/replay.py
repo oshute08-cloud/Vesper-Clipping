@@ -177,7 +177,7 @@ class Payload:
             self.read(262144)
 
 
-def receive_live(source, folder, event, batch=262144):
+def receive_live(source, folder, event, batch=262144, session=None):
     recent = deque(maxlen=128)
     saved = failed = 0
     previous = -1
@@ -196,7 +196,9 @@ def receive_live(source, folder, event, batch=262144):
             raise ValueError('Invalid live replay timing or extent')
         previous = last
         payload = Payload(source, size)
-        path = folder / f'replay-{last}.mp4'
+        # Keep UI events ASCII-only. The destination folder can contain Unicode.
+        filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
+        path = folder / filename
         try:
             if shutil.disk_usage(folder).free < size+2_000_000:
                 raise OSError(28, 'Insufficient free space')

@@ -8,8 +8,12 @@ mod hover_tests;
 mod icons;
 #[cfg(test)]
 mod keyboard_tests;
+#[cfg(windows)]
+mod library;
 mod mark;
 mod motion;
+#[cfg(windows)]
+mod player;
 #[cfg(windows)]
 mod recorder;
 #[cfg(test)]
@@ -267,6 +271,9 @@ struct App {
     #[cfg(windows)]
     #[serde(default)]
     recorder: recorder::Recorder,
+    #[cfg(windows)]
+    #[serde(skip)]
+    shelf: Option<library::Library>,
     demo: Demo,
     #[serde(skip)]
     motion: motion::Motion,
@@ -360,6 +367,8 @@ impl App {
             demo,
             #[cfg(windows)]
             recorder: recorder::Recorder::default(),
+            #[cfg(windows)]
+            shelf: None,
             motion: motion::Motion::default(),
             density: density::Density::default(),
             ui_scale,
@@ -400,6 +409,12 @@ impl App {
         Ok(view)
     }
     fn go(&mut self, tab: usize) {
+        #[cfg(windows)]
+        if tab != 1
+            && let Some(lib) = &mut self.shelf
+        {
+            lib.player = None;
+        }
         self.tab = tab;
         self.playing = false;
         self.settings = false;
@@ -417,6 +432,11 @@ impl App {
         }
     }
     fn save(&mut self) {
+        #[cfg(windows)]
+        if self.shelf.is_some() && !self.recorder.active {
+            self.source();
+            return;
+        }
         #[cfg(windows)]
         if self.recorder.active || (self.tab == 2 && self.recorder.open && !self.settings) {
             self.recorder.command(false);
@@ -507,6 +527,8 @@ impl App {
             41.,
             if self.window_active() {
                 "WINDOW REPLAY"
+            } else if self.tab < 2 {
+                "LOCAL"
             } else {
                 "DEMO"
             },
@@ -610,6 +632,38 @@ impl App {
             }
             return;
         }
+        #[cfg(windows)]
+        if let Some(shelf) = &self.shelf {
+            text(
+                ui,
+                30.,
+                833. + dy,
+                format!("Local library    /    {} clips", shelf.count()),
+                17.,
+                WHITE,
+            );
+            text(
+                ui,
+                530. + dx * 0.5,
+                833. + dy,
+                if shelf.player.is_some() {
+                    "Space   Play / pause      ·      ←  →   Skip 5 s      ·      Esc   Back"
+                } else {
+                    "Capture off    ·    Select a game to start replay"
+                },
+                17.,
+                MUTED,
+            );
+            if button(
+                ui,
+                rect(1160. + dx, 812. + dy, 210., 40.),
+                "Select game",
+                false,
+            ) {
+                self.source();
+            }
+            return;
+        }
         let seconds = self.demo.available(self.start.elapsed()).as_secs();
         let state = if !self.demo.enabled {
             "Replay off"
@@ -659,6 +713,80 @@ impl App {
     fn home(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         let growth = dy - (dy * 0.35).min(90.);
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            if lib.recent(ui, growth) {
+                self.go(1);
+                return;
+            }
+            panel(ui, rect(916. + dx, 86., 460., 460. + growth));
+            text(ui, 944. + dx, 128., "Instant replay", 28., WHITE);
+            right(
+                ui,
+                1346. + dx,
+                128.,
+                if self.recorder.armed {
+                    "Buffering"
+                } else if self.recorder.active {
+                    "Starting"
+                } else {
+                    "Off"
+                },
+                18.,
+                MUTED,
+            );
+            if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
+                self.source();
+            }
+            for (i, (label, value)) in [
+                ("Quality", "1080p    ·    120 fps"),
+                ("History", "60 seconds"),
+                ("Audio", "Video only"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = 245. + i as f32 * 54. + growth * (0.35 + 0.2 * i as f32);
+                text(ui, 944. + dx, y, label, 18., MUTED);
+                right(ui, 1346. + dx, y, value, 19., WHITE);
+            }
+            let primary = rect(944. + dx, 396. + growth, 404., 57.);
+            if self.recorder.armed {
+                if draw_button(
+                    ui,
+                    primary,
+                    "Save replay".into(),
+                    true,
+                    Some(self.shortcut().label()),
+                ) {
+                    self.save();
+                }
+            } else if button(ui, primary, "Select game window", true) {
+                self.source();
+            }
+            if button(
+                ui,
+                rect(944. + dx, 472. + growth, 404., 49.),
+                if self.recorder.active {
+                    "Capture controls"
+                } else {
+                    "Capture settings"
+                },
+                false,
+            ) {
+                self.source();
+            }
+            text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
+            if button(
+                ui,
+                rect(1186. + dx, 566. + growth, 188., 42.),
+                "View library   →",
+                false,
+            ) {
+                self.go(1);
+            }
+            return;
+        }
         let r = rect(24., 86., 872. + dx, 460. + growth);
         media_slot(ui, r);
         if let Some(latest) = self.demo.clips.first() {
@@ -831,6 +959,14 @@ impl App {
         }
     }
     fn library(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf
+            && lib.player.is_some()
+        {
+            lib.watch(ui, self.confirm_stop || self.recorder.controls);
+            return;
+        }
+        let previous = self.favorite_only;
         let (dx, dy) = extra(ui);
         text(ui, 26., 116., "Library", 31., WHITE);
         let search = rect(215., 96., 340., 43.);
@@ -867,6 +1003,17 @@ impl App {
         ) {
             self.favorite_only = !self.favorite_only;
             self.page = 0;
+        }
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            lib.grid(
+                ui,
+                &mut self.recorder,
+                &mut self.query,
+                self.favorite_only,
+                field.changed() || previous != self.favorite_only,
+            );
+            return;
         }
         let ids: Vec<_> = self
             .demo
@@ -1112,6 +1259,20 @@ impl App {
             false,
         ) {
             self.source();
+        }
+        #[cfg(windows)]
+        if let Some(lib) = &self.shelf {
+            let label = lib.root.file_name().unwrap_or_default().to_string_lossy();
+            if row(
+                ui,
+                944. + dx,
+                718. + dy * 0.93,
+                "Clip folder",
+                recorder::short(&label, 21),
+            ) {
+                self.go(1);
+            }
+            return;
         }
         if row(
             ui,
@@ -1685,6 +1846,15 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = _frame.window_handle()
+                && let RawWindowHandle::Win32(win) = handle.as_raw()
+            {
+                lib.owner = win.hwnd.get() as usize;
+            }
+        }
         if self.quit || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
             self.last = Instant::now();
             return;
@@ -1761,6 +1931,21 @@ impl App {
     fn draw(&mut self, ctx: &Context) {
         #[cfg(windows)]
         self.recorder.tick(ctx);
+        #[cfg(windows)]
+        if self.shelf.is_some() {
+            if let Some(path) = self.recorder.play.take() {
+                self.go(1);
+                self.shelf.as_mut().unwrap().open(path);
+            }
+            if let Some(path) = self.recorder.latest_path()
+                && let Some(lib) = &mut self.shelf
+                && lib.latest.as_ref() != Some(&path)
+            {
+                lib.saved(ctx, path);
+                self.query.clear();
+                self.favorite_only = false;
+            }
+        }
         let now = Instant::now();
         if self.playing
             && self.tab == 3
@@ -1874,6 +2059,16 @@ impl App {
                 }
                 chrome::show(ui, screen);
             });
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf
+            && (self.tab != 1
+                || self.settings
+                || self.draft.is_some()
+                || self.confirm_stop
+                || self.recorder.controls)
+        {
+            lib.player = None;
+        }
         if self.confirm_stop {
             self.stop_dialog(ctx);
         }
@@ -1921,6 +2116,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.recorder.hotkey = hotkey::Hotkey::load();
                 }
                 app.draws = session.measure.then_some(0);
+                if !session.measure {
+                    let mut library = library::Library::load();
+                    app.recorder.destination = Some(library.root.clone());
+                    library.latest = app.recorder.latest_path();
+                    app.shelf = Some(library);
+                }
                 return Ok(Box::new(app));
             }
             Ok(Box::new(app))

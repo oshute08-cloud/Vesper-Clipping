@@ -2,6 +2,8 @@
 import argparse
 import csv
 import json
+import os
+from pathlib import Path
 import re
 import subprocess as sp
 import threading
@@ -117,7 +119,9 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
             thread.start()
         try:
             if owner:
-                report = receive_live(child.stdout, folder, event)
+                destination = os.environ.get('VESPER_CLIP_DIR')
+                report = receive_live(child.stdout, Path(destination) if destination else folder,
+                                      event, session=folder.name[7:] if destination else None)
             else:
                 report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
             if child.wait(timeout=10):

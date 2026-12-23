@@ -2,16 +2,26 @@
 
 ## Desktop preview
 
-The latest local review build is `target/release/Vesper-M2-shortcuts.exe`. Open **Settings → Clip shortcut → Change** or use the shortcut button in **Game window replay** before starting capture. Press F1–F10 or combine Ctrl or Alt with a letter or digit. Shift can be added. Esc cancels, and Reset restores F8. Windows checks availability when assigning and again when starting capture. The preference lives in `%LOCALAPPDATA%/Vesper/clip-key.txt`. Stop capture before rebinding.
+The latest local review build is `target/release/Vesper-Library.exe`. Open **Settings → Clip shortcut → Change** or use the shortcut button in **Game window replay** before starting capture. Press F1–F10 or combine Ctrl or Alt with a letter or digit. Shift can be added. Esc cancels, and Reset restores F8. Windows checks availability when assigning and again when starting capture. The preference lives in `%LOCALAPPDATA%/Vesper/clip-key.txt`. Stop capture before rebinding.
 
 The source title stays blank until the selected window is armed. The UI checks the original window handle, PID and process creation time before displaying its current title. There is no automatic selection of an unrelated foreground window. Only the numeric identity is retained for tray restore.
 
 Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo build --release --workspace --target-dir target/m2-verify`. Launch `target\m2-verify\release\Vesper.exe`. This development build needs the checkout at build time and runtime, the local Python 3.12 installation under LocalAppData, the pinned FFmpeg tools and an NVENC GPU. Leave the native executables in target/release.
 
 1. Open **Capture → Game window replay**. The picker lists visible application windows, including non-games. Refresh after launching your game. Choose the intended window by process ID, executable and title.
-2. Select **Start window replay** to capture the whole selected window, including any visible in-window overlays. Keep it visible and at a fixed size. There is no automatic switch to a replacement window or desktop. Other tabs and the Library still show demo content.
+2. Select **Start window replay** to capture the whole selected window, including any visible in-window overlays. Keep it visible and at a fixed size. There is no automatic switch to a replacement window or desktop. Home and Library use actual clips. Studio and Live still show demo content.
 3. After warm-up, press your **clip shortcut** (default **F8**) or click **Save replay**. The tray also offers save and stop. Closing to tray preserves the independent session. **Stop capture** ends it. Recording continues until stopped, the tray host exits or capture fails. The session has a defensive slot limit of about 207 days. Use Refresh and select again for another session.
-4. Use **Play latest clip** or **Open clip folder**. Published files remain in `runs/window-<session>/replay-<slot>.mp4` after exit. These are local project files in an ignored directory. Move clips you want to keep before cleaning runs.
+4. Use **Play latest clip** or **Open clip folder**. New recordings go directly into your Windows Videos folder under `Vesper` as `Vesper-<session>-<slot>.mp4`. Diagnostics stay in `runs/window-<session>`.
+
+## Local Library
+
+Open **Home** or **Library** and select a thumbnail to watch in place. The player uses Windows Media Foundation in a child window. Use the timeline to seek, arrow keys to skip five seconds, Space to play or pause, and Esc to return. Frame stepping appears while paused. The decoder determines playback speed support. Native 120 fps presentation and audio mixing have not been verified.
+
+**Library → Choose folder** changes both the top-level MP4 list and future capture destination. Stop capture first. Vesper checks write access before saving the preference. It does not move existing files or scan nested folders. To see a different collection, select its folder. Windows supplies thumbnails on demand. Search by display title, date or filename. Stars are stored separately from media using filename, size and modification time. Moving a file without changing these keeps its star. Renaming or modifying it can lose that association. Preferences are local JSON files under `%LOCALAPPDATA%/Vesper`.
+
+**Earlier captures** reads the previous `runs/window-*/replay-*.mp4` files in place. If the default library starts empty, Vesper shows these automatically. Earlier files under 1 MB appear last to keep small counter fixtures out of the way. Keep these files when cleaning the project's ignored runs directory.
+
+For the integration checks set `VESPER_PLAYER_TEST` to an absolute path to a 10+ second video-only MP4 and run `cargo test -p vesper-ui -- --ignored --test-threads=1 --nocapture` on the Windows desktop. The player test opens, pauses, seeks across keyframes and resumes. The recorder test uses an isolated Unicode folder under runs and exercises the handoff to the Library and Explorer.
 
 The selected path checks HWND, PID and process creation time. Titles and picker contents stay out of saved traces. The synthetic benchmark still requires the sibling counter. Never use the picker for a private window. The fixed 1080p120 profile scales to 16:9, so use a 16:9 game window. There is no audio yet. Low frame rates can repeat the last GPU input for up to half a second. A resize, source loss, delay beyond three slots, encoder starvation or exhausted history can end the trial. There is no automatic rearm.
 

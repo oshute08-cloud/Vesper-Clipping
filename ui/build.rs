@@ -44,6 +44,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(dir.join("vesper.rgba"), icon(128))?;
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
+        println!("cargo:rerun-if-changed=src/player.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .flag("/std:c++17")
+            .file("src/player.cpp")
+            .compile("vesper_media");
+        for lib in [
+            "mfplay", "mfuuid", "ole32", "shell32", "uuid", "gdi32", "user32",
+        ] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
         let path = dir.join("vesper.ico");
         let mut frames = Vec::new();
         for n in [16, 20, 24, 32, 40, 48, 64, 128, 256] {

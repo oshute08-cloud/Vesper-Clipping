@@ -69,6 +69,13 @@ class Continuous(unittest.TestCase):
         self.assertEqual(self.events, ['save-failed', 'ready replay-14430.mp4'])
         self.assertEqual((result['saved'], result['failed']), (1, 1))
 
+    def test_same_slot_in_two_sessions_has_distinct_library_names(self):
+        with patch.object(replay, 'mux', self.success):
+            for session in ('1234', '5678'):
+                replay.receive_live(stream(200, payload(100)), self.folder,
+                                    self.events.append, session=session)
+        self.assertEqual(self.events, ['ready Vesper-1234-100.mp4', 'ready Vesper-5678-100.mp4'])
+
     def test_disk_full_then_retry(self):
         with patch.object(replay.shutil, 'disk_usage', side_effect=[OSError(28, 'full'),
                                                                   replay.shutil.disk_usage(self.folder)]), \
