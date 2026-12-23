@@ -29,14 +29,16 @@ public:
     }
 #endif
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
-               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false, unsigned hz = 120) {
+               unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false,
+               unsigned hz = 120, std::array<int,4> layout = {0,100,50,50}) {
+        const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3]);
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
         rgbOutput = mode == 1;
         if (mode == 8 || mode == 16) {
             if ((width|height)&1) throw std::runtime_error("Compute probe needs even dimensions");
-            scale = std::make_unique<FusedScale>(device.get(),mode);
+            scale = std::make_unique<FusedScale>(device.get(),mode,frame,width,height);
         }
         if (timedSeconds) timings = std::make_unique<GpuTimes>(device.get(),timedSeconds);
         video = context.as<ID3D11VideoContext1>();
@@ -86,12 +88,17 @@ public:
             else check_hresult(vd->CreateVideoProcessorOutputView(output[i].get(), formats.get(), &out, dst[i].put()));
         }
         box = {0, 0, 0, width, height, 1};
-        RECT source{0, 0, LONG(width), LONG(height)}, target{0, 0, 1920, 1080};
+        RECT target{0,0,1920,1080};
         auto* p = processor.get();
         video->VideoProcessorSetStreamFrameFormat(p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         video->VideoProcessorSetStreamAutoProcessingMode(p, 0, FALSE);
-        video->VideoProcessorSetStreamSourceRect(p, 0, TRUE, &source);
-        video->VideoProcessorSetStreamDestRect(p, 0, TRUE, &target);
+        video->VideoProcessorSetStreamSourceRect(p, 0, TRUE, &frame.source);
+        video->VideoProcessorSetStreamDestRect(p, 0, TRUE, &frame.target);
+        if (!frame.identity) {
+            D3D11_VIDEO_COLOR black{};
+            black.RGBA.A=1.f;
+            video->VideoProcessorSetOutputBackgroundColor(p,FALSE,&black);
+        }
         video->VideoProcessorSetOutputTargetRect(p, TRUE, &target);
         video->VideoProcessorSetStreamColorSpace1(p, 0, rgb);
         video->VideoProcessorSetOutputColorSpace1(p, outColor);

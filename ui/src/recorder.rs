@@ -174,6 +174,9 @@ pub(super) struct Recorder {
     covered: bool,
     routes: Routes,
     pub mix: mixer::Mix,
+    pub layouts: framing::Layouts,
+    #[serde(skip)]
+    pub framing_draft: Option<framing::Layouts>,
     #[serde(skip)]
     pub mixer: mixer::Editor,
     #[serde(skip)]
@@ -315,6 +318,7 @@ impl Recorder {
         let name = format!("window-{id}");
         let mut command = Command::new(python);
         self.mix.configure(&mut command);
+        command.env("VESPER_FRAMING", self.layouts.current().profile());
         command.env_remove("VESPER_CLIP_DIR");
         if let Some(dir) = &self.destination {
             super::library::check_folder(dir)
@@ -679,6 +683,7 @@ impl Recorder {
                         w.handle,
                         ui,
                         area.shrink(8.),
+                        self.framing_draft.unwrap_or(self.layouts).current(),
                     )
                 {
                     ""
@@ -698,66 +703,87 @@ impl Recorder {
                 FontId::proportional(19.),
                 MUTED,
             );
-            text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
-            if self.active {
-                right(
-                    ui,
-                    864. + dx,
-                    619. + dy,
-                    "Stop to change sources",
-                    17.,
-                    MUTED,
-                );
-            } else if button(
-                ui,
-                rect(670. + dx, 599. + dy, 194., 39.),
-                "Audio mixer",
-                self.mixer.open,
-            ) {
-                if self.mixer.open {
+            if self.framing_draft.is_some() {
+                if self
+                    .layouts
+                    .edit(ui, dx, dy, &mut self.framing_draft)
+                    .is_err()
+                {
+                    self.feedback = Some((Instant::now(), "Unable to save framing".into()));
+                }
+            } else {
+                text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
+                if !self.active
+                    && button(
+                        ui,
+                        rect(460. + dx, 599. + dy, 194., 39.),
+                        "Clip framing",
+                        false,
+                    )
+                {
                     self.mixer.open = false;
-                } else {
-                    self.hide_preview();
-                    self.mixer.refresh();
+                    self.framing_draft = Some(self.layouts);
                 }
-            }
-            self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
-            if self.armed
-                && draw_button(
+                if self.active {
+                    right(
+                        ui,
+                        864. + dx,
+                        619. + dy,
+                        "Stop to change sources",
+                        17.,
+                        MUTED,
+                    );
+                } else if button(
                     ui,
-                    rect(54., 712. + dy, 372., 46.),
-                    "Save replay".into(),
-                    true,
-                    Some(self.hotkey.label()),
-                )
-            {
-                self.command(false);
-            } else if !self.active
-                && button(
-                    ui,
-                    rect(54., 712. + dy, 372., 46.),
-                    format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
-                    false,
-                )
-            {
-                self.editor.begin();
-            }
-            if self.saved > 0 {
-                if button(
-                    ui,
-                    rect(442. + dx, 712. + dy, 200., 46.),
-                    "Play latest clip",
-                    false,
+                    rect(670. + dx, 599. + dy, 194., 39.),
+                    "Audio mixer",
+                    self.mixer.open,
                 ) {
-                    self.open_file(true);
+                    if self.mixer.open {
+                        self.mixer.open = false;
+                    } else {
+                        self.hide_preview();
+                        self.mixer.refresh();
+                    }
                 }
-                if button(
-                    ui,
-                    rect(654. + dx, 712. + dy, 210., 46.),
-                    "Open clip folder",
-                    false,
-                ) {
-                    self.open_file(false);
+                self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
+                if self.armed
+                    && draw_button(
+                        ui,
+                        rect(54., 712. + dy, 372., 46.),
+                        "Save replay".into(),
+                        true,
+                        Some(self.hotkey.label()),
+                    )
+                {
+                    self.command(false);
+                } else if !self.active
+                    && button(
+                        ui,
+                        rect(54., 712. + dy, 372., 46.),
+                        format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
+                        false,
+                    )
+                {
+                    self.editor.begin();
+                }
+                if self.saved > 0 {
+                    if button(
+                        ui,
+                        rect(442. + dx, 712. + dy, 200., 46.),
+                        "Play latest clip",
+                        false,
+                    ) {
+                        self.open_file(true);
+                    }
+                    if button(
+                        ui,
+                        rect(654. + dx, 712. + dy, 210., 46.),
+                        "Open clip folder",
+                        false,
+                    ) {
+                        self.open_file(false);
+                    }
                 }
             }
             self.persist(old);
@@ -816,6 +842,15 @@ impl Recorder {
             if button(ui, rect(x, 424., 402., 52.), "Stop capture", true) {
                 self.command(true);
             }
+        } else if self.framing_draft.is_some() && !self.open {
+            text(
+                ui,
+                x,
+                449.,
+                "Apply or discard your framing edits",
+                18.,
+                MUTED,
+            );
         } else if !valid {
             text(
                 ui,

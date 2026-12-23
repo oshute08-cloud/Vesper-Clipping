@@ -1,5 +1,6 @@
 #pragma once
 #include <d3dcompiler.h>
+#include "framing.h"
 
 // P15/P16. This variant has exactly one writer for each luma sample and
 // UV pair. Each SRV contains only the visible, even-width crop.
@@ -8,10 +9,29 @@ class FusedScale {
     winrt::com_ptr<ID3D11SamplerState> sampler;
     std::array<winrt::com_ptr<ID3D11ShaderResourceView>,3> source;
     std::array<winrt::com_ptr<ID3D11UnorderedAccessView>,8> y, uv;
+    winrt::com_ptr<ID3D11Buffer> mapping;
     unsigned groupWidth;
 public:
-    FusedScale(ID3D11Device* device, unsigned width) : groupWidth(width) {
+    FusedScale(ID3D11Device* device, unsigned width, const Framing& frame,
+               unsigned inputWidth,unsigned inputHeight) : groupWidth(width) {
+        if (!frame.identity) {
+            const RECT& s=frame.source;
+            const RECT& t=frame.target;
+            const float values[]={
+                float(s.left)/inputWidth,float(s.top)/inputHeight,
+                float(s.right-s.left)/inputWidth,float(s.bottom-s.top)/inputHeight,
+                float(t.left),float(t.top),1.f/(t.right-t.left),1.f/(t.bottom-t.top)};
+            D3D11_BUFFER_DESC buffer{};
+            buffer.ByteWidth=sizeof(values);
+            buffer.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            buffer.Usage=D3D11_USAGE_IMMUTABLE;
+            D3D11_SUBRESOURCE_DATA data{values,0,0};
+            winrt::check_hresult(device->CreateBuffer(&buffer,&data,mapping.put()));
+        }
         static const char program[] = R"(
+#ifdef FRAMED
+cbuffer Framing : register(b0) { float4 crop; float4 dest; };
+#endif
 Texture2D<float4> src : register(t0);
 SamplerState linearClamp : register(s0);
 RWTexture2D<float> yPlane : register(u0);
@@ -24,8 +44,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
     float3 average = 0;
     [unroll] for (uint i=0; i<4; i++) {
         uint2 pixel = cell*2 + uint2(i%2,i/2);
+#ifdef FRAMED
+        float2 local = (float2(pixel)+0.5-dest.xy)*dest.zw;
+        float3 rgb = 0;
+        if (all(local>=0) && all(local<1))
+            rgb = src.SampleLevel(linearClamp,crop.xy+local*crop.zw,0).rgb;
+#else
         float2 coords = (float2(pixel)+0.5)/float2(1920,1080);
         float3 rgb = src.SampleLevel(linearClamp,coords,0).rgb;
+#endif
         yPlane[pixel] = (16.0+219.0*luma(rgb))/255.0;
         average += rgb*0.25;
     }
@@ -33,7 +60,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uvPlane[cell] = (128.0 + 112.0*chroma)/255.0;
 }
 )";
-        const D3D_SHADER_MACRO defines[] = {{"GROUP_WIDTH",width==8?"8":"16"},{nullptr,nullptr}};
+        const D3D_SHADER_MACRO defines[] = {{"GROUP_WIDTH",width==8?"8":"16"},
+            {frame.identity?nullptr:"FRAMED","1"},{nullptr,nullptr}};
         winrt::com_ptr<ID3DBlob> code, errors;
         auto hr = D3DCompile(program,sizeof(program)-1,"vesper",defines,nullptr,"main","cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
@@ -64,6 +92,10 @@ void main(uint3 thread : SV_DispatchThreadID) {
         auto inputView = source.at(i).get();
         auto sampling = sampler.get();
         ID3D11UnorderedAccessView* planes[]{y.at(slot).get(),uv.at(slot).get()};
+        if (mapping) {
+            auto params=mapping.get();
+            context->CSSetConstantBuffers(0,1,&params);
+        }
         context->CSSetShader(shader.get(),nullptr,0);
         context->CSSetShaderResources(0,1,&inputView);
         context->CSSetSamplers(0,1,&sampling);

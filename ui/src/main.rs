@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod chrome;
 mod density;
+#[cfg(windows)]
+mod framing;
 mod glass;
 mod hotkey;
 #[cfg(test)]
@@ -424,6 +426,7 @@ impl App {
         {
             self.recorder.open = false;
             self.recorder.mixer.open = false;
+            self.recorder.framing_draft = None;
         }
         self.playing = false;
         self.settings = false;
@@ -1995,6 +1998,7 @@ impl App {
             {
                 self.recorder.open = false;
                 self.recorder.mixer.open = false;
+                self.recorder.framing_draft = None;
             }
             self.notice.clear();
         }
@@ -2168,6 +2172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.recorder.hotkey = hotkey::Hotkey::load();
                     app.recorder.profile = recorder::Profile::load();
                     app.recorder.mix = mixer::Mix::load();
+                    app.recorder.layouts = framing::Layouts::load();
                 }
                 app.draws = session.measure.then_some(0);
                 if !session.measure {

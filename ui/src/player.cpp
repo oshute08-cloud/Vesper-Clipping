@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include "../../lab/framing.h"
 #include <cwchar>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -68,6 +69,14 @@ struct Player {
 }
 
 extern "C" {
+int vesper_framing(int width,int height,int mode,int zoom,int x,int y,RECT* crop,RECT* canvas) {
+    try {
+        const Framing frame(width,height,mode,zoom,x,y);
+        *crop=frame.source;
+        *canvas=frame.target;
+        return 1;
+    } catch (...) { return 0; }
+}
 int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
     Apartment apartment;
     PWSTR path = nullptr;

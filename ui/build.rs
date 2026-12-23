@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(dir.join("vesper.rgba"), icon(128))?;
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         println!("cargo:rerun-if-changed=src/player.cpp");
+        println!("cargo:rerun-if-changed=../lab/framing.h");
         cc::Build::new()
             .cpp(true)
             .flag("/std:c++17")

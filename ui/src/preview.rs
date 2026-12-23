@@ -70,7 +70,7 @@ pub struct Preview {
     key: (usize, usize),
     thumbnail: isize,
     watch: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
-    destination: Option<[i32; 4]>,
+    destination: Option<[i32; 8]>,
     size: Option<(Instant, Vec2)>,
 }
 impl Drop for Preview {
@@ -115,7 +115,14 @@ impl Preview {
             self.watch = Some((stop, worker));
         }
     }
-    pub fn show(slot: &mut Option<Self>, owner: usize, source: usize, ui: &Ui, area: Rect) -> bool {
+    pub fn show(
+        slot: &mut Option<Self>,
+        owner: usize,
+        source: usize,
+        ui: &Ui,
+        area: Rect,
+        frame: framing::Frame,
+    ) -> bool {
         let key = (owner, source);
         if slot.as_ref().is_some_and(|p| p.key != key) {
             *slot = None;
@@ -163,16 +170,28 @@ impl Preview {
                 * area;
             let scale = ui.ctx().pixels_per_point();
 
-            let fit = (area.width() / source.x).min(area.height() / source.y);
-            let r = Rect::from_center_size(area.center(), source * fit);
-            let destination =
+            let Some((crop, r)) = frame.map(source, area) else {
+                return false;
+            };
+            let [left, top, right, bottom] =
                 [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
+            let destination = [
+                left,
+                top,
+                right,
+                bottom,
+                crop.left,
+                crop.top,
+                crop.right,
+                crop.bottom,
+            ];
             if preview.destination == Some(destination) {
                 return true;
             }
-            let [left, top, right, bottom] = destination;
             let props = DWM_THUMBNAIL_PROPERTIES {
+                rcSource: crop,
                 dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_RECTSOURCE
                     | DWM_TNP_OPACITY
                     | if preview.watch.is_none() {
                         DWM_TNP_VISIBLE

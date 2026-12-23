@@ -147,9 +147,17 @@ int wmain(int argc, wchar_t** argv) try {
     if (selected && (size.Width < 320 || size.Height < 180))
         throw std::runtime_error("Selected window too small");
     const Footprint baseline(adapter.get());
+    std::array<int,4> layout{0,100,50,50};
+    if (continuous) {
+        wchar_t raw[64]{};
+        auto layoutLength=GetEnvironmentVariableW(L"VESPER_FRAMING",raw,64);
+        if (layoutLength>=64 || (layoutLength && swscanf_s(raw,L"%d,%d,%d,%d",
+                &layout[0],&layout[1],&layout[2],&layout[3])!=4))
+            throw std::runtime_error("Invalid capture layout");
+    }
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz);
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout);
     const auto dir = std::filesystem::path(argv[6]).parent_path();
     winrt::handle stopRequest, saveRequest;
     if (continuous) {
