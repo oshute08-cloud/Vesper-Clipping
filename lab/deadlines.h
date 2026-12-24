@@ -138,6 +138,7 @@ public:
     void write(const std::filesystem::path& dir) const {
         if (repeat) printf("\"repeated_frames\":%u,",repeats);
         if (!trace) {
+            printf("\"input_copies\":%u,\"superseded_inputs\":%u,\"outside_window\":%u,",copies,replaced,tooFar);
             printf("\"pressure_retries\":%u,",pressureRetries);
             printf("\"origin\":%lld,\"slots\":%lld,\"recovered_slots\":%u,",origin,next,recovered);
             return;

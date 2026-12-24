@@ -2264,6 +2264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.ui_scale = density::Scale::load();
                     app.recorder.hotkey = hotkey::Hotkey::load();
                     app.recorder.profile = recorder::Profile::load();
+                    app.recorder.priority = recorder::Priority::load();
                     app.recorder.mix = mixer::Mix::load();
                     app.recorder.layouts = framing::Layouts::load();
                 }

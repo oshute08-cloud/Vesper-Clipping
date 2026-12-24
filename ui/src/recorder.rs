@@ -22,6 +22,9 @@ struct Window {
 }
 
 fn identify(hwnd: HWND) -> Option<Window> {
+    inspect_window(hwnd).map(|(window, _)| window)
+}
+fn inspect_window(hwnd: HWND) -> Option<(Window, bool)> {
     unsafe {
         let mut pid = 0;
         if IsWindowVisible(hwnd) == 0
@@ -77,13 +80,16 @@ fn identify(hwnd: HWND) -> Option<Window> {
             exe,
             title.replace(['\n', '\r'], " ")
         );
-        Some(Window {
-            handle: hwnd as usize,
-            pid,
-            born,
-            label,
-            title: title.replace(['\n', '\r'], " "),
-        })
+        Some((
+            Window {
+                handle: hwnd as usize,
+                pid,
+                born,
+                label,
+                title: title.replace(['\n', '\r'], " "),
+            },
+            exe.eq_ignore_ascii_case("RocketLeague.exe"),
+        ))
     }
 }
 
@@ -164,10 +170,42 @@ fn next(options: &[u16], value: u16) -> u16 {
         .find(|v| *v > value)
         .unwrap_or(options[0])
 }
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) enum Priority {
+    #[default]
+    Auto,
+    Game,
+    Standard,
+}
+impl Priority {
+    fn file() -> PathBuf {
+        library::settings().join("capture-priority.json")
+    }
+    pub fn load() -> Self {
+        library::read(&Self::file()).unwrap_or_default()
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Game,
+            Self::Game => Self::Standard,
+            Self::Standard => Self::Auto,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Game => "Game first",
+            Self::Standard => "Standard",
+        }
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Recorder {
     pub profile: Profile,
+    pub priority: Priority,
+    game_first: bool,
     #[serde(skip)]
     preview: Option<preview::Preview>,
     #[serde(skip)]
@@ -315,11 +353,14 @@ impl Recorder {
         if !self.profile.valid() {
             return Err(io::Error::other("Invalid replay profile"));
         }
-        if !identify(target.handle as HWND)
-            .is_some_and(|w| w.pid == target.pid && w.born == target.born)
-        {
-            return Err(io::Error::other("Window changed"));
-        }
+        let (_, rocket_league) = inspect_window(target.handle as HWND)
+            .filter(|(w, _)| w.pid == target.pid && w.born == target.born)
+            .ok_or_else(|| io::Error::other("Window changed"))?;
+        self.game_first = match self.priority {
+            Priority::Game => true,
+            Priority::Standard => false,
+            Priority::Auto => rocket_league,
+        };
         let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
             .join(r"Python\pythoncore-3.12-64\python.exe");
         let base = root();
@@ -327,6 +368,7 @@ impl Recorder {
         let name = format!("window-{id}");
         let mut command = Command::new(python);
         self.mix.configure(&mut command);
+        command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
         command.env("VESPER_FRAMING", self.layouts.current().profile());
         command.env_remove("VESPER_CLIP_DIR");
         if let Some(dir) = &self.destination {
@@ -515,7 +557,12 @@ impl Recorder {
                 }
                 "armed" => {
                     self.armed = true;
-                    self.status = "Buffering selected window".into();
+                    self.status = if self.game_first {
+                        "Buffering · Game first"
+                    } else {
+                        "Buffering selected window"
+                    }
+                    .into();
                 }
                 "stopping" => {
                     self.armed = false;
@@ -966,14 +1013,31 @@ impl Recorder {
             let ui = &mut zone;
             panel(ui, rect(x - 28., 86., 460., 252.));
             text(ui, x, 125., "Recording", 25., WHITE);
-            right(
+            if self.active {
+                right(
+                    ui,
+                    x + 402.,
+                    125.,
+                    if self.game_first {
+                        "Game first"
+                    } else {
+                        "Standard"
+                    },
+                    17.,
+                    MUTED,
+                );
+            } else if button(
                 ui,
-                x + 402.,
-                125.,
-                "1080p   ·   H.264   ·   MP4",
-                17.,
-                MUTED,
-            );
+                rect(x + 152., 106., 250., 38.),
+                format!("Priority   ·   {}   ›", self.priority.label()),
+                false,
+            ) {
+                self.priority = self.priority.next();
+                if library::store(&Priority::file(), &self.priority).is_err() {
+                    self.feedback =
+                        Some((Instant::now(), "Could not save capture priority".into()));
+                }
+            }
             let old = self.profile;
             let p = &mut self.profile;
             let mut setting = |y, label: &str, value: String| {

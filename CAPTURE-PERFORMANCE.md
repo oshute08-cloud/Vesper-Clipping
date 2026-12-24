@@ -21,6 +21,16 @@ The foreground HUD showed 142–145 fps across six baseline readings and 134–1
 
 The final recovery test `window-1798058850802559500` used a synthetic presentation stall followed by a window minimise/restore. It completed two reconnects and three saves. The preview uses a separate visibility check while registered so a blocked UI repaint need not keep the thumbnail visible. The desktop geometry check passed on Siege, but the updated background visibility behavior still needs a foreground game retest.
 
+## Game first · pending gameplay validation
+
+Capture → Recording → Priority is available with replay stopped. Auto chooses Game first for the verified RocketLeague.exe process and Standard for other applications. A manual selection applies to all windows until changed. The active mode appears in the Recording panel. The choice persists in capture-priority.json alongside recording.json.
+
+Game first requests an input interval of two thirds of an output frame period (5.56 ms at 120 fps) with the usual 2 ms minimum. This can reduce WGC traffic at high source rates and can also increase repeated images. The output grid, bitrate and retention are unchanged. Vesper requests a lower scheduling priority on its own D3D device, uses below-normal priority for FFmpeg and ffprobe saves, and publishes meter snapshots less frequently while the game has focus.
+
+Session window-1798062730610385800 overlapped a Rocket League session. At 2560 × 1440 input and 120 fps output it logged 717,495 frame wakes over 382,747 output slots, two recovered slots and no encoder starvation. These are recorder counters. They cannot establish game frame times, input latency or packet loss. Future replay.json reports include input frames, texture copies, superseded inputs, requested and applied capture interval, and whether the GPU priority request succeeded.
+
+Compare replay off, Standard and Game first at the same Rocket League frame cap, map and graphics settings. Check game frame-time percentiles separately from recorder repeats, and use the game's network indicators for packet loss. Include steady play and a hotkey save as separate intervals.
+
 ## Repeat
 
 1. Open the main release, keep Capture visible and disable preview. Use the default profile and game audio only.

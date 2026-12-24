@@ -132,6 +132,11 @@ int wmain(int argc, wchar_t** argv) try {
     winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d3d.put(), nullptr, nullptr));
     auto device = d3d.as<IDXGIDevice>();
+    wchar_t priority[2]{};
+    const bool gameFirst=continuous && GetEnvironmentVariableW(L"VESPER_GAME_FIRST",priority,2)==1 &&
+                         priority[0]==L'1';
+    // Only adjust the capture device. Leave the game and OS policies alone.
+    const bool gpuLowered=gameFirst && SUCCEEDED(device->SetGPUThreadPriority(-1));
     winrt::com_ptr<IDXGIAdapter> adapter;
     winrt::check_hresult(device->GetAdapter(adapter.put()));
     DXGI_ADAPTER_DESC desc{};
@@ -183,10 +188,19 @@ int wmain(int argc, wchar_t** argv) try {
         count, size);
     auto session = pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
+    // Allow some oversampling for irregular arrivals without paying for
+    // every presentation of a high-refresh game. Keep the encode clock intact.
+    int requested=gameFirst ? std::max(interval,6666666/hz) : interval;
     if (interval) {
         if (!session.try_as<cap::IGraphicsCaptureSession5>())
             throw std::runtime_error("MinUpdateInterval unavailable");
-        session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{interval});
+        try {
+            session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{requested});
+        } catch (const winrt::hresult_error&) {
+            if (requested==interval) throw;
+            requested=interval;
+            session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{requested});
+        }
     }
     const auto applied = session.try_as<cap::IGraphicsCaptureSession5>() ?
         session.MinUpdateInterval().count() : -1LL;
@@ -328,6 +342,8 @@ int wmain(int argc, wchar_t** argv) try {
     }
     printf("{");
     if (keys) keys->report();
+    if (continuous) printf("\"game_first\":%s,\"gpu_priority_lowered\":%s,\"input_frames\":%zu,",
+                           gameFirst?"true":"false",gpuLowered?"true":"false",seen);
     printf("\"timer_wakes\":%u,\"frame_wakes\":%u,\"wait_timeouts\":%u,",timerWakes,frameWakes,timeouts);
     if (conversion) conversion->report();
     if (encoder) encoder->report();
@@ -341,7 +357,7 @@ int wmain(int argc, wchar_t** argv) try {
     printf("\"pid\":%lu,\"hwnd\":%llu,\"frequency\":%lld,\"start\":%lld,\"end\":%lld,"
            "\"buffers\":%d,\"requested_100ns\":%d,\"applied_100ns\":%lld,"
            "\"luid\":\"%lx:%lx\",\"width\":%d,\"height\":%d,\"converted\":%u}\n",
-           pid, reinterpret_cast<unsigned long long>(window), f, start, end, count, interval, applied,
+           pid, reinterpret_cast<unsigned long long>(window), f, start, end, count, requested, applied,
            desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart, size.Width, size.Height, converted);
     return 0;
 } catch (const winrt::hresult_error& e) {

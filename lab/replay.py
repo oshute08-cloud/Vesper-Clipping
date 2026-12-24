@@ -25,6 +25,13 @@ PROBE = FF.with_name('ffprobe.exe')
 HIDDEN = getattr(sp, 'CREATE_NO_WINDOW', 0)
 
 
+def writer_flags():
+    # Validation, audio encoding and muxing can yield CPU time during play.
+    if os.environ.get('VESPER_GAME_FIRST') == '1':
+        return HIDDEN | getattr(sp, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
+    return HIDDEN
+
+
 def ticks():
     if os.name != 'nt':
         return time.perf_counter_ns()
@@ -38,7 +45,7 @@ def validate(path, frames, fps=120):
     info = json.loads(sp.check_output([
         PROBE, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
         'stream=time_base,codec_name,width,height,has_b_frames,duration_ts:packet=pts,dts,duration,flags,pos,size',
-        '-of', 'json', path], timeout=20, creationflags=HIDDEN))
+        '-of', 'json', path], timeout=20, creationflags=writer_flags()))
     grid = packet_grid(info, Fraction(frames, fps), fps)
     s = grid['stream']
     if (grid['grid_errors'] or not grid['expected_packet_count']
@@ -58,7 +65,7 @@ def validate(path, frames, fps=120):
         pixel = sp.check_output([
             FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/fps),
             '-protocol_whitelist', 'file', '-f', 'mov', '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
-            '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=HIDDEN)
+            '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=writer_flags())
         if len(pixel) != 4:
             raise ValueError('Replay boundary did not decode')
     return grid
@@ -69,7 +76,7 @@ def validate_clip(temp, frames, fps, names):
     if names:
         streams = json.loads(sp.check_output([
             PROBE, '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-select_streams', 'a', '-show_streams',
-            '-of', 'json', temp], timeout=10, creationflags=HIDDEN))['streams']
+            '-of', 'json', temp], timeout=10, creationflags=writer_flags()))['streams']
         if len(streams) != len(names):
             raise ValueError('Missing audio stream')
         for name, stream in zip(names, streams):
@@ -98,7 +105,7 @@ def mux(source, size, path, frames, batch=262144, tracks=None, fps=120):
                        FF, '-v', 'error', '-xerror', '-nostdin', '-n', '-f', 'h264',
                        '-r', str(fps), '-i', 'pipe:0', *inputs, '-map', '0:v:0', *maps, '-c:v', 'copy',
                        '-video_track_timescale', str(fps*1000), '-f', 'mp4', temp],
-                      stdin=sp.PIPE, creationflags=HIDDEN) as writer:
+                      stdin=sp.PIPE, creationflags=writer_flags()) as writer:
             watchdog = threading.Timer(30, writer.kill)
             watchdog.start()
             try:

@@ -151,6 +151,10 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     def control(child):
         polls = 0
         previous = None
+        game_first = os.environ.get('VESPER_GAME_FIRST') == '1'
+        if game_first:
+            foreground = ct.windll.user32.GetForegroundWindow
+            foreground.restype = ct.c_void_p
         # Desktop save and stop events wake the native worker directly.
         while not done.wait(.16 if owner else .04):
             try:
@@ -160,7 +164,9 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     return
                 if owner:
                     polls += 1
-                    if audio.tracks:
+                    # Meter snapshots replace a file. While playing, publish at
+                    # most once a second. Audio capture and control keep running.
+                    if audio.tracks and (not game_first or polls % 6 == 0 or foreground() != hwnd):
                         levels = audio.meters()
                         if levels != previous:
                             try:
