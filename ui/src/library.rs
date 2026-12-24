@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
     time::SystemTime,
 };
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -156,11 +159,49 @@ fn scan(dir: &Path, earlier: bool) -> io::Result<Vec<Clip>> {
     Ok(clips)
 }
 pub const UNPLAYABLE: &str = "Cannot play this clip. Check the file and its video codec.";
-type Preview = (String, Option<ColorImage>, f64);
+/// A compressed thumbnail and the clip length.
+type Small = (Arc<[u8]>, f64);
+type Preview = (String, Option<ColorImage>, f64, Option<Small>);
+/// Windows starts a thread for each thumbnail it returns, which leaves memory
+/// behind in the graphics driver. Ask once, then reuse a compressed copy.
+fn thumbnail(path: &Path, small: Option<Small>) -> (Option<ColorImage>, f64, Option<Small>) {
+    use image::{ImageFormat, codecs::jpeg::JpegEncoder};
+    if let Some((bytes, seconds)) = &small
+        && let Ok(picture) = image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)
+    {
+        let rgb = picture.into_rgb8();
+        let size = [rgb.width() as usize, rgb.height() as usize];
+        return (
+            Some(ColorImage::from_rgb(size, rgb.as_raw())),
+            *seconds,
+            None,
+        );
+    }
+    let (picture, seconds) = player::thumbnail(path);
+    let small = picture.as_ref().and_then(|p| {
+        let rgb: Vec<u8> = p
+            .pixels
+            .iter()
+            .flat_map(|c| [c.r(), c.g(), c.b()])
+            .collect();
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 92)
+            .encode(
+                &rgb,
+                p.size[0] as u32,
+                p.size[1] as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .ok()?;
+        Some((bytes.into(), seconds))
+    });
+    (picture, seconds, small)
+}
 pub struct Library {
     pub root: PathBuf,
     pub owner: usize,
     pub player: Option<player::Player>,
+    parked: Option<player::Parked>,
     earlier: bool,
     first: bool,
     clips: Vec<Clip>,
@@ -168,6 +209,7 @@ pub struct Library {
     scroll: f32,
     pub(super) error: String,
     previews: HashMap<String, (Option<TextureHandle>, f64)>,
+    small: HashMap<String, Small>,
     pending: Option<Receiver<Preview>>,
     loading: Option<Receiver<io::Result<Vec<Clip>>>>,
     recovery: Option<Receiver<Option<(usize, usize)>>>,
@@ -176,6 +218,8 @@ pub struct Library {
     parts: join::Parts,
     last: Option<Instant>,
     pub latest: Option<PathBuf>,
+    files: worker::Worker,
+    pictures: worker::Worker,
 }
 impl Library {
     pub fn recent(&mut self, ui: &mut Ui, growth: f32) -> bool {
@@ -243,6 +287,7 @@ impl Library {
             root,
             owner: 0,
             player: None,
+            parked: None,
             earlier: false,
             first,
             clips: vec![],
@@ -250,6 +295,7 @@ impl Library {
             scroll: 0.,
             error: String::new(),
             previews: HashMap::new(),
+            small: HashMap::new(),
             pending: None,
             loading: None,
             recovery: None,
@@ -258,6 +304,8 @@ impl Library {
             parts: vec![],
             last: None,
             latest: None,
+            files: worker::Worker::default(),
+            pictures: worker::Worker::default(),
         }
     }
     fn refresh(&mut self, ctx: &Context) {
@@ -274,7 +322,7 @@ impl Library {
         self.loading = Some(rx);
         self.last = Some(Instant::now());
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        self.files.run(move || {
             let mut result = scan(&path, earlier);
             if result
                 .as_ref()
@@ -297,6 +345,7 @@ impl Library {
         self.error.clear();
         self.clips.clear();
         self.previews.clear();
+        self.small.clear();
         self.refresh(ctx);
     }
     fn recover(&mut self, ctx: &Context) {
@@ -377,16 +426,56 @@ impl Library {
             self.refresh(ctx)
         }
         if let Some(rx) = &self.pending
-            && let Ok((id, image, duration)) = rx.try_recv()
+            && let Ok((id, image, duration, small)) = rx.try_recv()
         {
             self.pending = None;
+            if let Some(small) = small {
+                // Tens of kilobytes each.
+                if self.small.len() >= 100 {
+                    self.small.clear();
+                }
+                self.small.insert(id.clone(), small);
+            }
             let texture =
                 image.map(|i| ctx.load_texture("clip thumbnail", i, TextureOptions::LINEAR));
             self.previews.insert(id, (texture, duration));
         }
         ctx.request_repaint_after(Duration::from_secs(6));
     }
+    pub fn close(&mut self) {
+        self.player = None;
+        self.parked = None;
+    }
+    /// Thumbnails belong to Home and Library. Small compressed copies stay, so
+    /// they return quickly.
+    pub fn unload_images(&mut self) {
+        self.pending = None;
+        if !self.previews.is_empty() {
+            self.previews.clear();
+            player::compact();
+        }
+    }
+    /// Release images and the clip's decoder while the window is minimised.
+    pub fn sleep(&mut self) {
+        self.unload_images();
+        if let Some(movie) = self.player.take() {
+            self.parked = Some(movie.park());
+        }
+    }
+    pub fn wake(&mut self) {
+        if let Some(parked) = self.parked.take() {
+            self.player = parked.wake();
+            if self.player.is_none() {
+                self.error = UNPLAYABLE.into();
+            }
+        }
+    }
+    /// Loaded thumbnails, for checks.
+    pub fn images(&self) -> usize {
+        self.previews.values().filter(|(t, _)| t.is_some()).count()
+    }
     pub fn open(&mut self, path: PathBuf) {
+        self.parked = None;
         self.error.clear();
         self.parts = if path.parent() == Some(&self.root) {
             join::sequence(
@@ -504,9 +593,10 @@ impl Library {
             let key = id.clone();
             let ctx = ui.ctx().clone();
             self.pending = Some(rx);
-            std::thread::spawn(move || {
-                let (image, duration) = player::thumbnail(&path);
-                let _ = tx.send((key, image, duration));
+            let small = self.small.get(&id).cloned();
+            self.pictures.run(move || {
+                let (image, duration, small) = thumbnail(&path, small);
+                let _ = tx.send((key, image, duration, small));
                 ctx.request_repaint();
             });
         }

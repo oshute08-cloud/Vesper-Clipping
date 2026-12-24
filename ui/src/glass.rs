@@ -85,16 +85,12 @@ fn decode(path: &std::path::Path) -> Option<(ColorImage, ColorImage)> {
 
 fn picture(ctx: &Context, path: &std::path::Path) -> Picture {
     let key = Id::new(("wallpaper", path));
-    // Keep the active and most recent wallpapers for page transitions.
+    let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
-        let keys = d.get_temp_mut_or_default::<Vec<Id>>(Id::new("wallpaper-lru"));
-        if keys.last() != Some(&key) {
-            keys.retain(|k| *k != key);
-            keys.push(key);
-            if keys.len() > 3 {
-                let evict = keys.remove(0);
-                d.remove::<Picture>(evict);
-            }
+        let used = d.get_temp_mut_or_default::<Vec<(Id, u64)>>(Id::new("wallpapers"));
+        match used.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, last)) => *last = pass,
+            None => used.push((key, pass)),
         }
     });
     if let Some(p) = ctx.data(|d| d.get_temp::<Picture>(key)) {
@@ -120,6 +116,32 @@ fn picture(ctx: &Context, path: &std::path::Path) -> Picture {
         context.request_repaint();
     });
     Picture::Loading
+}
+/// Drop pictures that nothing drew lately. Call once at the end of a frame.
+pub fn tidy(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let now = ctx.input(|i| i.time);
+    let fading = ctx
+        .data(|d| d.get_temp::<(Light, f64)>(Id::new("paper-transition")))
+        .is_some_and(|(_, at)| ctx.style().animation_time > 0. && now - at < 0.3);
+    let mut stale = false;
+    ctx.data_mut(|d| {
+        let mut used = d
+            .get_temp::<Vec<(Id, u64)>>(Id::new("wallpapers"))
+            .unwrap_or_default();
+        used.retain(|&(key, last)| {
+            let keep = fading || pass - last < 3;
+            if !keep {
+                d.remove::<Picture>(key);
+            }
+            stale |= keep && last != pass;
+            keep
+        });
+        d.insert_temp(Id::new("wallpapers"), used);
+    });
+    if stale {
+        ctx.request_repaint();
+    }
 }
 #[cfg(windows)]
 pub fn scene_picture(ctx: &Context, path: &std::path::Path) -> Result<TextureHandle, &'static str> {
@@ -657,5 +679,53 @@ pub fn meter(ui: &Ui, r: Rect, amount: f32) {
     );
     if !crate::optics::Frame::get(ui.ctx()).light {
         edge(ui, fill, radius, 220., true);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    #[test]
+    fn only_backgrounds_in_use_stay_loaded() {
+        let dir = std::env::temp_dir().join(format!("vesper-paper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = (0..4).map(|i| dir.join(format!("{i}.png"))).collect();
+        for p in &paths {
+            image::RgbImage::new(64, 36).save(p).unwrap();
+        }
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let frame = |paths: &[&std::path::Path]| {
+            let mut ready = true;
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                for p in paths {
+                    ready &= matches!(picture(ctx, p), Picture::Ready(..));
+                }
+                tidy(ctx);
+            });
+            ready
+        };
+        let loaded = |p: &std::path::Path| {
+            ctx.data(|d| d.get_temp::<Picture>(Id::new(("wallpaper", p))).is_some())
+        };
+        for p in &paths {
+            // A page can use its own picture beside the background.
+            for _ in 0..400 {
+                if frame(&[p, &paths[0]]) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            for _ in 0..4 {
+                assert!(frame(&[p, &paths[0]]), "A picture in use was unloaded");
+            }
+        }
+        assert!(loaded(&paths[0]) && loaded(&paths[3]));
+        assert!(!loaded(&paths[1]) && !loaded(&paths[2]));
+        for _ in 0..4 {
+            frame(&[&paths[0]]);
+        }
+        assert!(loaded(&paths[0]) && !loaded(&paths[3]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

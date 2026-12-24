@@ -44,6 +44,8 @@ mod tray;
 #[cfg(test)]
 mod walkthrough_tests;
 mod widgets;
+#[cfg(windows)]
+mod worker;
 use eframe::egui::*;
 use glass::{Surface, surface};
 use std::time::{Duration, Instant};
@@ -470,7 +472,7 @@ impl App {
         if tab != 1
             && let Some(lib) = &mut self.shelf
         {
-            lib.player = None;
+            lib.close();
         }
         self.workspace.cancel();
         self.tab = tab;
@@ -2064,8 +2066,22 @@ impl eframe::App for App {
             self.recorder.hide_preview();
             #[cfg(windows)]
             self.live_scene.stop();
+            #[cfg(windows)]
+            {
+                if let Some(lib) = &mut self.shelf {
+                    lib.sleep();
+                }
+                if let Some(screen) = &mut self.cinema {
+                    screen.release();
+                }
+                self.measure_switches(ctx);
+            }
             self.last = Instant::now();
             return;
+        }
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            lib.wake();
         }
         #[cfg(windows)]
         if let Some(count) = &mut self.draws {
@@ -2296,7 +2312,11 @@ impl App {
                 let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
                 shell.set_clip_rect(design);
                 let time = ctx.input(|i| i.time);
-                let animated = self.review.is_none()
+                #[cfg(windows)]
+                let moving = self.reel.as_ref().is_some_and(|r| r.is_switching());
+                #[cfg(not(windows))]
+                let moving = false;
+                let animated = (self.review.is_none() || moving)
                     && shell.style().animation_time > 0.
                     && !optics::Frame::get(ctx).light;
                 let editing = self.draft.is_some();
@@ -2404,6 +2424,15 @@ impl App {
         {
             self.recorder.hide_preview();
         }
+        // Wait for the page transition, which still paints the old thumbnails.
+        #[cfg(windows)]
+        if self.tab > 1
+            && self.motion.settled(ctx.input(|i| i.time))
+            && let Some(lib) = &mut self.shelf
+        {
+            lib.unload_images();
+        }
+        glass::tidy(ctx);
         if self.confirm_stop {
             self.stop_dialog(ctx);
         }
@@ -2461,6 +2490,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.shelf = Some(library);
                 app.go(1);
                 app.reel = Some(reel::Reel::default());
+            }
+            #[cfg(windows)]
+            if app.review.is_some() && std::env::var_os("VESPER_REVIEW_CYCLE").is_some() {
+                app.shelf = Some(library::Library::load());
+                app.go(0);
+                app.reel = Some(reel::Reel::switching());
+                cc.egui_ctx.style_mut(|s| s.animation_time = 0.155);
             }
             #[cfg(windows)]
             let program = app.glass_program;

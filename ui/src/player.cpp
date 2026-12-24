@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <d3d11_4.h>
+#include <dxgi1_3.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
@@ -69,11 +70,38 @@ struct Interop {
     }
 };
 
+// Every new device leaves several megabytes behind in the driver, even after
+// its last release. Clips therefore share one, which is trimmed between them.
+// Media Foundation stays started for the same reason: a full stop ends its
+// worker threads, and the driver keeps memory for each one ever started.
+// Window thread only. The process exit releases both.
+bool adopt(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
+    static bool started{};
+    static ID3D11Device* kept{};
+    if (!started) started=SUCCEEDED(MFStartup(MF_VERSION));
+    if (!started) return false;
+    if (kept && FAILED(kept->GetDeviceRemovedReason())) {
+        kept->Release();
+        kept=nullptr;
+    }
+    if (!kept && FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
+            D3D11_SDK_VERSION,&kept,nullptr,nullptr))) return false;
+    device=kept;
+    device->GetImmediateContext(&context);
+    return true;
+}
+// Return freed heap pages to Windows, instead of keeping them for reuse.
+void compact() {
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
+    HeapSetInformation(nullptr,HeapOptimizeResources,&all,sizeof(all));
+    HeapCompact(GetProcessHeap(),0);
+}
+
 // Created, controlled and destroyed on the window thread. Frames stay on the
 // GPU and are drawn by the app, so controls can sit on top of the picture.
 struct Player {
     Apartment apartment;
-    bool platform{};
     ComPtr<Notify> notify;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -87,10 +115,7 @@ struct Player {
     HANDLE bridge{}, shared{};
 
     bool open(const wchar_t* path) {
-        platform=SUCCEEDED(MFStartup(MF_VERSION));
-        if (!platform || FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
-                D3D11_SDK_VERSION,&device,nullptr,&context))) return false;
+        if (!adopt(device,context)) return false;
         ComPtr<ID3D11Multithread> shared_context;
         if (FAILED(context.As(&shared_context))) return false;
         shared_context->SetMultithreadProtected(TRUE);
@@ -200,9 +225,15 @@ struct Player {
         frame.Reset();
         staging.Reset();
         manager.Reset();
+        ComPtr<IDXGIDevice3> memory;
+        if (context && SUCCEEDED(device.As(&memory))) {
+            context->ClearState();
+            context->Flush();
+            memory->Trim();
+        }
         context.Reset();
         device.Reset();
-        if (platform) MFShutdown();
+        compact();
     }
 };
 }
@@ -283,6 +314,7 @@ Player* vesper_open(const wchar_t* path) {
     return p;
 }
 void vesper_close(Player* p) { delete p; }
+void vesper_compact() { compact(); }
 // 0 loading, 1 ended, 2 playing, 3 paused, -1 failed.
 int vesper_state(Player* p, double* position, double* duration, double* fps, unsigned* tracks) {
     if (p->notify->failed) return -1;

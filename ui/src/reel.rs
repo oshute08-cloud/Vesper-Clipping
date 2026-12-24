@@ -18,9 +18,23 @@ pub struct Reel {
     pending: bool,
     held: bool,
     pointer: Option<Pos2>,
+    switches: Option<Switches>,
 }
 impl Reel {
+    pub fn is_switching(&self) -> bool {
+        self.switches.is_some()
+    }
+    /// Count tab switches and memory instead of rendering images.
+    pub fn switching() -> Self {
+        Self {
+            switches: Some(Switches::default()),
+            ..Self::default()
+        }
+    }
     pub fn point(&mut self, input: &mut RawInput) {
+        if self.switches.is_some() {
+            return;
+        }
         let Some((name, _, target)) = SHOTS.get(self.step) else {
             return;
         };
@@ -61,6 +75,14 @@ impl Reel {
 }
 impl App {
     pub fn render_clip(&mut self, ctx: &Context) {
+        if self.reel.as_ref().is_some_and(|r| r.switches.is_some()) {
+            self.draw(ctx);
+            if let Some(s) = self.reel.as_mut().and_then(|r| r.switches.as_mut()) {
+                s.draws += 1;
+            }
+            self.measure_switches(ctx);
+            return;
+        }
         let (Some(reel), Some(dir)) = (&mut self.reel, &self.review) else {
             return;
         };
@@ -108,5 +130,151 @@ impl App {
         movie.review(name == "Player-clear");
         self.draw(ctx);
         ctx.request_repaint();
+    }
+}
+
+/// Visits every tab, then minimises with a clip open. See lab/switch_check.py.
+#[derive(Default)]
+struct Switches {
+    count: usize,
+    sleeps: usize,
+    phase: usize,
+    since: Option<Instant>,
+    draws: usize,
+    before: usize,
+    rows: String,
+}
+const SLEEPS: usize = 5;
+
+impl App {
+    fn log_switch(&mut self, ctx: &Context, name: &str) {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::{GetCurrentProcess, GetProcessHandleCount},
+        };
+        let mut memory: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&memory) as u32;
+        let mut handles = 0;
+        // Both calls only read counters for this process.
+        unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut memory).cast(), size);
+            GetProcessHandleCount(GetCurrentProcess(), &mut handles);
+        }
+        let textures: usize = ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .map(|(_, t)| t.bytes_used())
+            .sum();
+        let lib = self.shelf.as_ref();
+        let images = lib.map_or(0, |l| l.images());
+        let movie = lib.and_then(|l| l.player.as_ref());
+        let frame = movie.and_then(|m| m.resting()).unwrap_or(-1);
+        let open = usize::from(movie.is_some());
+        let s = self.reel.as_mut().unwrap().switches.as_mut().unwrap();
+        let drawn = s.draws - s.before;
+        s.before = s.draws;
+        s.rows += &format!(
+            "{name},{},{:.1},{handles},{:.1},{images},{open},{frame},{drawn}\n",
+            s.count,
+            memory.PrivateUsage as f64 / 1048576.,
+            textures as f64 / 1048576.,
+        );
+    }
+    pub fn measure_switches(&mut self, ctx: &Context) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        if self.quit {
+            return;
+        }
+        let Some(s) = self.reel.as_mut().and_then(|r| r.switches.as_mut()) else {
+            return;
+        };
+        let target = std::env::var("VESPER_REVIEW_CYCLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let clip = std::env::var_os("VESPER_REVIEW_CLIP").map(std::path::PathBuf::from);
+        let elapsed = s.since.get_or_insert_with(Instant::now).elapsed();
+        let after = |ms| elapsed > Duration::from_millis(ms);
+        let (count, phase, sleeps) = (s.count, s.phase, s.sleeps);
+        let next = |app: &mut Self, phase| {
+            let s = app.reel.as_mut().unwrap().switches.as_mut().unwrap();
+            s.phase = phase;
+            s.since = Some(Instant::now());
+        };
+        let hwnd = self.shelf.as_ref().map_or(0, |l| l.owner) as _;
+        match phase {
+            // Library also opens a clip, so every round creates a decoder.
+            0 if self.tab == 1 && after(450) => {
+                if let (Some(lib), Some(path)) = (&mut self.shelf, clip) {
+                    lib.open(path);
+                    if let Some(movie) = &mut lib.player {
+                        movie.silence();
+                    }
+                }
+                next(self, 1);
+            }
+            1 if after(500) => {
+                self.log_switch(ctx, "clip");
+                next(self, 2);
+            }
+            0 | 2 if (phase == 2 || self.tab != 1) && (phase == 2 || after(380)) => {
+                if self.tab == 3 {
+                    self.log_switch(ctx, "studio");
+                }
+                if count == target {
+                    self.go(1);
+                    next(self, 3);
+                } else {
+                    self.go((self.tab + 1) % 5);
+                    self.reel.as_mut().unwrap().switches.as_mut().unwrap().count += 1;
+                    next(self, 0);
+                }
+            }
+            3 if after(600) => {
+                if let (Some(lib), Some(path)) = (&mut self.shelf, clip) {
+                    lib.open(path);
+                    if let Some(movie) = &mut lib.player {
+                        movie.silence();
+                    }
+                }
+                next(self, 4);
+            }
+            // Minimise without taking focus from another window.
+            4 if after(900) => {
+                self.log_switch(ctx, "playing");
+                unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                next(self, 5);
+            }
+            5 if after(700) => {
+                self.log_switch(ctx, "minimising");
+                next(self, 6);
+            }
+            6 if after(1000) => {
+                self.log_switch(ctx, "minimised");
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                next(self, 7);
+            }
+            7 if after(1200) => {
+                self.log_switch(ctx, "restored");
+                let s = self.reel.as_mut().unwrap().switches.as_mut().unwrap();
+                s.sleeps += 1;
+                if sleeps + 1 < SLEEPS {
+                    next(self, 3);
+                } else {
+                    let rows = std::mem::take(&mut s.rows);
+                    let head = "phase,switches,private_mib,handles,texture_mib,thumbnails,clip,frame,draws\n";
+                    std::fs::write(
+                        self.review.as_ref().unwrap().join("switches.csv"),
+                        head.to_owned() + &rows,
+                    )
+                    .expect("write switch report");
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.quit = true;
+                }
+            }
+            _ => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(15));
     }
 }

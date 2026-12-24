@@ -88,6 +88,10 @@ impl Motion {
         ((now - self.started) / DURATION).clamp(0., 1.) as f32
     }
 
+    pub fn settled(&self, now: f64) -> bool {
+        self.progress(now) >= 1.
+    }
+
     pub fn indicator(&self, now: f64) -> f32 {
         lerp(self.from..=self.target, ease(self.progress(now)))
     }

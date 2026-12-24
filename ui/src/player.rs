@@ -19,6 +19,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vesper_open(path: *const u16) -> *mut c_void;
     fn vesper_close(p: *mut c_void);
+    fn vesper_compact();
     fn vesper_state(
         p: *mut c_void,
         position: *mut f64,
@@ -130,6 +131,10 @@ fn audio_tracks(path: &Path) -> Option<Vec<String>> {
     Some(tracks)
 }
 
+/// Return freed memory to Windows after a large release.
+pub fn compact() {
+    unsafe { vesper_compact() }
+}
 const SPEEDS: [f64; 6] = [0.25, 0.5, 1., 1.25, 1.5, 2.];
 /// Pointer travel per frame while dragging slowly, in design points.
 const FINE: f32 = 7.;
@@ -190,8 +195,40 @@ pub struct Player {
     pub fullscreen: bool,
     restore_full: bool,
     last_move: Instant,
+    /// The frame and track to return to once a reopened clip has loaded.
+    restore: Option<(i64, usize)>,
     #[cfg(test)]
     placed: Rect,
+}
+
+/// Everything needed to reopen a clip where it was, without its decoder.
+pub struct Parked {
+    path: PathBuf,
+    frame: i64,
+    selected: usize,
+    rate: usize,
+    muted: bool,
+    fps: f64,
+    duration: f64,
+    fullscreen: bool,
+    restore_full: bool,
+}
+impl Parked {
+    /// Reopen paused at the same frame.
+    pub fn wake(self) -> Option<Player> {
+        let mut movie = Player::open(self.path)?;
+        // Stay silent until the clip is back at its frame.
+        movie.command(3, 1.);
+        movie.restore = Some((self.frame, self.selected));
+        movie.shown = self.frame;
+        movie.rate = self.rate;
+        movie.muted = self.muted;
+        movie.fps = self.fps;
+        movie.duration = self.duration;
+        movie.fullscreen = self.fullscreen;
+        movie.restore_full = self.restore_full;
+        Some(movie)
+    }
 }
 
 impl Drop for Player {
@@ -235,9 +272,35 @@ impl Player {
             fullscreen: false,
             restore_full: false,
             last_move: Instant::now(),
+            restore: None,
             #[cfg(test)]
             placed: Rect::NOTHING,
         })
+    }
+    pub fn park(&self) -> Parked {
+        let (frame, selected) = self
+            .restore
+            .unwrap_or((self.aim.unwrap_or(self.shown), self.selected));
+        Parked {
+            path: self.path.clone(),
+            frame,
+            selected,
+            rate: self.rate,
+            muted: self.muted,
+            fps: self.fps,
+            duration: self.duration,
+            fullscreen: self.fullscreen,
+            restore_full: self.restore_full,
+        }
+    }
+    /// Checks run without sound.
+    pub fn silence(&mut self) {
+        self.muted = self.command(3, 1.);
+    }
+    /// The settled frame, for checks. None while loading, playing or seeking.
+    pub fn resting(&self) -> Option<i64> {
+        (self.state == 3 && self.restore.is_none() && self.aim.is_none() && self.sent.is_none())
+            .then_some(self.shown)
     }
     /// Hold the controls on or off screen for a review render.
     pub fn review(&mut self, clear: bool) {
@@ -278,6 +341,15 @@ impl Player {
         }
         if count as usize != self.tracks.len() {
             self.tracks.clear();
+        }
+        if let Some((frame, track)) = self.restore.take() {
+            self.command(0, 0.);
+            if track != 0 && track < self.tracks.len() && self.command(6, track as f64) {
+                self.selected = track;
+            }
+            self.command(4, SPEEDS[self.rate]);
+            self.command(3, f64::from(self.muted));
+            self.show_frame(frame);
         }
         if let Some(screen) = &screen
             && self.source.is_none()
@@ -992,6 +1064,16 @@ mod tests {
         wait(&mut movie, |m| m.state == 1);
         movie.toggle_play();
         wait(&mut movie, |m| m.state == 2 && m.position < 1.);
+        // Minimising closes the decoder. Coming back restores the same view.
+        movie.set_rate(3);
+        movie.muted = true;
+        movie.show_frame(321);
+        let parked = movie.park();
+        drop(movie);
+        let mut movie = parked.wake().expect("reopen");
+        wait(&mut movie, |m| m.resting() == Some(321));
+        assert!(movie.muted && movie.rate == 3);
+        movie.set_rate(2);
         let ctx = Context::default();
         let mut app = App::new(&ctx);
         app.go(1);
