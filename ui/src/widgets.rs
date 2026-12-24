@@ -81,7 +81,7 @@ fn regions(tab: usize, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
         ],
         _ => vec![
             ("Preview", rect(24., 86., 872. + dx, 495. + dy)),
-            ("Live mix", rect(24., 599. + dy, 872. + dx, 181.)),
+            ("Camera placement", rect(24., 599. + dy, 872. + dx, 181.)),
             ("Live setup", rect(right, 86., 460., 694. + dy)),
         ],
     }

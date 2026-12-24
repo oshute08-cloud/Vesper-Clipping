@@ -14,6 +14,8 @@ mod icons;
 mod keyboard_tests;
 #[cfg(windows)]
 mod library;
+#[cfg(windows)]
+mod live;
 mod mark;
 #[cfg(windows)]
 mod mixer;
@@ -285,6 +287,9 @@ struct App {
     #[cfg(windows)]
     #[serde(skip)]
     shelf: Option<library::Library>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    live_scene: live::Scene,
     demo: Demo,
     #[serde(skip)]
     motion: motion::Motion,
@@ -382,6 +387,8 @@ impl App {
             recorder: recorder::Recorder::default(),
             #[cfg(windows)]
             shelf: None,
+            #[cfg(windows)]
+            live_scene: live::Scene::default(),
             motion: motion::Motion::default(),
             workspace: widgets::Workspace::default(),
             density: density::Density::default(),
@@ -423,6 +430,10 @@ impl App {
         Ok(view)
     }
     fn go(&mut self, tab: usize) {
+        #[cfg(windows)]
+        if self.tab == 4 && tab != 4 {
+            self.live_scene.leave();
+        }
         #[cfg(windows)]
         if tab != 1
             && let Some(lib) = &mut self.shelf
@@ -1359,6 +1370,12 @@ impl App {
         }
     }
     fn live(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        if let Some(lib) = &self.shelf {
+            self.live_scene
+                .show(ui, lib.owner, self.confirm_stop || self.recorder.controls);
+            return;
+        }
         let (dx, dy) = extra(ui);
         self.preview(ui, Output::Live);
         let mut setup = widgets::section(ui, 2);
@@ -1536,7 +1553,7 @@ impl App {
             ui,
             63.,
             244.,
-            "Camera",
+            "Demo camera",
             if self.demo.camera_connected {
                 "Connected"
             } else {
@@ -1937,6 +1954,8 @@ impl eframe::App for App {
         if self.quit || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
             #[cfg(windows)]
             self.recorder.hide_preview();
+            #[cfg(windows)]
+            self.live_scene.stop();
             self.last = Instant::now();
             return;
         }
@@ -2004,6 +2023,7 @@ impl eframe::App for App {
 
     #[cfg(windows)]
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.live_scene.stop();
         if !self.quit && self.review.is_none() {
             use std::io::Write;
             let data = serde_json::to_vec(self).expect("serialize demo");
@@ -2062,6 +2082,10 @@ impl App {
         self.last = now;
         if !self.binding() && !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.workspace.cancel();
+            #[cfg(windows)]
+            if self.tab == 4 {
+                self.live_scene.leave();
+            }
             self.draft = None;
             self.settings = false;
             #[cfg(windows)]
@@ -2125,6 +2149,15 @@ impl App {
                 let editing = self.draft.is_some();
                 if !editing {
                     accessible_layer(ctx, layer, "header", || self.header(&mut shell, time));
+                }
+                #[cfg(windows)]
+                if self.tab != 4
+                    || self.settings
+                    || editing
+                    || self.workspace.editing()
+                    || self.confirm_stop
+                {
+                    self.live_scene.stop();
                 }
                 #[cfg(windows)]
                 let watching =
@@ -2275,6 +2308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.draws = session.measure.then_some(0);
                 if !session.measure {
                     app.workspace = widgets::Workspace::load();
+                    app.live_scene = live::Scene::load();
                     let mut library = library::Library::load();
                     app.recorder.destination = Some(library.root.clone());
                     library.latest = app.recorder.latest_path();

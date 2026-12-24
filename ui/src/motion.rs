@@ -163,6 +163,10 @@ impl Motion {
     pub fn remember(&mut self, ui: &Ui, now: f64) {
         if self.progress(now) >= 1. {
             self.previous.clear();
+            // Never retain private camera frames for an outgoing transition.
+            if self.page == Some(Page::Tab(4)) {
+                return;
+            }
             ui.painter()
                 .for_each_shape(|s| self.previous.push(s.clone()));
         }

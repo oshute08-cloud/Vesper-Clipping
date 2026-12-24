@@ -1,0 +1,472 @@
+//! Offline Live scene. Only geometry and the optional backdrop are persisted.
+//! Camera selection, frames and activation never enter replay or tray snapshots.
+use super::*;
+use std::{ffi::c_void, path::PathBuf, sync::mpsc};
+
+unsafe extern "C" {
+    fn vesper_cameras(
+        out: *mut c_void,
+        add: extern "C" fn(*mut c_void, *const u16, *const u16),
+    ) -> i32;
+    fn vesper_camera_start(id: *const u16) -> *mut c_void;
+    fn vesper_camera_stop(handle: *mut c_void);
+    fn vesper_camera_frame(
+        handle: *mut c_void,
+        dst: *mut u8,
+        capacity: u32,
+        w: *mut u32,
+        h: *mut u32,
+    ) -> i32;
+}
+struct Device {
+    name: String,
+    id: Vec<u16>,
+}
+extern "C" fn add_device(out: *mut c_void, name: *const u16, id: *const u16) {
+    unsafe fn wide(p: *const u16) -> Vec<u16> {
+        let mut n = 0;
+        unsafe {
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            std::slice::from_raw_parts(p, n + 1).to_vec()
+        }
+    }
+    unsafe {
+        let devices = &mut *out.cast::<Vec<Device>>();
+        let name = wide(name);
+        devices.push(Device {
+            name: String::from_utf16_lossy(&name[..name.len() - 1]),
+            id: wide(id),
+        });
+    }
+}
+
+struct Feed {
+    handle: *mut c_void,
+    pixels: Vec<u8>,
+    texture: Option<TextureHandle>,
+    last: Instant,
+}
+impl Drop for Feed {
+    fn drop(&mut self) {
+        unsafe { vesper_camera_stop(self.handle) }
+    }
+}
+impl Feed {
+    fn start(device: &Device) -> Option<Self> {
+        let handle = unsafe { vesper_camera_start(device.id.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self {
+            handle,
+            pixels: vec![0; 1280 * 720 * 4],
+            texture: None,
+            last: Instant::now(),
+        })
+    }
+    fn update(&mut self, ctx: &Context) -> bool {
+        let (mut w, mut h) = (0, 0);
+        let result = unsafe {
+            vesper_camera_frame(
+                self.handle,
+                self.pixels.as_mut_ptr(),
+                self.pixels.len() as u32,
+                &mut w,
+                &mut h,
+            )
+        };
+        if result < 0 {
+            return false;
+        }
+        if result > 0 {
+            self.last = Instant::now();
+            let pixels = ColorImage::from_rgba_premultiplied(
+                [w as usize, h as usize],
+                &self.pixels[..(w * h * 4) as usize],
+            );
+            if let Some(tex) = &mut self.texture {
+                tex.set(pixels, TextureOptions::LINEAR);
+            } else {
+                self.texture =
+                    Some(ctx.load_texture("local-camera", pixels, TextureOptions::LINEAR));
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(40));
+        self.last.elapsed() < Duration::from_secs(if self.texture.is_some() { 3 } else { 8 })
+    }
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Layout {
+    anchor: [f32; 2],
+    size: u8,
+    mirror: bool,
+    backdrop: Option<PathBuf>,
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            anchor: [0.96, 0.94],
+            size: 30,
+            mirror: false,
+            backdrop: None,
+        }
+    }
+}
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Presets {
+    index: usize,
+    slots: [Layout; 3],
+}
+#[derive(Default)]
+pub struct Scene {
+    saved: Presets,
+    draft: Presets,
+    devices: Vec<Device>,
+    scan: Option<mpsc::Receiver<Option<Vec<Device>>>>,
+    selected: usize,
+    feed: Option<Feed>,
+    note: String,
+}
+impl Scene {
+    pub fn load() -> Self {
+        let saved = library::read::<Presets>(&library::settings().join("live-scene.json"))
+            .filter(|v| {
+                v.index < 3
+                    && v.slots.iter().all(|v| {
+                        (15..=100).contains(&v.size)
+                            && v.anchor.iter().all(|x| (0.0..=1.0).contains(x))
+                    })
+            })
+            .unwrap_or_default();
+        Self {
+            draft: saved.clone(),
+            saved,
+            ..Self::default()
+        }
+    }
+    pub fn stop(&mut self) {
+        self.feed = None;
+    }
+    pub fn leave(&mut self) {
+        self.stop();
+        self.draft = self.saved.clone();
+        self.note.clear();
+    }
+    fn refresh(&mut self, ctx: &Context) {
+        self.stop();
+        self.devices.clear();
+        self.selected = 0;
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        self.note.clear();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut list = Vec::<Device>::new();
+            let ok = unsafe { vesper_cameras((&mut list as *mut Vec<Device>).cast(), add_device) };
+            let _ = tx.send((ok != 0).then_some(list));
+            ctx.request_repaint();
+        });
+    }
+    fn poll(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.scan {
+            match rx.try_recv() {
+                Ok(Some(devices)) => {
+                    self.devices = devices;
+                    if self.devices.is_empty() {
+                        self.note = "No video devices found".into();
+                    }
+                    self.scan = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(200))
+                }
+                _ => {
+                    self.scan = None;
+                    self.note = "Camera list unavailable".into();
+                }
+            }
+        }
+        if let Some(feed) = &mut self.feed
+            && !feed.update(ctx)
+        {
+            self.stop();
+            self.note = "Camera stopped · Check access or connection".into();
+        }
+    }
+    fn canvas(&mut self, ui: &Ui, area: Rect) {
+        let scale = (area.width() / 1920.).min(area.height() / 1080.);
+        let r = Rect::from_center_size(area.center(), vec2(1920., 1080.) * scale);
+        let p = ui.painter();
+        p.rect_filled(r, 8, Color32::from_gray(14));
+        if let Some(path) = &self.draft.slots[self.draft.index].backdrop {
+            match glass::scene_picture(ui.ctx(), path) {
+                Ok(tex) => {
+                    let dims = tex.size_vec2();
+                    let fit = (r.width() / dims.x).max(r.height() / dims.y);
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), r.size() / (dims * fit));
+                    p.image(tex.id(), r, uv, Color32::WHITE);
+                }
+                Err(message) => {
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        message,
+                        FontId::proportional(17.),
+                        MUTED,
+                    );
+                }
+            }
+        } else {
+            for t in [1. / 3., 2. / 3.] {
+                let at = r.min + r.size() * t;
+                let stroke = Stroke::new(1_f32, Color32::from_white_alpha(17));
+                p.vline(at.x, r.y_range(), stroke);
+                p.hline(r.x_range(), at.y, stroke);
+            }
+        }
+        let frame = self.feed.as_ref().and_then(|f| f.texture.as_ref());
+        let dims = frame.map_or(vec2(4., 3.), TextureHandle::size_vec2);
+        let size = dims
+            * (r.width() / dims.x).min(r.height() / dims.y)
+            * f32::from(self.draft.slots[self.draft.index].size)
+            / 100.;
+        let room = (r.size() - size).max(Vec2::ZERO);
+        let mut anchor = Vec2::from(self.draft.slots[self.draft.index].anchor);
+        let drag = ui
+            .interact(
+                Rect::from_min_size(r.min + room * anchor, size),
+                ui.id().with("live-camera"),
+                Sense::drag(),
+            )
+            .on_hover_cursor(CursorIcon::Grab);
+        if drag.dragged() {
+            let delta = drag.drag_delta();
+            if room.x > 0.5 {
+                anchor.x = (anchor.x + delta.x / room.x).clamp(0., 1.);
+            }
+            if room.y > 0.5 {
+                anchor.y = (anchor.y + delta.y / room.y).clamp(0., 1.);
+            }
+            self.draft.slots[self.draft.index].anchor = [anchor.x, anchor.y];
+        }
+        let camera = Rect::from_min_size(r.min + room * anchor, size);
+        if let Some(tex) = frame {
+            let uv = if self.draft.slots[self.draft.index].mirror {
+                Rect::from_min_max(pos2(1., 0.), pos2(0., 1.))
+            } else {
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+            };
+            p.image(tex.id(), camera, uv, Color32::WHITE);
+        } else {
+            surface(ui, camera, 9, Surface::Lens);
+            p.text(
+                camera.center(),
+                Align2::CENTER_CENTER,
+                if self.feed.is_some() {
+                    "Starting…"
+                } else {
+                    "Camera off"
+                },
+                FontId::proportional((size.x / 6.5).min(18.)),
+                WHITE,
+            );
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui, owner: usize, blocked: bool) {
+        let (dx, dy) = extra(ui);
+        let mut scene = widgets::section(ui, 0);
+        let mut layout = widgets::section(ui, 1);
+        let mut setup = widgets::section(ui, 2);
+        let allowed = !blocked && scene.is_visible() && setup.is_visible();
+        if !allowed {
+            self.stop();
+        }
+        self.poll(ui.ctx());
+        let x = 945. + dx;
+        let u = &mut setup;
+        panel(u, rect(916. + dx, 86., 460., 694. + dy));
+        text(u, x, 128., "Camera", 26., WHITE);
+        right(u, x + 400., 128., "Live only", 18., MUTED);
+        if self.scan.is_some() {
+            text(u, x, 200., "Finding cameras…", 19., MUTED);
+        } else if self.feed.is_none()
+            && button(
+                u,
+                rect(x, 174., 400., 48.),
+                if self.devices.is_empty() {
+                    "Find cameras"
+                } else {
+                    "Refresh cameras"
+                },
+                false,
+            )
+        {
+            self.refresh(u.ctx());
+        } else if self.feed.is_some() {
+            if let Some(tex) = self.feed.as_ref().and_then(|f| f.texture.as_ref()) {
+                let [w, h] = tex.size();
+                text(
+                    u,
+                    x,
+                    198.,
+                    format!("{w} × {h}   ·   Video only"),
+                    19.,
+                    WHITE,
+                );
+            } else {
+                text(u, x, 198., "Waiting for camera…", 19., MUTED);
+            }
+        }
+        if let Some(device) = self.devices.get(self.selected) {
+            let label = recorder::short(&device.name, 30);
+            if self.devices.len() > 1 && self.feed.is_none() {
+                if button(
+                    u,
+                    rect(x, 242., 400., 48.),
+                    format!(
+                        "{} / {}    {}    ›",
+                        self.selected + 1,
+                        self.devices.len(),
+                        recorder::short(&label, 22)
+                    ),
+                    false,
+                ) {
+                    self.selected = (self.selected + 1) % self.devices.len();
+                    self.note.clear();
+                }
+            } else {
+                text(u, x, 266., label, 19., WHITE);
+            }
+        }
+        if self.feed.is_some() {
+            if button(u, rect(x, 310., 400., 52.), "Stop camera", true) {
+                self.stop();
+                self.note.clear();
+            }
+        } else if let Some(device) = self.devices.get(self.selected)
+            && allowed
+            && button(u, rect(x, 310., 400., 52.), "Start local camera", true)
+        {
+            self.feed = Feed::start(device);
+            self.note = if self.feed.is_none() {
+                "Could not start camera".into()
+            } else {
+                String::new()
+            };
+            u.ctx().request_repaint();
+        }
+        if !scene.is_visible() {
+            text(u, x, 332., "Show the Preview widget to start", 17., MUTED);
+        }
+        text(u, x, 400., recorder::short(&self.note, 48), 16., MUTED);
+        text(u, x, 456., "Scene background", 21., WHITE);
+        if button(u, rect(x, 482., 258., 45.), "Choose image", false) {
+            self.stop();
+            match player::pick(owner, 2) {
+                Ok(Some(path)) => {
+                    self.draft.slots[self.draft.index].backdrop = Some(path);
+                    self.note.clear();
+                }
+                Err(_) => self.note = "Could not open image picker".into(),
+                _ => {}
+            }
+        }
+        if button(u, rect(x + 270., 482., 130., 45.), "Clear", false) {
+            self.draft.slots[self.draft.index].backdrop = None;
+        }
+        for index in 0..3 {
+            if button(
+                u,
+                rect(x + 136. * index as f32, 552., 128., 43.),
+                format!("Scene {}", index + 1),
+                self.draft.index == index,
+            ) {
+                self.draft.index = index;
+                self.note.clear();
+            }
+        }
+        for (i, label) in [
+            "Camera stays out of clips and recordings.",
+            "Leaving Live stops the camera.",
+            "No broadcast or microphone input.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            text(u, x, 640. + dy + i as f32 * 32., label, 17., MUTED);
+        }
+        let u = &mut layout;
+        panel(u, rect(24., 599. + dy, 872. + dx, 181.));
+        text(u, 50., 635. + dy, "Camera placement", 22., WHITE);
+        right(
+            u,
+            868. + dx,
+            635. + dy,
+            if self.draft != self.saved {
+                "Unsaved changes"
+            } else {
+                "Drag the camera in the preview"
+            },
+            17.,
+            MUTED,
+        );
+        let current = &mut self.draft.slots[self.draft.index];
+        let y = 681. + dy;
+        if button(u, rect(50., y, 44., 46.), "−", false) {
+            current.size = (current.size - 5).max(15);
+        }
+        text(u, 108., y + 23., format!("{}%", current.size), 18., WHITE);
+        if button(u, rect(163., y, 44., 46.), "+", false) {
+            current.size = (current.size + 5).min(100);
+        }
+        if button(u, rect(221., y, 131., 46.), "Mirror", current.mirror) {
+            current.mirror = !current.mirror;
+        }
+        if button(u, rect(365., y, 132., 46.), "Centre", false) {
+            current.anchor = [0.5, 0.5];
+        }
+        if button(u, rect(548. + dx, y, 150., 46.), "Discard", false) {
+            self.draft = self.saved.clone();
+            self.note.clear();
+        }
+        if button(u, rect(710. + dx, y, 156., 46.), "Apply", true) {
+            // A missing image in another preset must not block this scene.
+            let problem = self.draft.slots[self.draft.index]
+                .backdrop
+                .as_ref()
+                .and_then(|path| glass::scene_picture(u.ctx(), path).err())
+                .map(str::to_owned);
+            if let Some(problem) = problem {
+                self.note = problem;
+            } else if library::store(&library::settings().join("live-scene.json"), &self.draft)
+                .is_ok()
+            {
+                self.saved = self.draft.clone();
+                self.note = "Live layout saved".into();
+            } else {
+                self.note = "Could not save Live layout".into();
+            }
+        }
+        let u = &mut scene;
+        panel(u, rect(24., 86., 872. + dx, 495. + dy));
+        text(u, 50., 123., "Live preview", 25., WHITE);
+        right(
+            u,
+            868. + dx,
+            123.,
+            match &self.feed {
+                Some(f) if f.texture.is_some() => "● Camera on   ·   Offline",
+                Some(_) => "Starting camera…   ·   Offline",
+                None => "Camera off   ·   Offline",
+            },
+            18.,
+            WHITE,
+        );
+        if u.is_visible() {
+            self.canvas(u, rect(45., 158., 830. + dx, 402. + dy));
+        }
+    }
+}

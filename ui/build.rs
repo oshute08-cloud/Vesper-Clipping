@@ -48,14 +48,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rerun-if-changed=../lab/framing.h");
         println!("cargo:rerun-if-changed=src/preview.cpp");
         println!("cargo:rerun-if-changed=../lab/preview_link.h");
+        println!("cargo:rerun-if-changed=src/camera.cpp");
         cc::Build::new()
             .cpp(true)
             .flag("/std:c++17")
             .file("src/player.cpp")
             .file("src/preview.cpp")
+            .file("src/camera.cpp")
             .compile("vesper_media");
         for lib in [
-            "d3d11", "dxgi", "mfplay", "mfuuid", "ole32", "shell32", "uuid", "gdi32", "user32",
+            "mf",
+            "mfplat",
+            "mfreadwrite",
+            "d3d11",
+            "dxgi",
+            "mfplay",
+            "mfuuid",
+            "ole32",
+            "shell32",
+            "uuid",
+            "gdi32",
+            "user32",
         ] {
             println!("cargo:rustc-link-lib={lib}");
         }

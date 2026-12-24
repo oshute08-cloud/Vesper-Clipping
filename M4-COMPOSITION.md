@@ -4,7 +4,7 @@ Open **Capture → Clip framing** with replay stopped. The three local slots hol
 
 - Stretch scales the window to 1920 × 1080. Fit keeps its aspect ratio with black bars. Fill crops to 16∶9.
 - Zoom ranges from 100 to 300%. X and Y choose the anchor within the available crop or letterbox space. At 50% the picture is centred.
-- The clip layout is frozen when replay starts. A size change recomputes the rectangles when the capture worker reconnects. Existing files and the simulated Live scene are unaffected.
+- The clip layout is frozen when replay starts. A size change recomputes the rectangles when the capture worker reconnects. Existing files and the independent Live scene are unaffected.
 
 The UI and native worker share `lab/framing.h`. The compute path uses a constant buffer for framed clips and compiles out framing for an identity mapping. The video processor handles odd input sizes.
 
@@ -23,6 +23,14 @@ The worker blends into the selected owned input before conversion, once per fres
 Before replay starts, Capture uses a Windows thumbnail for setup. With replay armed, **GPU preview** copies the cropped BGRA input selected for encoding to a shared Direct3D 11 texture. The copy runs after encoder submission. A child surface displays that texture at the framed destination. This shows the selected source and framing before video colour conversion and compression. **Window preview** indicates the thumbnail fallback, which can differ at the borders. If the sharing device or swap chain fails, the next UI refresh can switch to that fallback. Toggle preview off and on to retry.
 
 The producer targets 30 fps in the card and up to 60 fps expanded. A zero-timeout keyed mutex skips busy frames. The UI owns the texture and publishes a subscription scoped to the capture session and worker PID. Disabling preview, leaving Capture or minimizing releases the viewer. Full coverage by the selected foreground game pauses the subscription. If the viewer stops refreshing its heartbeat, the worker drops the texture after 650 ms plus the next preview opportunity. The disabled path checks a control word and issues no preview copies. No pixels enter the control mapping or travel through Python.
+
+## Local Live scenes and webcam
+
+Open **Live → Find cameras** to enumerate Windows Media Foundation video sources. If there is more than one, cycle the device name to select the intended one. **Start local camera** explicitly activates that exact device. There is no automatic fallback to another device. **Stop camera** releases the feed. Escape stops it and discards unsaved changes. Switching away, minimizing, opening Settings, editing widgets, or opening the background picker stops the camera. Restoring the app never reopens it.
+
+Each of three Live scenes holds a position, size, mirror choice and optional PNG or JPEG background. Drag the camera rectangle even with the camera off. The placeholder uses 4∶3 until the actual sensor aspect ratio is known. **Apply** saves all three drafts and the selected index in local `live-scene.json`. **Discard** restores all three. Camera identity, start state and frames stay out of the settings file and tray snapshot. The preview and setup widgets both need to be visible to start the feed.
+
+This is an offline camera and still-image composition. It does not transmit, record camera video, open a microphone, or write into the clip pipeline. The reader prefers 640 × 480 at 30 fps and accepts native modes up to 1280 × 720. It requests RGB32 conversion and keeps one latest frame for a CPU upload to the UI. Unsupported formats, stalls and lost devices require a manual restart. This path has separate CPU and GPU costs when running. Live game texture integration, a GPU camera path and stream output remain pending.
 
 ## Segmented recording
 
@@ -44,4 +52,4 @@ The writer checks free space using the snapshot size, expected AAC streams and d
 
 ## Deferred validation
 
-Pending checks include transparent PNG edges, opacity on repeat frames, GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Camera layers, the separate Live compositor, independent recording sessions and joining parts are still pending.
+Pending checks include camera permissions, orientation, device disconnect, release on minimize, Live scene persistence, camera isolation during replay, transparent PNG edges, opacity on repeat frames, GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Live game compositing, independent recording sessions and joining parts are still pending.

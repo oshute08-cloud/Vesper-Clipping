@@ -119,6 +119,15 @@ fn picture(ctx: &Context, path: &std::path::Path) -> Picture {
     });
     Picture::Loading
 }
+#[cfg(windows)]
+pub fn scene_picture(ctx: &Context, path: &std::path::Path) -> Result<TextureHandle, &'static str> {
+    match picture(ctx, path) {
+        Picture::Ready(sharp, _) => Ok(sharp),
+        Picture::Loading => Err("Loading backdrop…"),
+        Picture::Failed => Err("Backdrop unavailable · Choose another image"),
+    }
+}
+
 pub fn picture_status(ctx: &Context) -> &'static str {
     ctx.data(|d| d.get_temp::<&'static str>(Id::new("picture-status")))
         .unwrap_or("")
