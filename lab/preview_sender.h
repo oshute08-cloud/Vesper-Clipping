@@ -54,7 +54,8 @@ public:
         LARGE_INTEGER t;
         QueryPerformanceCounter(&t);
         if (t.QuadPart<next) return;
-        const auto period=freq/(link->rate==60 ? 60 : 30);
+        const auto rate=link->rate;
+        const auto period=freq/(rate==60 ? 60 : rate==15 ? 15 : 30);
         next=(t.QuadPart-next>period/2 ? t.QuadPart : next)+period;
         if (GetTickCount64()-InterlockedCompareExchange64(&link->heartbeat,0,0)>650) {
             detach();

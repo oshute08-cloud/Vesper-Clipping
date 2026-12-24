@@ -100,6 +100,7 @@ unsafe extern "C" {
         ch: u32,
         generation: u64,
         mirror: i32,
+        rate: i32,
     ) -> i32;
 }
 #[unsafe(no_mangle)]
@@ -195,6 +196,11 @@ impl LiveView {
                 h,
                 n,
                 mirror.into(),
+                if optics::Frame::get(ui.ctx()).light {
+                    15
+                } else {
+                    30
+                },
             ) != 0
         };
         if !ok {
@@ -321,7 +327,14 @@ impl Preview {
                 let r = preview.flight.place(ui.ctx(), r);
                 let [x, y, right, bottom] =
                     [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
-                let rate = if stream.is_some_and(|s| s.2) { 60 } else { 30 };
+                let rate = match (
+                    stream.is_some_and(|s| s.2),
+                    optics::Frame::get(ui.ctx()).light,
+                ) {
+                    (true, false) => 60,
+                    (false, true) => 15,
+                    _ => 30,
+                };
                 if vesper_view_place(
                     viewer.0,
                     (crop.right - crop.left) as u32,

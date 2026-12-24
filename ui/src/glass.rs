@@ -133,21 +133,29 @@ pub fn picture_status(ctx: &Context) -> &'static str {
         .unwrap_or("")
 }
 
-fn ribbons(ctx: &Context, palette: u8) -> TextureId {
+fn ribbons(ctx: &Context, palette: u8, diffuse: bool) -> TextureId {
     field(
         ctx,
-        ["graphite", "glacier", "orchid", "ember"][palette as usize],
+        if diffuse {
+            ["graphite-haze", "glacier-haze", "orchid-haze", "ember-haze"]
+        } else {
+            ["graphite", "glacier", "orchid", "ember"]
+        }[palette as usize],
         |x, y| {
             let ridge = |d: f32, w: f32| 1. / (1. + (d / w).powi(2));
             let a = y - 0.075 - 0.57 * (x - 0.73).powi(2) + 0.076 * (6.4 * x).sin();
             let b = x - 1.04 + 0.53 * y - 0.19 * y * y;
             let c = y - 1.06 + 0.67 * x - 0.14 * (5. * x).sin();
             let bloom = ridge(a, 0.14) * 0.64 + ridge(b, 0.13) * 0.62 + ridge(c, 0.23) * 0.48;
-            let silk = 0.61 * ridge(a, 0.013)
-                + 0.45 * ridge(b, 0.016)
-                + 0.25 * ridge(c, 0.024)
-                + 0.27 * ridge(a + 0.032, 0.004)
-                + 0.15 * ridge(c - 0.045, 0.005);
+            let silk = if diffuse {
+                0.34 * ridge(a, 0.029) + 0.26 * ridge(b, 0.032) + 0.21 * ridge(c, 0.041)
+            } else {
+                0.61 * ridge(a, 0.013)
+                    + 0.45 * ridge(b, 0.016)
+                    + 0.25 * ridge(c, 0.024)
+                    + 0.27 * ridge(a + 0.032, 0.004)
+                    + 0.15 * ridge(c - 0.045, 0.005)
+            };
             let (base, accent) = match palette {
                 1 => ([38., 120., 156.], [175., 246., 232.]),
                 2 => ([95., 66., 151.], [246., 178., 232.]),
@@ -179,8 +187,12 @@ pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8)
             Some(Picture::Failed) => "Cannot open picture. Choose a smaller PNG or JPEG.",
             _ => "",
         };
-        let tex = ribbons(ctx, palette);
-        (tex, tex, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)))
+        let tex = ribbons(ctx, palette, false);
+        (
+            tex,
+            ribbons(ctx, palette, true),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        )
     };
     let dim = [158, 128, 92, 56][dim as usize];
     let now = ctx.input(|i| i.time);
@@ -208,6 +220,7 @@ pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8)
     let mut strength = 1.;
     if let Some((old, stamp)) = transition
         && ui.style().animation_time > 0.
+        && !crate::optics::Frame::get(ctx).light
         && now - stamp < 0.28
     {
         ui.painter()
@@ -437,7 +450,8 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         ),
     };
     let panel = matches!(kind, Surface::Panel);
-    if !matches!(kind, Surface::Well) {
+    let frame = crate::optics::Frame::get(ui.ctx());
+    if !frame.light && !matches!(kind, Surface::Well) {
         let shadow = epaint::Shadow {
             offset: [0, if panel { 7 } else { 3 }],
             blur: if panel { 21 } else { 7 },
@@ -455,8 +469,45 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         Surface::Pearl => 0.,
     };
     let radius = radius.min((r.width().min(r.height()) * 0.5) as u8);
-    if power > 0. && radius > 1 {
-        refract(ui, r, radius as f32, power, frost);
+    let mut classic = false;
+    let mut optical = false;
+    // Recessed wells are nearly opaque. Avoid a second backdrop pass there.
+    if radius > 1
+        && !matches!(kind, Surface::Well | Surface::Pearl)
+        && let Some(light) = ui.ctx().data(|d| d.get_temp::<Light>(Id::new("optics")))
+    {
+        let diffusion = [0.90, 0.75, 0.49][frost as usize];
+        if frame.light || r.height() < 20. {
+            let ctx = ui.ctx();
+            let screen = ctx.screen_rect();
+            let area = ctx
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default()
+                * r;
+            let map = |p: Pos2| light.uv.min + light.uv.size() * ((p - screen.min) / screen.size());
+            let uv = Rect::from_min_max(map(area.min), map(area.max));
+            ui.painter().add(
+                RectShape::filled(
+                    r,
+                    radius,
+                    Color32::from_gray((light.dim as f32 * diffusion) as u8),
+                )
+                .with_texture(light.soft, uv),
+            );
+        } else if let Some(program) = frame.program {
+            program.paint(
+                ui,
+                r,
+                [light.sharp, light.soft],
+                light.uv,
+                [radius as f32, power, light.dim as f32 / 255., diffusion],
+                strength / 140.,
+            );
+            optical = true;
+        } else {
+            refract(ui, r, radius as f32, power, frost);
+            classic = true;
+        }
     }
     ui.painter().add(
         RectShape::filled(
@@ -477,13 +528,16 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         ui.painter()
             .rect_filled(r, radius, Color32::from_white_alpha((active * 6.) as u8));
     }
-    edge(
-        ui,
-        r,
-        radius as f32,
-        strength,
-        !matches!(kind, Surface::Well),
-    );
+    if classic {
+        edge(ui, r, radius as f32, strength, true);
+    } else if !optical {
+        ui.painter().rect_stroke(
+            r,
+            radius,
+            Stroke::new(1_f32, Color32::from_white_alpha((strength * 0.24) as u8)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 /// A recessed track with a continuous pearl fill. Share one gradient across
@@ -511,5 +565,7 @@ pub fn meter(ui: &Ui, r: Rect, amount: f32) {
         RectShape::filled(fill, radius, Color32::WHITE)
             .with_texture(pearl, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
     );
-    edge(ui, fill, radius, 220., true);
+    if !crate::optics::Frame::get(ui.ctx()).light {
+        edge(ui, fill, radius, 220., true);
+    }
 }

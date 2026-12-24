@@ -20,6 +20,7 @@ mod mark;
 #[cfg(windows)]
 mod mixer;
 mod motion;
+mod optics;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
@@ -111,7 +112,7 @@ fn interaction(ui: &Ui, r: Rect, label: &str) -> Response {
 }
 fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
     let duration = ui.style().animation_time;
-    if duration == 0. {
+    if duration == 0. || optics::Frame::get(ui.ctx()).light {
         return u8::from(on) as f32;
     }
     ui.ctx()
@@ -294,6 +295,10 @@ struct App {
     #[serde(skip)]
     motion: motion::Motion,
     #[serde(skip)]
+    glass_program: Option<optics::Program>,
+    #[serde(default)]
+    glass_quality: optics::Quality,
+    #[serde(skip)]
     workspace: widgets::Workspace,
     #[serde(skip)]
     density: density::Density,
@@ -390,6 +395,8 @@ impl App {
             #[cfg(windows)]
             live_scene: live::Scene::default(),
             motion: motion::Motion::default(),
+            glass_program: None,
+            glass_quality: optics::Quality::default(),
             workspace: widgets::Workspace::default(),
             density: density::Density::default(),
             ui_scale,
@@ -584,6 +591,7 @@ impl App {
         let tab_rect = |i: f32| rect(382. + dx * 0.5 + 129. * i, 18., 120., 44.);
         let indicator = if self.review.is_some()
             || ui.style().animation_time == 0.
+            || optics::Frame::get(ui.ctx()).light
             || !self.motion.initialized()
         {
             self.tab as f32
@@ -1693,14 +1701,43 @@ impl App {
             );
             text(ui, x + 118., y, *action, 18., MUTED);
         }
-        text(
-            ui,
-            63.,
-            592. + dy,
-            "Close to tray keeps your demo session. Quitting clears all demo clips and edits.",
-            19.,
-            MUTED,
-        );
+        text(ui, 63., 610. + dy, "Liquid Glass", 19., WHITE);
+        use optics::Quality;
+        for (i, (mode, name)) in [
+            (Quality::Adaptive, "Adaptive"),
+            (Quality::Full, "Full"),
+            (Quality::Light, "Light"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if button(
+                ui,
+                rect(211. + i as f32 * 128., 588. + dy, 120., 44.),
+                name,
+                self.glass_quality == mode,
+            ) {
+                self.glass_quality = mode;
+                #[cfg(windows)]
+                if self.shelf.is_some()
+                    && library::store(&library::settings().join("glass.json"), &mode).is_err()
+                {
+                    self.notice = "Glass selection applies to this session only".into();
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        let engine = if self.glass_program.is_some() {
+            "GPU glass"
+        } else {
+            "Classic glass"
+        };
+        let hint = match self.glass_quality {
+            Quality::Adaptive => format!("{engine} in focus · Light when in background"),
+            Quality::Full => format!("{engine} while the window is visible"),
+            Quality::Light => "Simplified reflections and reduced motion".into(),
+        };
+        text(ui, 617., 610. + dy, hint, 17., MUTED);
         if button(ui, rect(63., 679. + dy, 220., 49.), "Return", true) {
             self.settings = false;
         }
@@ -2022,11 +2059,15 @@ impl eframe::App for App {
                 return;
             }
         }
+        optics::Frame::begin(ctx, self.glass_program, self.glass_quality);
         self.draw(ctx);
     }
 
     #[cfg(windows)]
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Some(program)) = (_gl, self.glass_program.take()) {
+            program.destroy(gl);
+        }
         self.live_scene.stop();
         if !self.quit && self.review.is_none() {
             use std::io::Write;
@@ -2149,7 +2190,9 @@ impl App {
                 let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
                 shell.set_clip_rect(design);
                 let time = ctx.input(|i| i.time);
-                let animated = self.review.is_none() && shell.style().animation_time > 0.;
+                let animated = self.review.is_none()
+                    && shell.style().animation_time > 0.
+                    && !optics::Frame::get(ctx).light;
                 let editing = self.draft.is_some();
                 if !editing {
                     accessible_layer(ctx, layer, "header", || self.header(&mut shell, time));
@@ -2297,11 +2340,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Vesper  ·  Demo",
         options,
         Box::new(move |cc| {
-            let app = App::new(&cc.egui_ctx);
+            let mut app = App::new(&cc.egui_ctx);
+            app.glass_program = cc.gl.as_deref().and_then(|gl| {
+                optics::Program::create(gl)
+                    .inspect_err(|err| eprintln!("Glass shader: {err}"))
+                    .ok()
+            });
+            #[cfg(windows)]
+            let program = app.glass_program;
             #[cfg(windows)]
             if let Some(session) = session {
                 let mut app = app.restore(&session.data, session.started.elapsed())?;
+                app.glass_program = program;
                 if session.data.is_empty() && !session.measure {
+                    app.glass_quality =
+                        library::read(&library::settings().join("glass.json")).unwrap_or_default();
                     app.ui_scale = density::Scale::load();
                     app.recorder.hotkey = hotkey::Hotkey::load();
                     app.recorder.profile = recorder::Profile::load();

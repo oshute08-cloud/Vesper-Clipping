@@ -16,6 +16,7 @@ unsafe extern "C" {
         capacity: u32,
         w: *mut u32,
         h: *mut u32,
+        interval: u32,
     ) -> i32;
 }
 struct Device {
@@ -72,6 +73,11 @@ impl Feed {
     }
     fn update(&mut self, ctx: &Context, gpu: bool) -> bool {
         let (mut w, mut h) = (0, 0);
+        let interval = if optics::Frame::get(ctx).light {
+            66
+        } else {
+            40
+        };
         let result = unsafe {
             vesper_camera_frame(
                 self.handle,
@@ -79,6 +85,7 @@ impl Feed {
                 self.pixels.len() as u32,
                 &mut w,
                 &mut h,
+                interval,
             )
         };
         if result < 0 {
@@ -104,7 +111,7 @@ impl Feed {
                     Some(ctx.load_texture("local-camera", pixels, TextureOptions::LINEAR));
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(40));
+        ctx.request_repaint_after(Duration::from_millis(interval.into()));
         self.last.elapsed() < Duration::from_secs(if self.sequence > 0 { 3 } else { 8 })
     }
 }

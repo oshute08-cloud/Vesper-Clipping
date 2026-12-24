@@ -53,6 +53,7 @@ struct Event {
 struct State {
     Event stop;
     std::atomic<bool> failed{};
+    std::atomic<UINT> interval{40};
     std::atomic<ULONGLONG> heartbeat{GetTickCount64()};
     std::mutex lock;
     std::vector<BYTE> pixels;
@@ -188,7 +189,7 @@ void run(Camera state,std::wstring id) noexcept try {
         if (!sample) continue;
         last=now;
         if (now<next) continue;
-        next=now+40;
+        next=now+state->interval.load();
         convert(sample.Get(),w,h,stride,pixels);
         std::lock_guard guard(state->lock);
         pixels.swap(state->pixels);
@@ -222,7 +223,8 @@ extern "C" void vesper_camera_stop(void* handle) {
     std::unique_ptr<Camera> camera(static_cast<Camera*>(handle));
     SetEvent((*camera)->stop.h);
 }
-extern "C" int vesper_camera_frame(void* handle,BYTE* dst,UINT capacity,UINT* w,UINT* h) {
+extern "C" int vesper_camera_frame(void* handle,BYTE* dst,UINT capacity,UINT* w,UINT* h,UINT interval) {
+    (*static_cast<Camera*>(handle))->interval=interval;
     auto& state=**static_cast<Camera*>(handle);
     state.heartbeat=GetTickCount64();
     if (state.failed) return -1;

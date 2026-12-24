@@ -23,6 +23,7 @@ struct Viewer {
     ComPtr<IDXGISwapChain1> chain;
     ULONGLONG last{}, check{};
     RECT placed{};
+    int rate{};
     bool hidden{}, shown{}, failed{};
     ~Viewer() {
         if (token) InterlockedCompareExchange64(&map.link->token,0,token);
@@ -92,7 +93,6 @@ struct Viewer {
         if (FAILED(resource->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,
             map.texture(token).c_str(),&shared))) return false;
         SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(this));
-        if (!SetTimer(window,1,15,nullptr)) return false;
         last=GetTickCount64();
         InterlockedExchange64(&map.link->heartbeat,last);
         InterlockedExchange64(&map.link->token,token);
@@ -142,8 +142,12 @@ extern "C" Viewer* vesper_view_open(HWND owner,HWND source,const wchar_t* prefix
 
 extern "C" int vesper_view_place(Viewer* v,UINT w,UINT h,int x,int y,int width,int height,int rate) noexcept try {
     if (v->failed || width<=0 || height<=0) return 0;
-    InterlockedExchange(&v->map.link->rate,rate);
     if (!v->window && !v->start(w,h)) return 0;
+    if (v->rate!=rate) {
+        if (!SetTimer(v->window,1,rate==15?32:15,nullptr)) return 0;
+        InterlockedExchange(&v->map.link->rate,rate);
+        v->rate=rate;
+    }
     const RECT bounds{x,y,x+width,y+height};
     if (EqualRect(&bounds,&v->placed)) return 1;
     v->placed=bounds;
@@ -153,8 +157,8 @@ extern "C" int vesper_view_place(Viewer* v,UINT w,UINT h,int x,int y,int width,i
 extern "C" void vesper_view_close(Viewer* v) { delete v; }
 
 extern "C" int vesper_live_place(Viewer* v,UINT w,UINT h,int x,int y,int width,int height,
-    int mode,const float* rect,const BYTE* data,UINT cw,UINT ch,UINT64 generation,int mirror) noexcept try {
+    int mode,const float* rect,const BYTE* data,UINT cw,UINT ch,UINT64 generation,int mirror,int rate) noexcept try {
     if (!v->live) v->live=std::make_unique<LiveSurface>();
-    if (!vesper_view_place(v,w,h,x,y,width,height,30)) return 0;
+    if (!vesper_view_place(v,w,h,x,y,width,height,rate)) return 0;
     return v->live->update(v->device.Get(),v->ctx.Get(),mode,rect,data,cw,ch,generation,mirror!=0);
 } catch (...) { return 0; }

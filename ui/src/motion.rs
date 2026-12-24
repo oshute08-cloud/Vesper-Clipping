@@ -167,8 +167,13 @@ impl Motion {
             if self.page == Some(Page::Tab(4)) {
                 return;
             }
-            ui.painter()
-                .for_each_shape(|s| self.previous.push(s.clone()));
+            ui.painter().for_each_shape(|s| {
+                // A GL callback cannot inherit the outgoing painter's fade.
+                // Keep its rounded material coat, without replaying the lens.
+                if !matches!(s.shape, Shape::Callback(_)) {
+                    self.previous.push(s.clone());
+                }
+            });
         }
     }
 }

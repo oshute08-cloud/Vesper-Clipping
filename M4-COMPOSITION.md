@@ -18,6 +18,12 @@ The local settings retain the path and a fingerprint. If the enabled file goes m
 
 The worker blends into the selected owned input before conversion, once per fresh frame. A repeated input keeps its existing pixels. No overlay texture, blend pass or overlay shader is created when disabled.
 
+## Graphics quality
+
+**Settings → Liquid Glass** stores a local preference in `glass.json`. Adaptive uses Full with Vesper focused and Light in the background. Full uses an OpenGL 3.3 shader for the refracted wallpaper, curved edges, coloured highlights and pointer lighting. The wallpaper and diffuse textures are cached. If program creation fails, Settings shows Classic glass and the original mesh path supplies the optics. The shader never samples camera, game or desktop pixels.
+
+Light skips the glass shader and the lens meshes, uses a simpler rounded wallpaper layer, removes glass shadows and reduces transitions and meter updates. The shared Capture card and Live game preview target 15 fps in Light, and expanded Capture targets 30 fps. Camera conversion is throttled independently. Capture cadence, replay duration, encoder settings and saved video quality are unchanged. The preview targets below describe Full. Gameplay cost and appearance at multiple DPI settings still require measurement.
+
 ## Preview subscription
 
 Before replay starts, Capture uses a Windows thumbnail for setup. With replay armed, **GPU preview** copies the cropped BGRA input selected for encoding to a shared Direct3D 11 texture. The copy runs after encoder submission. A child surface displays that texture at the framed destination. This shows the selected source and framing before video colour conversion and compression. **Window preview** indicates the thumbnail fallback, which can differ at the borders. If the sharing device or swap chain fails, the next UI refresh can switch to that fallback. Toggle preview off and on to retry.

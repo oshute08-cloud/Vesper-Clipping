@@ -347,6 +347,7 @@ impl Recorder {
                     && level >= 0
                     && !self.covered
                     && !self.preview_full
+                    && !optics::Frame::get(ui.ctx()).light
                     && ui.style().animation_time > 0.
                     && ui.is_rect_visible(track);
                 let amount = smooth_meter(ui, ui.id().with(("audio-level", i)), target, animate);
@@ -793,13 +794,16 @@ impl Recorder {
                 && !self.covered
                 && self.active
                 && self.routes.0.iter().any(|&enabled| enabled);
-            let interval = Duration::from_millis(if meters || self.active && !self.armed {
-                200
-            } else if self.active {
-                500
-            } else {
-                1000
-            });
+            let interval =
+                Duration::from_millis(if meters && self.armed && optics::Frame::get(ctx).light {
+                    400
+                } else if meters || self.active && !self.armed {
+                    200
+                } else if self.active {
+                    500
+                } else {
+                    1000
+                });
             if self.last_read.is_none_or(|t| t.elapsed() >= interval) {
                 self.refresh_state(meters);
                 self.last_read = Some(Instant::now());
