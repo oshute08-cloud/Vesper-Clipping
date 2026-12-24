@@ -23,6 +23,8 @@ mod keyboard_tests;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+mod listen;
+#[cfg(windows)]
 mod live;
 mod mark;
 #[cfg(windows)]

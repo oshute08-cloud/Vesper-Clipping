@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 9] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 10] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -11,6 +11,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 9] = [
     ("Player-clear", true, None),
     ("Customise", false, Some(pos2(708., 538.))),
     ("Studio", false, None),
+    ("Studio-fade", false, Some(pos2(305., 673.))),
     ("Studio-trim", false, Some(pos2(757., 637.))),
 ];
 #[derive(Default)]
@@ -64,7 +65,7 @@ impl Reel {
                 elapsed > 0.2
             }
             // Shrink the first widget from its lower right corner.
-            "Studio-trim" => {
+            "Studio-trim" | "Studio-fade" => {
                 pos.x += (elapsed - 0.4).clamp(0., 1.) * 60.;
                 elapsed > 0.2
             }

@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         println!("cargo:rerun-if-changed=src/player.cpp");
         println!("cargo:rerun-if-changed=../lab/framing.h");
+        println!("cargo:rerun-if-changed=src/listen.cpp");
         println!("cargo:rerun-if-changed=src/preview.cpp");
         println!("cargo:rerun-if-changed=../lab/preview_link.h");
         println!("cargo:rerun-if-changed=src/camera.cpp");
@@ -54,6 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .cpp(true)
             .flag("/std:c++17")
             .file("src/player.cpp")
+            .file("src/listen.cpp")
             .file("src/preview.cpp")
             .file("src/camera.cpp")
             .compile("vesper_media");

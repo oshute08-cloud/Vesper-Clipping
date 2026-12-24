@@ -28,12 +28,13 @@ struct Clip {
     frames: i64,
     keys: Vec<i64>,
     names: Vec<String>,
-    /// Audio stream numbers of the separate tracks.
-    streams: Vec<usize>,
+    /// The audio streams of the separate tracks.
+    streams: Vec<listen::Source>,
 }
 enum Loaded {
     Clip(Option<Clip>),
     Wave(usize, Vec<u8>),
+    Weights(Vec<f32>),
 }
 struct Project {
     path: PathBuf,
@@ -43,6 +44,8 @@ struct Project {
     bytes: u64,
     clip: Clip,
     edit: Edit,
+    /// Level of each track in the recorded Mix, and whether it was measured.
+    weights: (Vec<f32>, bool),
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
@@ -54,6 +57,15 @@ struct Saved {
 /// A piece edge being dragged: piece, end, first pointer place and frame.
 struct Grip {
     piece: usize,
+    end: bool,
+    x: f32,
+    from: i64,
+}
+/// A fade handle being dragged: piece, track, end, first pointer place and
+/// fade length.
+struct Pull {
+    piece: usize,
+    track: usize,
     end: bool,
     x: f32,
     from: i64,
@@ -85,6 +97,16 @@ pub struct Studio {
     view: (f64, f64),
     scrub: Option<Scrub>,
     grip: Option<Grip>,
+    pull: Option<Pull>,
+    /// Plays the edit's own levels and fades. The player itself stays silent.
+    sound: Option<listen::Listener>,
+    speaker: worker::Worker,
+    /// The tracks cannot be mixed, so the player's own sound is used.
+    plain: bool,
+    /// Checks run without sound.
+    quiet: bool,
+    /// Zero hears the Mix, others one separate track.
+    heard: usize,
     /// The edit before a drag, which becomes one undo step.
     before: Option<Edit>,
     note: String,
@@ -115,7 +137,7 @@ fn inspect(path: &Path) -> Option<Clip> {
     };
     let data = read(
         "",
-        "stream=codec_type,codec_name,width,height,has_b_frames,avg_frame_rate:stream_tags=handler_name",
+        "stream=codec_type,codec_name,width,height,has_b_frames,avg_frame_rate,initial_padding:stream_tags=handler_name",
         "json",
     )?;
     let data: serde_json::Value = serde_json::from_slice(&data).ok()?;
@@ -143,7 +165,10 @@ fn inspect(path: &Path) -> Option<Clip> {
         }
         if name != "Mix" {
             names.push(name.to_owned());
-            streams.push(i);
+            streams.push(listen::Source {
+                stream: i as u32,
+                padding: stream["initial_padding"].as_u64().unwrap_or(0) as u32,
+            });
         }
     }
     let packets = read("v:0", "packet=flags", "csv=p=0")?;
@@ -164,7 +189,7 @@ fn inspect(path: &Path) -> Option<Clip> {
     })
 }
 /// The loudest sample in each short window, from 0 to 255.
-fn waveform(path: &Path, stream: usize, stop: &AtomicBool) -> Option<Vec<u8>> {
+fn waveform(path: &Path, stream: u32, stop: &AtomicBool) -> Option<Vec<u8>> {
     let mut child = tool("ffmpeg.exe")
         .args(["-nostdin", "-i"])
         .arg(path)
@@ -203,6 +228,45 @@ fn waveform(path: &Path, stream: usize, stop: &AtomicBool) -> Option<Vec<u8>> {
         }
     }
     child.wait().ok()?.success().then_some(peaks)
+}
+/// The levels an export uses to make the Mix again, until they are measured.
+fn usual_weights(names: &[String]) -> Vec<f32> {
+    let game = names.iter().any(|n| n == "Game");
+    names
+        .iter()
+        .map(|n| if game && n == "Discord" { 0.5 } else { 1. })
+        .collect()
+}
+/// Ask the exporter how loud each track is in the recorded Mix.
+fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>> {
+    use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    let python = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(r"Python\pythoncore-3.12-64\python.exe");
+    let mut child = Command::new(python)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .current_dir(recorder::root())
+        .args(["-B", "lab/export_edit.py", "--weights"])
+        .arg(path)
+        .args(names)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let status = loop {
+        if stop.load(Ordering::Relaxed) {
+            // The worker ends itself and FFmpeg once its input closes.
+            drop(child.stdin.take());
+        }
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let mut out = vec![];
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    let found: Vec<f32> = serde_json::from_slice(&out).ok()?;
+    (status.success() && found.len() == names.len()).then_some(found)
 }
 fn identity(path: &Path) -> Option<(String, u64)> {
     let data = path.metadata().ok()?;
@@ -244,6 +308,7 @@ impl Studio {
         self.project = None;
         self.parked = None;
         self.view = (0., 0.);
+        self.heard = 0;
         self.note.clear();
         self.chosen = Some((path, title));
         if !self.home.as_os_str().is_empty() {
@@ -259,6 +324,13 @@ impl Studio {
     pub fn close(&mut self) {
         self.finish();
         self.scrub = None;
+        self.sound = None;
+        if std::mem::take(&mut self.plain)
+            && let Some(movie) = &mut self.movie
+        {
+            // Try the mixer again next time.
+            movie.silence();
+        }
         if let Some(movie) = self.movie.take() {
             self.parked = Some(movie.park());
         }
@@ -281,25 +353,41 @@ impl Studio {
         let Some((path, _)) = self.chosen.clone() else {
             return;
         };
-        let known = self.project.as_ref().map(|p| p.clip.streams.clone());
+        let known = self.project.as_ref().map(|p| {
+            let names = if p.weights.1 {
+                vec![]
+            } else {
+                p.clip.names.clone()
+            };
+            (p.clip.streams.clone(), names)
+        });
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
         self.stop = Arc::default();
         let stop = self.stop.clone();
         let ctx = ctx.clone();
         self.worker.run(move || {
-            let streams = known.unwrap_or_else(|| {
+            let (streams, names) = known.unwrap_or_else(|| {
                 let clip = inspect(&path);
-                let streams = clip.as_ref().map_or(vec![], |c| c.streams.clone());
+                let found = clip
+                    .as_ref()
+                    .map_or_else(Default::default, |c| (c.streams.clone(), c.names.clone()));
                 let _ = tx.send(Loaded::Clip(clip));
                 ctx.request_repaint();
-                streams
+                found
             });
-            for (i, stream) in streams.into_iter().enumerate() {
-                let Some(wave) = waveform(&path, stream, &stop) else {
+            for (i, source) in streams.into_iter().enumerate() {
+                let Some(wave) = waveform(&path, source.stream, &stop) else {
                     return;
                 };
                 let _ = tx.send(Loaded::Wave(i, wave));
+                ctx.request_repaint();
+            }
+            // A single track has no Mix.
+            if names.len() > 1
+                && let Some(found) = weights(&path, &names, &stop)
+            {
+                let _ = tx.send(Loaded::Weights(found));
                 ctx.request_repaint();
             }
         });
@@ -310,6 +398,11 @@ impl Studio {
                 Loaded::Wave(i, wave) => {
                     self.waves.resize(self.waves.len().max(i + 1), vec![]);
                     self.waves[i] = wave;
+                }
+                Loaded::Weights(found) => {
+                    if let Some(p) = &mut self.project {
+                        p.weights = (found, true);
+                    }
                 }
                 Loaded::Clip(None) => {
                     self.note = "Studio opens unchanged Vesper recordings for now.".into();
@@ -328,7 +421,10 @@ impl Studio {
         };
         let edit = library::read::<Saved>(&self.home.join(file_name(&id)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
-            .map_or_else(|| Edit::new(clip.frames, &clip.names), |s| s.edit);
+            .map_or_else(
+                || Edit::new(clip.frames, &clip.names),
+                |s| s.edit.upgraded(),
+            );
         if let Some(movie) = &mut self.movie {
             movie.show_frame(edit.spans[0][0]);
         }
@@ -337,11 +433,56 @@ impl Studio {
             title,
             id,
             bytes,
+            weights: (usual_weights(&clip.names), false),
             clip,
             edit,
             undo: vec![],
             redo: vec![],
         });
+    }
+    /// Keep the sound on the edit's levels and on the picture's clock.
+    fn listen(&mut self) {
+        let (Some(p), Some(movie)) = (&self.project, &mut self.movie) else {
+            return;
+        };
+        if self.plain || self.quiet || p.clip.names.is_empty() {
+            return;
+        }
+        if self.sound.is_none() {
+            movie.silence();
+            self.sound = listen::Listener::start(&p.path, &p.clip.streams, &mut self.speaker);
+        }
+        match &mut self.sound {
+            Some(sound) if !sound.failed() => {
+                sound.plan(&p.edit, p.clip.fps, p.edit.gains(&p.weights.0, self.heard));
+                sound.follow(movie.clock(), movie.rolling());
+            }
+            _ => {
+                self.sound = None;
+                self.plain = true;
+                movie.unsilence();
+            }
+        }
+    }
+    /// The track being heard, when there is a choice.
+    fn hearing(&self) -> Option<String> {
+        if self.plain {
+            return self.movie.as_ref()?.listening().map(str::to_owned);
+        }
+        let names = &self.project.as_ref()?.clip.names;
+        (names.len() > 1).then(|| match self.heard {
+            0 => "Mix".to_owned(),
+            n => names[n - 1].clone(),
+        })
+    }
+    fn hear_next(&mut self) {
+        if self.plain {
+            if let Some(movie) = &mut self.movie {
+                movie.cycle_audio();
+            }
+        } else if let Some(p) = &self.project {
+            self.heard = (self.heard + 1) % (p.clip.names.len() + 1);
+        }
     }
     fn save(&mut self) {
         let Some(p) = &self.project else {
@@ -378,6 +519,7 @@ impl Studio {
     }
     fn finish(&mut self) {
         self.grip = None;
+        self.pull = None;
         if let (Some(old), Some(p)) = (self.before.take(), &mut self.project)
             && old != p.edit
         {
@@ -469,6 +611,7 @@ impl Studio {
         self.wake(ctx);
         self.receive();
         self.follow();
+        self.listen();
     }
     /// The project, once ready, for review renders.
     pub fn review(&mut self) -> bool {
@@ -482,6 +625,11 @@ impl Studio {
                 e.split(n / 3);
                 e.split(n / 2);
                 e.remove(1);
+                let second = n / 20;
+                for track in 0..e.sounds.len() {
+                    e.set_fade(0, track, false, second * (track as i64 + 1));
+                    e.set_fade(1, track, true, second * 3);
+                }
             });
             self.go(self.project.as_ref().unwrap().edit.len() / 2);
         }
@@ -506,10 +654,16 @@ impl Studio {
         match stage {
             0 => {
                 self.change(|e| {
-                    e.spans = vec![[130, 250], [610, 760]];
+                    e.set_spans(vec![[130, 250], [610, 760]]);
+                    if !e.sounds.is_empty() {
+                        e.set_fade(0, 0, false, 40);
+                        e.set_fade(1, 0, true, 60);
+                    }
                     e.copy = false;
                 });
                 self.go(60);
+                self.quiet = true;
+                self.sound = None;
                 self.movie.as_mut()?.silence();
                 next(1);
             }
@@ -723,11 +877,10 @@ impl Studio {
         if act(ui, place(852., 102.), "End here", true) {
             self.change(|e| e.end_at(at));
         }
-        if let Some(movie) = &mut self.movie
-            && let Some(name) = movie.listening()
+        if let Some(name) = self.hearing()
             && button(ui, place(978., 140.), format!("Hear {name}"), name != "Mix")
         {
-            movie.cycle_audio();
+            self.hear_next();
         }
         for (x, w, label, factor) in [
             (1194., 44., "−", 2.),
@@ -882,7 +1035,8 @@ impl Studio {
                         .and_then(|w| w.iter().max())
                         .map_or(0., |&v| f32::from(v) / 255.);
                     // A square root keeps quiet speech visible.
-                    let loud = (peak * sound.level as f32 / 100.).min(1.).sqrt();
+                    let fade = p.edit.faded(i, j, from + per);
+                    let loud = (peak * fade * sound.level as f32 / 100.).min(1.).sqrt();
                     let half = (loud * (LANE * 0.5 - 3.)).max(0.5);
                     mesh.add_colored_rect(
                         Rect::from_x_y_ranges(
@@ -894,6 +1048,16 @@ impl Studio {
                     x += 2.;
                 }
                 painter.add(mesh);
+                let [rise, fall] = p.edit.fade(i, j);
+                for (frames, from, to) in [(rise, r.left(), 1.), (fall, r.right(), -1.)] {
+                    if frames > 0 {
+                        let top = pos2(from + to * (frames as f64 / per) as f32, r.top());
+                        painter.line_segment(
+                            [pos2(from, r.bottom()), top],
+                            Stroke::new(1.2_f32, Color32::from_white_alpha(110)),
+                        );
+                    }
+                }
             }
         }
         for (j, sound) in p.edit.sounds.iter().enumerate() {
@@ -939,6 +1103,66 @@ impl Studio {
                 }
             }
         }
+        // Fade handles sit on the top edge of each track.
+        let hover = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x_in(ui));
+        let mut pulled = None;
+        for (i, r) in pieces.iter().enumerate() {
+            if r.width() < 44. {
+                continue;
+            }
+            for j in 0..p.edit.sounds.len() {
+                let fade = p.edit.fade(i, j);
+                for end in [false, true] {
+                    let frames = fade[usize::from(end)];
+                    let inset = (frames as f64 * width / length) as f32;
+                    let x = if end {
+                        r.right() - inset
+                    } else {
+                        r.left() + inset
+                    };
+                    let x = x.clamp(r.left() + 7., r.right() - 7.);
+                    if !area.x_range().contains(x) {
+                        continue;
+                    }
+                    let c = pos2(x, lane(j).top() + 7.);
+                    let hit = ui
+                        .interact(
+                            Rect::from_center_size(c, vec2(16., 16.)),
+                            ui.id().with(("fade", i, j, end)),
+                            Sense::drag(),
+                        )
+                        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+                    let held = self
+                        .pull
+                        .as_ref()
+                        .is_some_and(|g| (g.piece, g.track, g.end) == (i, j, end));
+                    let near = hit.hovered() || held;
+                    let inside = hover.is_some_and(|x| r.x_range().contains(x));
+                    if near || frames > 0 || i == current || inside {
+                        let alpha = if near { 255 } else { 150 };
+                        let size = if near { 5. } else { 3.4 };
+                        painter.circle_filled(c, size, Color32::from_white_alpha(alpha));
+                    }
+                    if near {
+                        let (align, side) = if end {
+                            (Align2::RIGHT_CENTER, -11.)
+                        } else {
+                            (Align2::LEFT_CENTER, 11.)
+                        };
+                        painter.text(
+                            c + vec2(side, 2.),
+                            align,
+                            format!("Fade {:.2} s", frames as f64 / fps),
+                            FontId::proportional(13.),
+                            WHITE,
+                        );
+                    }
+                    if hit.is_pointer_button_down_on() && !blocked {
+                        pulled = Some((i, j, end, frames));
+                    }
+                }
+            }
+        }
         let x = x_of(head);
         painter.vline(x, area.top() + 16.0..=bottom, Stroke::new(1.6_f32, WHITE));
         painter.add(Shape::convex_polygon(
@@ -978,6 +1202,28 @@ impl Studio {
                 }
             }
             ui.ctx().request_repaint();
+        } else if let (Some((piece, track, end, from)), Some(x)) = (pulled, pointer) {
+            let pull = self.pull.get_or_insert(Pull {
+                piece,
+                track,
+                end,
+                x,
+                from,
+            });
+            let moved = (f64::from(x - pull.x) * per).round() as i64;
+            let wanted = pull.from + if end { -moved } else { moved };
+            // Shift moves the same fade of every track.
+            let every = ui.input(|i| i.modifiers.shift);
+            self.touch(|e| {
+                for j in 0..e.sounds.len() {
+                    if every || j == track {
+                        e.set_fade(piece, j, end, wanted);
+                    }
+                }
+            });
+            ui.ctx().request_repaint();
+        } else if self.pull.take().is_some() {
+            self.finish();
         } else if self.grip.take().is_some() {
             if self.view.1 >= total {
                 self.view = (0., 0.);
@@ -1052,6 +1298,7 @@ impl Studio {
                 p.edit.cuts()
             },
             sounds: p.edit.sounds.clone(),
+            parts: p.edit.parts(p.edit.copy.then_some(&p.clip.keys)),
             copy: p.edit.copy,
         });
     }
@@ -1134,7 +1381,13 @@ impl Studio {
             self.note.clone()
         };
         let status = if status.is_empty() {
-            "Playback keeps the recorded sound levels. Export uses yours.".into()
+            if self.plain {
+                "Playback keeps the recorded sound levels. Export uses yours.".into()
+            } else if sounds.is_empty() {
+                String::new()
+            } else {
+                "Drag the dots on a track to fade. Shift fades all.".into()
+            }
         } else {
             recorder::short(&status, 34)
         };
@@ -1156,7 +1409,9 @@ mod tests {
             frames: 1200,
             keys: (0..10).map(|k| k * 120).collect(),
             names: names.to_vec(),
-            streams: vec![1, 2],
+            streams: [1, 2]
+                .map(|stream| listen::Source { stream, padding: 0 })
+                .to_vec(),
         };
         Studio {
             project: Some(Project {
@@ -1165,6 +1420,7 @@ mod tests {
                 id: "clip:1:1".into(),
                 bytes: 1,
                 edit: Edit::new(1200, &names),
+                weights: (usual_weights(&names), false),
                 clip,
                 undo: vec![],
                 redo: vec![],
@@ -1197,6 +1453,21 @@ mod tests {
         s.delete(0);
         s.step_back(true);
         assert_eq!(spans(&s), [[600, 1200]]);
+    }
+    #[test]
+    fn a_new_mix_level_never_changes_the_edit() {
+        let mut s = studio();
+        let (tx, rx) = mpsc::channel();
+        s.loading = Some(rx);
+        tx.send(Loaded::Weights(vec![0.8, 1.2])).unwrap();
+        s.receive();
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.edit.gains(&p.weights.0, 0), [0.8, 1.2]);
+        assert!(p.weights.1 && p.undo.is_empty());
+        for name in ["Game", "Mic", "Mix"] {
+            s.hear_next();
+            assert_eq!(s.hearing().as_deref(), Some(name));
+        }
     }
     #[test]
     fn zoom_keeps_the_place_under_the_pointer() {
@@ -1240,8 +1511,8 @@ mod tests {
         let clip = inspect(&path).expect("a Vesper recording");
         assert!(clip.keys.windows(2).all(|k| k[1] > k[0]));
         let stop = AtomicBool::new(false);
-        for (name, &stream) in clip.names.iter().zip(&clip.streams) {
-            let wave = waveform(&path, stream, &stop).unwrap();
+        for (name, source) in clip.names.iter().zip(&clip.streams) {
+            let wave = waveform(&path, source.stream, &stop).unwrap();
             let expected = clip.frames as f64 / f64::from(clip.fps) * PEAKS as f64;
             println!(
                 "{name}: {} peaks, loudest {:?}",
@@ -1251,8 +1522,82 @@ mod tests {
             assert!((wave.len() as f64 - expected).abs() < 12.);
         }
         stop.store(true, Ordering::Relaxed);
-        if let Some(&stream) = clip.streams.first() {
-            assert!(waveform(&path, stream, &stop).is_none());
+        if let Some(source) = clip.streams.first() {
+            assert!(waveform(&path, source.stream, &stop).is_none());
         }
+    }
+    /// Driven by lab/listen_probe.py, which records this process only.
+    #[test]
+    #[ignore]
+    fn desktop_listening() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let path = PathBuf::from(std::env::var_os("VESPER_PLAYER_TEST").unwrap());
+        let home = std::env::temp_dir().join(format!("vesper-listen-{}", std::process::id()));
+        let ctx = Context::default();
+        let mut s = Studio::load(home.clone());
+        s.open(path, "Clip".into());
+        let pump = |s: &mut Studio, seconds: f32, label: &str| {
+            let until = Instant::now() + Duration::from_secs_f32(seconds);
+            let mut worst = 0_f64;
+            while Instant::now() < until {
+                unsafe {
+                    let mut msg = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if let Some(movie) = &mut s.movie {
+                    movie.advance(None);
+                }
+                s.tick(&ctx, true);
+                if let Some(movie) = s.movie.as_ref().filter(|m| m.rolling()) {
+                    println!("CLOCK {label} {:.6}", movie.clock());
+                }
+                if let Some(sound) = &s.sound {
+                    worst = worst.max(sound.error().abs());
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            println!("SIGNAL {label} {worst:.4}");
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !s.project.as_ref().is_some_and(|p| p.weights.1) {
+            assert!(Instant::now() < deadline, "the clip did not load");
+            pump(&mut s, 0.1, "load");
+        }
+        let weights = s.project.as_ref().unwrap().weights.0.clone();
+        println!("WEIGHTS {weights:?}");
+        // The player's own sound first, as the reference for timing.
+        s.sound = None;
+        s.plain = true;
+        s.movie.as_mut().unwrap().unsilence();
+        s.toggle();
+        pump(&mut s, 3., "own");
+        s.toggle();
+        s.plain = false;
+        pump(&mut s, 0.8, "paused");
+        s.go(0);
+        pump(&mut s, 0.5, "still");
+        s.toggle();
+        pump(&mut s, 3., "mixed");
+        s.touch(|e| e.sounds[0].level = 50);
+        pump(&mut s, 1.2, "half");
+        s.touch(|e| e.sounds[0].muted = true);
+        pump(&mut s, 1.2, "muted");
+        s.heard = 3;
+        pump(&mut s, 1.2, "Discord");
+        s.toggle();
+        s.finish();
+        s.step_back(false);
+        s.heard = 0;
+        s.change(|e| e.set_spans(vec![[0, 360], [960, 1680]]));
+        s.go(240);
+        pump(&mut s, 0.8, "again");
+        s.toggle();
+        pump(&mut s, 4., "cut");
+        assert!(!s.plain, "the mixer failed");
+        s.close();
+        let _ = std::fs::remove_dir_all(home);
     }
 }

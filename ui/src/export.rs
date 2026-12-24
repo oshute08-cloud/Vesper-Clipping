@@ -12,6 +12,9 @@ pub struct Order {
     pub frames: i64,
     pub spans: Vec<[i64; 2]>,
     pub sounds: Vec<edit::Sound>,
+    /// Pieces with their fades. Empty without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<edit::Part>,
     pub copy: bool,
 }
 #[derive(Default)]
@@ -130,6 +133,7 @@ mod tests {
             frames: 500,
             spans: vec![[0, end]],
             sounds: vec![],
+            parts: vec![],
             copy: false,
         }
     }

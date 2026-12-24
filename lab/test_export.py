@@ -86,10 +86,10 @@ class Export(unittest.TestCase):
         assert not [p for p in cls.folder.iterdir() if p.name.startswith('.')]
         cls.temp.cleanup()
 
-    def order(self, spans, copy=False, **sounds):
+    def order(self, spans, copy=False, parts=(), **sounds):
         full = [dict(name=n, muted=False, level=100) | sounds.get(n, {}) for n in ('Game', 'Mic', 'Discord')]
         return dict(source=str(self.source), folder=str(self.folder), bytes=self.source.stat().st_size,
-                    fps=FPS, frames=FRAMES, spans=spans, copy=copy, sounds=full)
+                    fps=FPS, frames=FRAMES, spans=spans, copy=copy, sounds=full, parts=list(parts))
 
     def check(self, spans, copy):
         out = export(self.order(spans, copy))
@@ -143,6 +143,34 @@ class Export(unittest.TestCase):
         at = CLICKS[1]
         for side in (0, 1):
             self.assertGreater(max(both[2*(at-50)+side:2*(at+50)+side:2]), .7)
+
+    def test_fades_follow_their_piece_and_track(self):
+        # Two pieces that adjoin in the recording, then a cut.
+        none = [0, 0]
+        parts = [dict(span=[0, 120], fades=[[60, 0], none, none]),
+                 dict(span=[120, 200], fades=[none, none, none]),
+                 dict(span=[240, 480], fades=[none, none, [0, 120]])]
+        for copy in (False, True):
+            out = export(self.order([(0, 200), (240, 480)], copy, parts))
+            loud = lambda track, frame: max(map(abs, sound(out, track)[frame*400-240:frame*400+240]))
+            self.assertAlmostEqual(loud(1, 30), .1, delta=.008)
+            for frame in (90, 119, 121, 199, 201, 430):
+                self.assertAlmostEqual(loud(1, frame), .2, delta=.008)
+            for frame in (5, 119, 121, 300):
+                self.assertAlmostEqual(loud(3, frame), .2, delta=.008)
+            self.assertAlmostEqual(loud(3, 380), .1, delta=.008)
+            self.assertLess(loud(3, 437), .012)
+            # The Mix is made again from the faded tracks at its recorded levels.
+            mix = sound(out, 0)
+            both = .1+.08
+            self.assertAlmostEqual(max(map(abs, mix[30*400-240:30*400+240])), both, delta=.012)
+
+    def test_fades_must_match_the_picture(self):
+        for span in ([0, 110], [10, 120]):
+            with self.assertRaises(ValueError):
+                export(self.order([(0, 120)], True, [dict(span=span, fades=[[9, 0]]*3)]))
+        with self.assertRaises(ValueError):
+            export(self.order([(0, 120)], True, [dict(span=[0, 120], fades=[[90, 40]]*3)]))
 
     def test_one_remaining_track_has_no_doubled_mix(self):
         out = export(self.order([(0, 120)], True, Mic=dict(muted=True), Discord=dict(muted=True)))

@@ -1,0 +1,165 @@
+//! Hear an edit's own levels, mutes and fades while it plays. The native mixer
+//! reads the separate tracks and follows the picture's clock.
+use super::*;
+use edit::Edit;
+use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr::NonNull, sync::Arc};
+
+unsafe extern "C" {
+    fn vesper_listen_new(path: *const u16, streams: *const Source, count: i32) -> *mut c_void;
+    fn vesper_listen_free(p: *mut c_void);
+    fn vesper_listen_run(p: *mut c_void);
+    fn vesper_listen_stop(p: *mut c_void);
+    fn vesper_listen_plan(p: *mut c_void, gains: *const f32, pieces: *const Piece, count: i32);
+    fn vesper_listen_follow(p: *mut c_void, position: f64, rolling: i32);
+    fn vesper_listen_state(p: *mut c_void, error: *mut f64) -> i32;
+    #[cfg(test)]
+    fn vesper_listen_render(p: *mut c_void, from: i64, out: *mut f32, count: i32) -> i32;
+}
+const MOST: usize = TRACKS.len();
+
+/// A separate track: its audio stream number, and the encoder's lead-in to skip.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub stream: u32,
+    pub padding: u32,
+}
+/// One kept range in source samples, laid out as in listen.cpp.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Piece {
+    from: i64,
+    to: i64,
+    rise: [i64; MOST],
+    fall: [i64; MOST],
+}
+/// The same rounding as the exporter.
+fn sample(frame: i64, fps: u32) -> i64 {
+    (frame as f64 * 48000. / f64::from(fps)).round() as i64
+}
+fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
+    (0..edit.spans.len())
+        .map(|i| {
+            let [a, b] = edit.spans[i];
+            let (from, to) = (sample(a, fps), sample(b, fps));
+            let mut piece = Piece {
+                from,
+                to,
+                rise: [0; MOST],
+                fall: [0; MOST],
+            };
+            for track in 0..edit.sounds.len().min(MOST) {
+                let [rise, fall] = edit.fade(i, track);
+                piece.rise[track] = sample(a + rise, fps) - from;
+                piece.fall[track] = to - sample(b - fall, fps);
+            }
+            piece
+        })
+        .collect()
+}
+
+struct Handle(NonNull<c_void>);
+// The native side locks everything shared between its thread and this one.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { vesper_listen_free(self.0.as_ptr()) }
+    }
+}
+pub struct Listener {
+    handle: Arc<Handle>,
+    sent: (Vec<f32>, Vec<Piece>),
+}
+impl Listener {
+    fn new(path: &Path, streams: &[Source]) -> Option<Self> {
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let handle =
+            unsafe { vesper_listen_new(path.as_ptr(), streams.as_ptr(), streams.len() as i32) };
+        Some(Self {
+            handle: Arc::new(Handle(NonNull::new(handle)?)),
+            sent: (vec![], vec![]),
+        })
+    }
+    /// Read the tracks on the kept thread until this is dropped.
+    pub fn start(path: &Path, streams: &[Source], thread: &mut worker::Worker) -> Option<Self> {
+        let listener = Self::new(path, streams)?;
+        let handle = listener.handle.clone();
+        thread.run(move || unsafe { vesper_listen_run(handle.0.as_ptr()) });
+        Some(listener)
+    }
+    pub fn plan(&mut self, edit: &Edit, fps: u32, gains: Vec<f32>) {
+        let plan = (gains, pieces(edit, fps));
+        if plan != self.sent {
+            unsafe {
+                vesper_listen_plan(
+                    self.handle.0.as_ptr(),
+                    plan.0.as_ptr(),
+                    plan.1.as_ptr(),
+                    plan.1.len() as i32,
+                );
+            }
+            self.sent = plan;
+        }
+    }
+    /// Report where the picture is, in source seconds.
+    pub fn follow(&self, position: f64, rolling: bool) {
+        unsafe { vesper_listen_follow(self.handle.0.as_ptr(), position, i32::from(rolling)) }
+    }
+    fn state(&self) -> (i32, f64) {
+        let mut error = 0.;
+        let state = unsafe { vesper_listen_state(self.handle.0.as_ptr(), &mut error) };
+        (state, error)
+    }
+    pub fn failed(&self) -> bool {
+        self.state().0 < 0
+    }
+    /// How far the sound is behind the picture, for checks.
+    #[cfg(test)]
+    pub fn error(&self) -> f64 {
+        self.state().1
+    }
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // The thread frees the rest once it has noticed.
+        unsafe { vesper_listen_stop(self.handle.0.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VESPER_LISTEN_ORDER holds an export order. Writes the sound playback
+    /// would make for it to VESPER_LISTEN_OUT, cut like the export.
+    #[test]
+    #[ignore]
+    fn render_like_the_export() {
+        let read = |name: &str| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let order: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(read("VESPER_LISTEN_ORDER")).unwrap()).unwrap();
+        let edit: Edit = serde_json::from_value(order["edit"].clone()).unwrap();
+        let weights: Vec<f32> = serde_json::from_value(order["weights"].clone()).unwrap();
+        let path = std::path::PathBuf::from(order["source"].as_str().unwrap());
+        let heard = order["heard"].as_u64().unwrap() as usize;
+        let sources = [1, 2, 3].map(|stream| Source {
+            stream,
+            padding: 1024,
+        });
+        let mut listener = Listener::new(&path, &sources).unwrap();
+        listener.plan(&edit, 120, edit.gains(&weights, heard));
+        let mut out = vec![];
+        for piece in pieces(&edit, 120) {
+            let count = (piece.to - piece.from) as usize;
+            let mut block = vec![0_f32; count * 2];
+            let handle = listener.handle.0.as_ptr();
+            let ok = unsafe {
+                vesper_listen_render(handle, piece.from, block.as_mut_ptr(), count as i32)
+            };
+            assert_eq!(ok, 1);
+            out.extend(block.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        std::fs::write(read("VESPER_LISTEN_OUT"), out).unwrap();
+    }
+}

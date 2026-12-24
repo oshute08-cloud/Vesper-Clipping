@@ -64,21 +64,34 @@ def recorded_mix(path, names):
     return weights
 
 
-def sound_graph(path, source, names, sounds, spans, fps, frames):
-    """Return filters and the names of the tracks they produce."""
+def sound_graph(path, source, names, sounds, parts, fps, frames):
+    """Return filters and the names of the tracks they produce.
+
+    Parts are (start, end, fades by track name). They cover the same frames as
+    the picture, but adjoining ones stay separate so each keeps its own fades.
+    """
     routes = [n for n in names if n != 'Mix']
     kept = [n for n in routes if not sounds[n]['muted']]
-    changed = any(sounds[n]['muted'] or sounds[n]['level'] != 100 for n in routes)
+    changed = any(sounds[n]['muted'] or sounds[n]['level'] != 100
+                  or any(any(fades.get(n, ())) for *_, fades in parts) for n in routes)
     graph, labels = [], {}
 
     def cut(name, label):
-        parts = [f'{label}{k}' for k in range(len(spans))]
+        pads = [f'{label}{k}' for k in range(len(parts))]
         graph.append(f'[{source}:a:{names.index(name)}]apad,atrim=end_sample={sample(frames, fps)},'
-                     f'asplit={len(spans)}' + ''.join(f'[{p}]' for p in parts))
-        for part, (a, b) in zip(parts, spans):
-            graph.append(f'[{part}]atrim=start_sample={sample(a, fps)}:end_sample={sample(b, fps)},'
-                         f'asetpts=PTS-STARTPTS[{part}c]')
-        graph.append(''.join(f'[{p}c]' for p in parts) + f'concat=n={len(spans)}:v=0:a=1[{label}]')
+                     f'asplit={len(parts)}' + ''.join(f'[{p}]' for p in pads))
+        for pad, (a, b, fades) in zip(pads, parts):
+            start, end = sample(a, fps), sample(b, fps)
+            rise, fall = fades.get(name, (0, 0))
+            shape = ''
+            if rise:
+                shape += f',afade=t=in:ss=0:ns={sample(a+rise, fps)-start}'
+            if fall:
+                at = sample(b-fall, fps)
+                shape += f',afade=t=out:ss={at-start}:ns={end-at}'
+            graph.append(f'[{pad}]atrim=start_sample={start}:end_sample={end},'
+                         f'asetpts=PTS-STARTPTS{shape}[{pad}c]')
+        graph.append(''.join(f'[{p}c]' for p in pads) + f'concat=n={len(parts)}:v=0:a=1[{label}]')
 
     rebuilt = 'Mix' in names and changed and len(kept) > 1
     weights = dict(zip(routes, recorded_mix(path, routes))) if rebuilt else {}
@@ -103,6 +116,24 @@ def sound_graph(path, source, names, sounds, spans, fps, frames):
         kept.insert(0, 'Mix')
         labels['Mix'] = '[mix]'
     return graph, kept, labels
+
+
+def faded_parts(found, names, spans):
+    """Check that the parts cover exactly the picture's spans."""
+    require(len(found) <= MOST_SPANS)
+    parts, joined = [], []
+    for part in found:
+        (a, b), fades = map(int, part['span']), part['fades']
+        require(a < b and len(fades) == len(names))
+        fades = {n: (int(rise), int(fall)) for n, (rise, fall) in zip(names, fades)}
+        require(all(min(f) >= 0 and sum(f) <= b-a for f in fades.values()))
+        parts.append((a, b, fades))
+        if joined and joined[-1][1] == a:
+            joined[-1] = (joined[-1][0], b)
+        else:
+            joined.append((a, b))
+    require(joined == spans)
+    return parts
 
 
 def keyframes(path):
@@ -168,10 +199,14 @@ def export(request):
     for name in names:
         if name != 'Mix':
             require(name in ROUTES and 0 <= int(sounds[name]['level']) <= 200)
+    parts = [(a, b, {}) for a, b in spans]
     # The same edit always gets the same name, so a repeat cannot duplicate it.
-    identity = json.dumps([source.name, key[2], key[3], fps, spans, copy,
-                           [(n, bool(sounds[n]['muted']), int(sounds[n]['level']))
-                            for n in names if n != 'Mix']])
+    choices = [source.name, key[2], key[3], fps, spans, copy,
+               [(n, bool(sounds[n]['muted']), int(sounds[n]['level'])) for n in names if n != 'Mix']]
+    if request.get('parts'):
+        parts = faded_parts(request['parts'], [s['name'] for s in request['sounds']], spans)
+        choices.append(parts)
+    identity = json.dumps(choices)
     target = folder / f'Edit-{hashlib.sha256(identity.encode()).hexdigest()[:16]}.mp4'
     if target.exists():
         raise FileExistsError(target)
@@ -227,7 +262,7 @@ def export(request):
             made, maps = [], []
             if names:
                 inputs += [*LOCAL, '-i', source]
-                audio, made, labels = sound_graph(source, used, names, sounds, spans, fps, frames)
+                audio, made, labels = sound_graph(source, used, names, sounds, parts, fps, frames)
                 graph += audio
                 for i, name in enumerate(made):
                     maps += ['-map', labels[name], f'-metadata:s:a:{i}', 'handler_name='+name,
@@ -256,6 +291,11 @@ def export(request):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--weights']:
+        # Studio plays the separate tracks at the levels an export would use.
+        threading.Thread(target=monitor, daemon=True).start()
+        print(json.dumps(recorded_mix(sys.argv[2], sys.argv[3:])))
+        sys.exit()
     try:
         order = json.loads(sys.stdin.buffer.readline())
         threading.Thread(target=monitor, daemon=True).start()

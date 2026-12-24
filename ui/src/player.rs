@@ -455,6 +455,13 @@ impl Player {
             self.state = 3;
         }
     }
+    /// The playback clock in seconds, as of the last `advance`.
+    pub fn clock(&self) -> f64 {
+        self.position
+    }
+    pub fn unsilence(&mut self) {
+        self.muted = !self.command(3, 0.);
+    }
     pub fn play_from(&mut self, frame: i64) {
         self.resume = true;
         self.show_frame(frame);
