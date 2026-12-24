@@ -12,6 +12,35 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+// Interpolate between existing readings. No extra audio polls or idle repaints.
+fn smooth_meter(ui: &Ui, id: Id, target: f32, animate: bool) -> f32 {
+    let now = ui.input(|i| i.time);
+    let (from, last, start, shown) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, f32, f64, f32)>(id))
+        .unwrap_or((target, target, now, target));
+    let (from, start) = if target != last {
+        (shown, now)
+    } else {
+        (from, start)
+    };
+    let duration = if target > from { 0.095 } else { 0.19 };
+    let t = ((now - start) / duration).clamp(0., 1.) as f32;
+    let value = if animate && from != target && t < 1. {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        target + (from - target) * (1. - t).powi(2)
+    } else {
+        target
+    };
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            id,
+            (if animate { from } else { target }, target, start, value),
+        )
+    });
+    value
+}
+
 #[derive(Clone, PartialEq)]
 struct Window {
     handle: usize,
@@ -306,20 +335,20 @@ impl Recorder {
                         WHITE
                     },
                 );
-                for k in 0..25 {
-                    let on =
-                        enabled && level > 0 && (k as f32) < 25. * (level as f32 / 100.).sqrt();
-                    ui.painter().rect_filled(
-                        rect(
-                            x + k as f32 * width / 25.,
-                            area.top() + 40.,
-                            width / 25. - 3.,
-                            12.,
-                        ),
-                        2,
-                        if on { WHITE } else { LINE },
-                    );
-                }
+                let target = if enabled && level >= 0 {
+                    (level as f32 / 100.).sqrt()
+                } else {
+                    0.
+                };
+                let track = rect(x, area.top() + 39., width - 6., 14.);
+                let animate = enabled
+                    && level >= 0
+                    && !self.covered
+                    && !self.preview_full
+                    && ui.style().animation_time > 0.
+                    && ui.is_rect_visible(track);
+                let amount = smooth_meter(ui, ui.id().with(("audio-level", i)), target, animate);
+                glass::meter(ui, track, amount);
             } else if button(
                 ui,
                 rect(x, area.top(), width, 39.),

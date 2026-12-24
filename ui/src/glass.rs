@@ -476,3 +476,31 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         !matches!(kind, Surface::Well),
     );
 }
+
+/// A recessed track with a continuous pearl fill. Share one gradient across
+/// all levels so changing the width never rebuilds a texture.
+pub fn meter(ui: &Ui, r: Rect, amount: f32) {
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    surface(ui, r, 7, Surface::Well);
+    let mut fill = r.shrink(2.);
+    fill.set_width(fill.width() * amount.clamp(0., 1.));
+    if fill.width() < 0.5 {
+        return;
+    }
+
+    let radius = fill.width().min(fill.height()) * 0.5;
+    let pearl = field(ui.ctx(), "meter-pearl", |x, y| {
+        let reflection = (-((y - 0.19) / 0.14).powi(2)).exp();
+        let tip = x.powi(8);
+        graphite(174. + 58. * reflection + 36. * y.powi(3) + 42. * tip, 215)
+    });
+    ui.painter()
+        .rect_filled(fill.expand(1.), radius + 1., Color32::from_white_alpha(29));
+    ui.painter().add(
+        RectShape::filled(fill, radius, Color32::WHITE)
+            .with_texture(pearl, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
+    );
+    edge(ui, fill, radius, 220., true);
+}
