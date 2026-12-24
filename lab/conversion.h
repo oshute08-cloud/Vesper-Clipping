@@ -22,8 +22,10 @@ class Conversion {
     std::unique_ptr<GpuTimes> timings;
     bool rgbOutput = false;
     PreviewSender* preview{};
+    PreviewSender* live{};
     std::unique_ptr<ClipImage> image;
 public:
+    void subscribeLive(PreviewSender& sender) { live=&sender; }
     void subscribe(PreviewSender& sender) { preview=&sender; }
     bool rgbInputToEncoder() const { return rgbOutput; }
     void report() const { if (timings) timings->report(context.get()); }
@@ -138,7 +140,12 @@ public:
     void submit(unsigned index, unsigned slot = 0) {
         const bool sample = timings && submitted%16 == 0;
         if (sample) timings->start(context.get());
-        if (image) image->draw(context.get(),index);
+        if (image) {
+            // The clip logo mutates this retained input. Never send a repeat
+            // to the independent Live scene once the logo has been drawn.
+            if (live && image->pristine(index)) live->send(context.get(),input[index].get());
+            image->draw(context.get(),index);
+        }
         if (scale) scale->run(context.get(),index,slot);
         else {
             D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -151,6 +158,7 @@ public:
     }
 
     void publishPreview(unsigned index) noexcept {
+        if (live && !image) live->send(context.get(),input[index].get());
         if (preview) preview->send(context.get(),input[index].get());
     }
 

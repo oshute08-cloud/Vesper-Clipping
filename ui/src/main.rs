@@ -1372,8 +1372,12 @@ impl App {
     fn live(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
         if let Some(lib) = &self.shelf {
-            self.live_scene
-                .show(ui, lib.owner, self.confirm_stop || self.recorder.controls);
+            self.live_scene.show(
+                ui,
+                lib.owner,
+                self.confirm_stop || self.recorder.controls,
+                &self.recorder,
+            );
             return;
         }
         let (dx, dy) = extra(ui);

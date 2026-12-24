@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rerun-if-changed=src/preview.cpp");
         println!("cargo:rerun-if-changed=../lab/preview_link.h");
         println!("cargo:rerun-if-changed=src/camera.cpp");
+        println!("cargo:rerun-if-changed=src/live_surface.h");
         cc::Build::new()
             .cpp(true)
             .flag("/std:c++17")
@@ -61,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mfplat",
             "mfreadwrite",
             "d3d11",
+            "d3dcompiler",
             "dxgi",
             "mfplay",
             "mfuuid",

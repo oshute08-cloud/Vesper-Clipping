@@ -85,6 +85,22 @@ unsafe extern "C" {
         rate: i32,
     ) -> i32;
     fn vesper_view_close(view: *mut c_void);
+    fn vesper_live_place(
+        view: *mut c_void,
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        mode: i32,
+        rect: *const f32,
+        data: *const u8,
+        cw: u32,
+        ch: u32,
+        generation: u64,
+        mirror: i32,
+    ) -> i32;
 }
 #[unsafe(no_mangle)]
 extern "C" fn vesper_preview_covered(owner: usize, source: usize) -> i32 {
@@ -98,8 +114,9 @@ impl Drop for Viewer {
     }
 }
 impl Viewer {
-    fn open(owner: usize, source: usize, (session, pid): (u128, u32)) -> Option<Self> {
-        let name: Vec<u16> = format!("Local\\Vesper-window-{session}-{pid}\0")
+    fn open(owner: usize, source: usize, (session, pid): (u128, u32), live: bool) -> Option<Self> {
+        let suffix = if live { "-live" } else { "" };
+        let name: Vec<u16> = format!("Local\\Vesper-window-{session}{suffix}-{pid}\0")
             .encode_utf16()
             .collect();
         let (mut w, mut h) = (0, 0);
@@ -108,6 +125,82 @@ impl Viewer {
             return None;
         }
         Some(Self(ptr, vec2(w as f32, h as f32)))
+    }
+}
+
+pub struct LiveView {
+    key: (usize, usize, u128, u32),
+    viewer: Viewer,
+}
+pub struct CameraFrame<'a> {
+    pub pixels: &'a [u8],
+    pub size: [u32; 2],
+    pub sequence: u64,
+}
+impl LiveView {
+    pub fn show(
+        slot: &mut Option<Self>,
+        key: (usize, usize, u128, u32),
+        ui: &Ui,
+        area: Rect,
+        mode: u8,
+        camera: Rect,
+        mirror: bool,
+        frame: Option<CameraFrame<'_>>,
+    ) -> bool {
+        if slot.as_ref().is_some_and(|v| v.key != key) {
+            *slot = None;
+        }
+        let (owner, source, id, pid) = key;
+        if slot.is_none() {
+            let Some(viewer) = Viewer::open(owner, source, (id, pid), true) else {
+                return false;
+            };
+            *slot = Some(Self { viewer, key });
+        }
+        let v = &slot.as_ref().unwrap().viewer;
+        let global = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default()
+            * area;
+        let [x, y, r, b] = [global.left(), global.top(), global.right(), global.bottom()]
+            .map(|p| (p * ui.ctx().pixels_per_point()).round() as i32);
+        let offset = (camera.min - area.min) / area.size();
+        let size = camera.size() / area.size();
+        let bounds = [offset.x, offset.y, size.x, size.y];
+        let (data, w, h, n) = match frame {
+            Some(f)
+                if f.size[0] <= 1280
+                    && f.size[1] <= 720
+                    && f.pixels.len() >= (f.size[0] * f.size[1] * 4) as usize =>
+            {
+                (f.pixels.as_ptr(), f.size[0], f.size[1], f.sequence)
+            }
+            _ => (std::ptr::null(), 0, 0, 0),
+        };
+        let ok = unsafe {
+            vesper_live_place(
+                v.0,
+                v.1.x as u32,
+                v.1.y as u32,
+                x,
+                y,
+                r - x,
+                b - y,
+                mode.into(),
+                bounds.as_ptr(),
+                data,
+                w,
+                h,
+                n,
+                mirror.into(),
+            ) != 0
+        };
+        if !ok {
+            *slot = None;
+        }
+        ok
     }
 }
 
@@ -198,7 +291,7 @@ impl Preview {
         }
         unsafe {
             if slot.is_none() {
-                let viewer = session.and_then(|id| Viewer::open(owner, source, id));
+                let viewer = session.and_then(|id| Viewer::open(owner, source, id, false));
                 *slot = Some(Self {
                     key,
                     session,

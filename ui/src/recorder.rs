@@ -361,6 +361,15 @@ impl Recorder {
             }
         }
     }
+    pub fn live_source(&self, owner: usize) -> Option<(usize, usize, u128, u32)> {
+        let source = self.chosen.as_ref()?.handle;
+        (self.active && self.armed && self.preview_pid != 0 && owner != 0).then_some((
+            owner,
+            source,
+            self.id,
+            self.preview_pid,
+        ))
+    }
     pub fn title(&self) -> &str {
         self.chosen.as_ref().map_or("", |w| w.title.trim())
     }

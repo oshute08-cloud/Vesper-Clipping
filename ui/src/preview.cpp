@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 #include <memory>
 using Microsoft::WRL::ComPtr;
+#include "live_surface.h"
 
 extern "C" int vesper_preview_covered(HWND, HWND);
 
@@ -11,6 +12,7 @@ extern "C" int vesper_preview_covered(HWND, HWND);
 // for each video frame. No D3D work runs on a background UI thread.
 struct Viewer {
     PreviewMap map;
+    std::unique_ptr<LiveSurface> live;
     HWND owner{}, source{}, window{};
     LONG64 token{};
     HANDLE shared{};
@@ -28,6 +30,7 @@ struct Viewer {
             KillTimer(window,1);
             SetWindowLongPtrW(window,GWLP_USERDATA,0);
         }
+        live.reset();
         chain.Reset();
         if (window) DestroyWindow(window);
         if (shared) CloseHandle(shared);
@@ -66,7 +69,7 @@ struct Viewer {
             FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
         dx->SetGPUThreadPriority(-1);
         DXGI_SWAP_CHAIN_DESC1 sc{};
-        sc.Width=w; sc.Height=h; sc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        sc.Width=live?1920:w; sc.Height=live?1080:h; sc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
         sc.SampleDesc.Count=1;
         sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sc.BufferCount=2;
@@ -82,6 +85,7 @@ struct Viewer {
         ComPtr<IDXGIResource1> resource;
         if (FAILED(device->CreateTexture2D(&d,nullptr,&image)) || FAILED(image.As(&mutex)) ||
             FAILED(image.As(&resource))) return false;
+        if (live && !live->init(device.Get(),chain.Get(),image.Get())) return false;
         LARGE_INTEGER stamp;
         QueryPerformanceCounter(&stamp);
         token=stamp.QuadPart;
@@ -112,8 +116,9 @@ struct Viewer {
         if (hr==WAIT_TIMEOUT) return true;
         if (hr!=S_OK) return false;
         ComPtr<ID3D11Texture2D> buffer;
-        const auto got=chain->GetBuffer(0,IID_PPV_ARGS(&buffer));
-        if (SUCCEEDED(got)) ctx->CopyResource(buffer.Get(),image.Get());
+        const auto got=live?S_OK:chain->GetBuffer(0,IID_PPV_ARGS(&buffer));
+        if (live) live->draw(ctx.Get());
+        else if (SUCCEEDED(got)) ctx->CopyResource(buffer.Get(),image.Get());
         if (FAILED(mutex->ReleaseSync(0)) || FAILED(got)) return false;
         auto result=chain->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
         if (result==DXGI_ERROR_WAS_STILL_DRAWING) return true;
@@ -146,3 +151,10 @@ extern "C" int vesper_view_place(Viewer* v,UINT w,UINT h,int x,int y,int width,i
 } catch (...) { return 0; }
 
 extern "C" void vesper_view_close(Viewer* v) { delete v; }
+
+extern "C" int vesper_live_place(Viewer* v,UINT w,UINT h,int x,int y,int width,int height,
+    int mode,const float* rect,const BYTE* data,UINT cw,UINT ch,UINT64 generation,int mirror) noexcept try {
+    if (!v->live) v->live=std::make_unique<LiveSurface>();
+    if (!vesper_view_place(v,w,h,x,y,width,height,30)) return 0;
+    return v->live->update(v->device.Get(),v->ctx.Get(),mode,rect,data,cw,ch,generation,mirror!=0);
+} catch (...) { return 0; }

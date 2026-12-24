@@ -45,6 +45,8 @@ extern "C" fn add_device(out: *mut c_void, name: *const u16, id: *const u16) {
 struct Feed {
     handle: *mut c_void,
     pixels: Vec<u8>,
+    size: [u32; 2],
+    sequence: u64,
     texture: Option<TextureHandle>,
     last: Instant,
 }
@@ -62,11 +64,13 @@ impl Feed {
         Some(Self {
             handle,
             pixels: vec![0; 1280 * 720 * 4],
+            size: [0; 2],
+            sequence: 0,
             texture: None,
             last: Instant::now(),
         })
     }
-    fn update(&mut self, ctx: &Context) -> bool {
+    fn update(&mut self, ctx: &Context, gpu: bool) -> bool {
         let (mut w, mut h) = (0, 0);
         let result = unsafe {
             vesper_camera_frame(
@@ -82,6 +86,13 @@ impl Feed {
         }
         if result > 0 {
             self.last = Instant::now();
+            self.size = [w, h];
+            self.sequence += 1;
+        }
+        if gpu {
+            self.texture = None;
+        } else if self.sequence > 0 && (result > 0 || self.texture.is_none()) {
+            let [w, h] = self.size;
             let pixels = ColorImage::from_rgba_premultiplied(
                 [w as usize, h as usize],
                 &self.pixels[..(w * h * 4) as usize],
@@ -94,7 +105,7 @@ impl Feed {
             }
         }
         ctx.request_repaint_after(Duration::from_millis(40));
-        self.last.elapsed() < Duration::from_secs(if self.texture.is_some() { 3 } else { 8 })
+        self.last.elapsed() < Duration::from_secs(if self.sequence > 0 { 3 } else { 8 })
     }
 }
 
@@ -104,6 +115,13 @@ struct Layout {
     size: u8,
     mirror: bool,
     backdrop: Option<PathBuf>,
+    #[serde(default)]
+    game: bool,
+    #[serde(default = "fit")]
+    mode: u8,
+}
+fn fit() -> u8 {
+    1
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -112,6 +130,8 @@ impl Default for Layout {
             size: 30,
             mirror: false,
             backdrop: None,
+            game: false,
+            mode: fit(),
         }
     }
 }
@@ -128,6 +148,8 @@ pub struct Scene {
     scan: Option<mpsc::Receiver<Option<Vec<Device>>>>,
     selected: usize,
     feed: Option<Feed>,
+    game: Option<preview::LiveView>,
+    failed_source: Option<(usize, usize, u128, u32)>,
     note: String,
 }
 impl Scene {
@@ -136,7 +158,8 @@ impl Scene {
             .filter(|v| {
                 v.index < 3
                     && v.slots.iter().all(|v| {
-                        (15..=100).contains(&v.size)
+                        v.mode <= 2
+                            && (15..=100).contains(&v.size)
                             && v.anchor.iter().all(|x| (0.0..=1.0).contains(x))
                     })
             })
@@ -149,10 +172,12 @@ impl Scene {
     }
     pub fn stop(&mut self) {
         self.feed = None;
+        self.game = None;
     }
     pub fn leave(&mut self) {
         self.stop();
         self.draft = self.saved.clone();
+        self.failed_source = None;
         self.note.clear();
     }
     fn refresh(&mut self, ctx: &Context) {
@@ -170,7 +195,7 @@ impl Scene {
             ctx.request_repaint();
         });
     }
-    fn poll(&mut self, ctx: &Context) {
+    fn poll(&mut self, ctx: &Context, gpu: bool) {
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Ok(Some(devices)) => {
@@ -190,18 +215,32 @@ impl Scene {
             }
         }
         if let Some(feed) = &mut self.feed
-            && !feed.update(ctx)
+            && !feed.update(ctx, gpu)
         {
             self.stop();
             self.note = "Camera stopped · Check access or connection".into();
         }
     }
-    fn canvas(&mut self, ui: &Ui, area: Rect) {
+    fn canvas(&mut self, ui: &Ui, area: Rect, key: Option<(usize, usize, u128, u32)>) {
         let scale = (area.width() / 1920.).min(area.height() / 1080.);
         let r = Rect::from_center_size(area.center(), vec2(1920., 1080.) * scale);
         let p = ui.painter();
         p.rect_filled(r, 8, Color32::from_gray(14));
-        if let Some(path) = &self.draft.slots[self.draft.index].backdrop {
+        let game = self.draft.slots[self.draft.index].game;
+        if !game || key.is_none() {
+            self.game = None;
+        }
+        if game {
+            if key.is_none() {
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "Start replay in Capture to preview the game",
+                    FontId::proportional(18.),
+                    MUTED,
+                );
+            }
+        } else if let Some(path) = &self.draft.slots[self.draft.index].backdrop {
             match glass::scene_picture(ui.ctx(), path) {
                 Ok(tex) => {
                     let dims = tex.size_vec2();
@@ -228,7 +267,8 @@ impl Scene {
             }
         }
         let frame = self.feed.as_ref().and_then(|f| f.texture.as_ref());
-        let dims = frame.map_or(vec2(4., 3.), TextureHandle::size_vec2);
+        let feed = self.feed.as_ref().filter(|f| f.sequence > 0);
+        let dims = feed.map_or(vec2(4., 3.), |f| vec2(f.size[0] as f32, f.size[1] as f32));
         let size = dims
             * (r.width() / dims.x).min(r.height() / dims.y)
             * f32::from(self.draft.slots[self.draft.index].size)
@@ -253,6 +293,40 @@ impl Scene {
             self.draft.slots[self.draft.index].anchor = [anchor.x, anchor.y];
         }
         let camera = Rect::from_min_size(r.min + room * anchor, size);
+        if game && let Some(key) = key {
+            if self.failed_source == Some(key) {
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "Game preview unavailable · Turn Game off and on to retry",
+                    FontId::proportional(17.),
+                    MUTED,
+                );
+                return;
+            }
+            let config = &self.draft.slots[self.draft.index];
+            let video = feed.map(|f| preview::CameraFrame {
+                pixels: &f.pixels,
+                size: f.size,
+                sequence: f.sequence,
+            });
+            if !preview::LiveView::show(
+                &mut self.game,
+                key,
+                ui,
+                r,
+                config.mode,
+                camera,
+                config.mirror,
+                video,
+            ) {
+                self.failed_source = Some(key);
+                self.stop();
+                self.note = "Game preview unavailable · Check Capture".into();
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         if let Some(tex) = frame {
             let uv = if self.draft.slots[self.draft.index].mirror {
                 Rect::from_min_max(pos2(1., 0.), pos2(0., 1.))
@@ -275,16 +349,28 @@ impl Scene {
             );
         }
     }
-    pub fn show(&mut self, ui: &mut Ui, owner: usize, blocked: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        owner: usize,
+        blocked: bool,
+        recorder: &recorder::Recorder,
+    ) {
         let (dx, dy) = extra(ui);
         let mut scene = widgets::section(ui, 0);
         let mut layout = widgets::section(ui, 1);
         let mut setup = widgets::section(ui, 2);
-        let allowed = !blocked && scene.is_visible() && setup.is_visible();
+        let input = recorder.live_source(owner);
+        let covered = input.is_some_and(|(_, hwnd, _, _)| preview::covered(owner, hwnd));
+        let allowed = !blocked && !covered && scene.is_visible() && setup.is_visible();
         if !allowed {
             self.stop();
         }
-        self.poll(ui.ctx());
+        let source = if allowed { input } else { None };
+        self.poll(
+            ui.ctx(),
+            self.draft.slots[self.draft.index].game && source.is_some(),
+        );
         let x = 945. + dx;
         let u = &mut setup;
         panel(u, rect(916. + dx, 86., 460., 694. + dy));
@@ -306,8 +392,8 @@ impl Scene {
         {
             self.refresh(u.ctx());
         } else if self.feed.is_some() {
-            if let Some(tex) = self.feed.as_ref().and_then(|f| f.texture.as_ref()) {
-                let [w, h] = tex.size();
+            if let Some(feed) = self.feed.as_ref().filter(|f| f.sequence > 0) {
+                let [w, h] = feed.size;
                 text(
                     u,
                     x,
@@ -348,6 +434,9 @@ impl Scene {
             }
         } else if let Some(device) = self.devices.get(self.selected)
             && allowed
+            && !(self.draft.slots[self.draft.index].game
+                && self.failed_source.is_some()
+                && self.failed_source == source)
             && button(u, rect(x, 310., 400., 52.), "Start local camera", true)
         {
             self.feed = Feed::start(device);
@@ -362,20 +451,48 @@ impl Scene {
             text(u, x, 332., "Show the Preview widget to start", 17., MUTED);
         }
         text(u, x, 400., recorder::short(&self.note, 48), 16., MUTED);
-        text(u, x, 456., "Scene background", 21., WHITE);
-        if button(u, rect(x, 482., 258., 45.), "Choose image", false) {
-            self.stop();
-            match player::pick(owner, 2) {
-                Ok(Some(path)) => {
-                    self.draft.slots[self.draft.index].backdrop = Some(path);
-                    self.note.clear();
-                }
-                Err(_) => self.note = "Could not open image picker".into(),
-                _ => {}
-            }
+        let current = &mut self.draft.slots[self.draft.index];
+        text(u, x, 451., "Background", 20., WHITE);
+        if button(
+            u,
+            rect(x + 162., 429., 238., 42.),
+            if current.game {
+                "Game on · Turn off"
+            } else {
+                "Use captured game"
+            },
+            current.game,
+        ) {
+            current.game = !current.game;
+            self.failed_source = None;
+            self.note.clear();
         }
-        if button(u, rect(x + 270., 482., 130., 45.), "Clear", false) {
-            self.draft.slots[self.draft.index].backdrop = None;
+        if current.game {
+            for (i, name) in ["Stretch", "Fit", "Fill"].iter().enumerate() {
+                if button(
+                    u,
+                    rect(x + i as f32 * 136., 482., 128., 45.),
+                    *name,
+                    current.mode == i as u8,
+                ) {
+                    current.mode = i as u8;
+                }
+            }
+        } else {
+            if button(u, rect(x, 482., 258., 45.), "Choose image", false) {
+                self.stop();
+                match player::pick(owner, 2) {
+                    Ok(Some(path)) => {
+                        self.draft.slots[self.draft.index].backdrop = Some(path);
+                        self.note.clear();
+                    }
+                    Err(_) => self.note = "Could not open image picker".into(),
+                    _ => {}
+                }
+            }
+            if button(u, rect(x + 270., 482., 130., 45.), "Clear", false) {
+                self.draft.slots[self.draft.index].backdrop = None;
+            }
         }
         for index in 0..3 {
             if button(
@@ -437,6 +554,7 @@ impl Scene {
             let problem = self.draft.slots[self.draft.index]
                 .backdrop
                 .as_ref()
+                .filter(|_| !self.draft.slots[self.draft.index].game)
                 .and_then(|path| glass::scene_picture(u.ctx(), path).err())
                 .map(str::to_owned);
             if let Some(problem) = problem {
@@ -452,21 +570,35 @@ impl Scene {
         }
         let u = &mut scene;
         panel(u, rect(24., 86., 872. + dx, 495. + dy));
-        text(u, 50., 123., "Live preview", 25., WHITE);
+        let title = if self.draft.slots[self.draft.index].game && source.is_some() {
+            format!("Live   ·   {}", recorder::short(recorder.title(), 25))
+        } else {
+            "Live preview".into()
+        };
+        text(u, 50., 123., title, 25., WHITE);
         right(
             u,
             868. + dx,
             123.,
             match &self.feed {
-                Some(f) if f.texture.is_some() => "● Camera on   ·   Offline",
+                Some(f) if f.sequence > 0 => "● Camera on   ·   Offline",
                 Some(_) => "Starting camera…   ·   Offline",
                 None => "Camera off   ·   Offline",
             },
             18.,
             WHITE,
         );
-        if u.is_visible() {
-            self.canvas(u, rect(45., 158., 830. + dx, 402. + dy));
+        if covered {
+            text(
+                u,
+                68.,
+                330. + dy * 0.5,
+                "Preview paused while covered",
+                18.,
+                MUTED,
+            );
+        } else if u.is_visible() {
+            self.canvas(u, rect(45., 158., 830. + dx, 402. + dy), source);
         }
     }
 }

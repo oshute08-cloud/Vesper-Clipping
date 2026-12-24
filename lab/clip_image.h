@@ -80,6 +80,7 @@ float4 ps(V v) : SV_Target { return logo.Sample(linearClamp,v.uv); }
     void bind(ID3D11Device* gpu,unsigned i,ID3D11Texture2D* texture) {
         winrt::check_hresult(gpu->CreateRenderTargetView(texture,nullptr,targets.at(i).put()));
     }
+    bool pristine(unsigned i) const { return fresh.at(i); }
     void copied(unsigned i) { fresh.at(i)=true; }
     void draw(ID3D11DeviceContext* ctx,unsigned i) {
         if (!fresh.at(i)) return;

@@ -165,7 +165,7 @@ int wmain(int argc, wchar_t** argv) try {
     wchar_t enabled[2]{};
     if (continuous && GetEnvironmentVariableW(L"VESPER_CLIP_IMAGE",enabled,2)==1 && enabled[0]==L'1')
         logo=dir/L"overlay.rgba";
-    PreviewSender preview;
+    PreviewSender preview, liveView;
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo);
@@ -183,6 +183,8 @@ int wmain(int argc, wchar_t** argv) try {
         const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3]);
         if (preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source))
             conversion->subscribe(preview);
+        if (liveView.init(prefix+L"-live",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height}))
+            conversion->subscribeLive(liveView);
     }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
