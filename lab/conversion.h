@@ -2,6 +2,7 @@
 #include <d3d11_1.h>
 #include <array>
 #include "transform.h"
+#include "preview_sender.h"
 
 // One owned input in the acquisition control. The paced path adds a lookahead slot.
 // Encoder outputs are independent. The caller must reclaim a slot before reuse.
@@ -19,7 +20,9 @@ class Conversion {
     std::unique_ptr<FusedScale> scale;
     std::unique_ptr<GpuTimes> timings;
     bool rgbOutput = false;
+    PreviewSender* preview{};
 public:
+    void subscribe(PreviewSender& sender) { preview=&sender; }
     bool rgbInputToEncoder() const { return rgbOutput; }
     void report() const { if (timings) timings->report(context.get()); }
     ID3D11Texture2D* convertedTexture(unsigned slot = 0) const { return output.at(slot).get(); }
@@ -135,6 +138,10 @@ public:
         }
         if (sample) timings->end(context.get());
         ++submitted;
+    }
+
+    void publishPreview(unsigned index) noexcept {
+        if (preview) preview->send(context.get(),input[index].get());
     }
 
     unsigned finish() {

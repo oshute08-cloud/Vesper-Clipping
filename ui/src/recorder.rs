@@ -280,6 +280,8 @@ pub(super) struct Recorder {
     output: Option<PathBuf>,
     id: u128,
     worker: u32,
+    #[serde(default)]
+    preview_pid: u32,
     saved: usize,
     latest: String,
     #[serde(skip)]
@@ -441,6 +443,7 @@ impl Recorder {
         self.identity = Some((target.handle, target.pid, target.born));
         self.output = self.destination.clone();
         self.worker = child.id();
+        self.preview_pid = 0;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -657,6 +660,7 @@ impl Recorder {
                         count = 0;
                     }
                 }
+                s if s.starts_with("preview ") => self.preview_pid = s[8..].parse().unwrap_or(0),
                 "recovering" => {
                     self.armed = false;
                     self.levels = [-2; 3];
@@ -809,6 +813,11 @@ impl Recorder {
             self.zoom_preview(ctx);
             return;
         }
+        if self.covered {
+            self.hide_preview();
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()) {
             self.moved = Some(Instant::now());
         }
@@ -834,6 +843,7 @@ impl Recorder {
                     &mut self.preview,
                     owner,
                     w.handle,
+                    self.armed.then_some((self.id, self.preview_pid, true)),
                     ui,
                     area,
                     self.framing_draft.unwrap_or(self.layouts).current(),
@@ -934,18 +944,41 @@ impl Recorder {
             } else {
                 let title = short(self.title(), 25);
                 if self.active {
-                    text(
-                        ui,
-                        54.,
-                        132.,
-                        if title.is_empty() {
-                            "Window unavailable"
-                        } else {
-                            &title
-                        },
-                        23.,
+                    let show_backend = self.armed
+                        && self.profile.preview
+                        && !self.covered
+                        && self.preview.is_some();
+                    let label = if title.is_empty() {
+                        "Window unavailable"
+                    } else {
+                        &title
+                    };
+                    let available = 398. + dx - if show_backend { 145. } else { 0. };
+                    let mut job = epaint::text::LayoutJob::simple_singleline(
+                        label.to_owned(),
+                        FontId::proportional(23.),
                         WHITE,
                     );
+                    job.wrap.max_width = available;
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                    ui.painter()
+                        .galley(pos2(54., 132. - galley.size().y * 0.5), galley, WHITE);
+                    if show_backend {
+                        right(
+                            ui,
+                            452. + dx,
+                            132.,
+                            if self.preview.as_ref().is_some_and(preview::Preview::shared) {
+                                "GPU preview"
+                            } else {
+                                "Window preview"
+                            },
+                            16.,
+                            MUTED,
+                        );
+                    }
                 } else if button(
                     ui,
                     rect(
@@ -1010,6 +1043,7 @@ impl Recorder {
                             &mut self.preview,
                             lib.owner,
                             w.handle,
+                            self.armed.then_some((self.id, self.preview_pid, false)),
                             ui,
                             area.shrink(8.),
                             self.framing_draft.unwrap_or(self.layouts).current(),

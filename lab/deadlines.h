@@ -128,6 +128,9 @@ public:
             lastStamp = candidates[best]->stamp;
         }
         if (repeat && row == -1) throw std::runtime_error(trace ? "Source stalled or encoder busy" : "Source frame timeout");
+        // Prioritise encoder submission. Both the fresh and repeated frame
+        // paths retain the selected input until the next acquisition.
+        if (!trace && repeat && previous>=0) gpu.publishPreview(static_cast<unsigned>(previous));
         if (trace) choices.push_back({current, due, t, now(), row});
         for (auto& c : candidates)
             if (c && c->stamp <= lastStamp) c.reset();

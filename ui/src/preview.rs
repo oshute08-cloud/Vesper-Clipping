@@ -65,9 +65,57 @@ fn coverage_requires_full_overlap() {
     assert!(!contains(game, r(0, 0, 0, 0)));
 }
 
-// The compositor owns the live surface. No frame polling or CPU readback.
+use std::ffi::c_void;
+unsafe extern "C" {
+    fn vesper_view_open(
+        owner: usize,
+        source: usize,
+        prefix: *const u16,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> *mut c_void;
+    fn vesper_view_place(
+        view: *mut c_void,
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        rate: i32,
+    ) -> i32;
+    fn vesper_view_close(view: *mut c_void);
+}
+#[unsafe(no_mangle)]
+extern "C" fn vesper_preview_covered(owner: usize, source: usize) -> i32 {
+    i32::from(covered(owner, source))
+}
+
+struct Viewer(*mut c_void, Vec2);
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        unsafe { vesper_view_close(self.0) }
+    }
+}
+impl Viewer {
+    fn open(owner: usize, source: usize, (session, pid): (u128, u32)) -> Option<Self> {
+        let name: Vec<u16> = format!("Local\\Vesper-window-{session}-{pid}\0")
+            .encode_utf16()
+            .collect();
+        let (mut w, mut h) = (0, 0);
+        let ptr = unsafe { vesper_view_open(owner, source, name.as_ptr(), &mut w, &mut h) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self(ptr, vec2(w as f32, h as f32)))
+    }
+}
+
+// DWM remains available for preflight and unsupported sharing drivers.
 pub struct Preview {
     key: (usize, usize),
+    session: Option<(u128, u32)>,
+    viewer: Option<Viewer>,
     thumbnail: isize,
     watch: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     destination: Option<[i32; 9]>,
@@ -83,12 +131,18 @@ impl Drop for Preview {
             drop(stop);
             let _ = worker.join();
         }
-        unsafe {
-            DwmUnregisterThumbnail(self.thumbnail);
+        if self.thumbnail != 0 {
+            unsafe {
+                DwmUnregisterThumbnail(self.thumbnail);
+            }
         }
     }
 }
 impl Preview {
+    pub fn shared(&self) -> bool {
+        self.viewer.is_some()
+    }
+
     pub fn transition(&mut self, ctx: &Context) {
         self.flight.start(ctx);
     }
@@ -126,12 +180,17 @@ impl Preview {
         slot: &mut Option<Self>,
         owner: usize,
         source: usize,
+        stream: Option<(u128, u32, bool)>,
         ui: &Ui,
         area: Rect,
         frame: framing::Frame,
     ) -> bool {
         let key = (owner, source);
-        if slot.as_ref().is_some_and(|p| p.key != key) {
+        let session = stream.filter(|s| s.1 != 0).map(|(id, pid, _)| (id, pid));
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.key != key || p.session != session)
+        {
             *slot = None;
         }
         if owner == 0 || source == 0 {
@@ -139,13 +198,12 @@ impl Preview {
         }
         unsafe {
             if slot.is_none() {
-                let mut thumbnail = 0;
-                if DwmRegisterThumbnail(owner as HWND, source as HWND, &mut thumbnail) < 0 {
-                    return false;
-                }
+                let viewer = session.and_then(|id| Viewer::open(owner, source, id));
                 *slot = Some(Self {
                     key,
-                    thumbnail,
+                    session,
+                    viewer,
+                    thumbnail: 0,
                     watch: None,
                     destination: None,
                     flight: motion::Flight::default(),
@@ -156,6 +214,42 @@ impl Preview {
                 });
             }
             let preview = slot.as_mut().unwrap();
+            let area = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default()
+                * area;
+            let scale = ui.ctx().pixels_per_point();
+            if let Some(viewer) = &preview.viewer {
+                let Some((crop, r)) = frame.map(viewer.1, area) else {
+                    *slot = None;
+                    return false;
+                };
+                let r = preview.flight.place(ui.ctx(), r);
+                let [x, y, right, bottom] =
+                    [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
+                let rate = if stream.is_some_and(|s| s.2) { 60 } else { 30 };
+                if vesper_view_place(
+                    viewer.0,
+                    (crop.right - crop.left) as u32,
+                    (crop.bottom - crop.top) as u32,
+                    x,
+                    y,
+                    right - x,
+                    bottom - y,
+                    rate,
+                ) != 0
+                {
+                    return true;
+                }
+                preview.viewer = None;
+            }
+            if preview.thumbnail == 0
+                && DwmRegisterThumbnail(owner as HWND, source as HWND, &mut preview.thumbnail) < 0
+            {
+                *slot = None;
+                return false;
+            }
             let handle = preview.thumbnail;
             let source = if let Some((stamp, dimensions)) = preview.size
                 && stamp.elapsed() < Duration::from_millis(500)
@@ -174,12 +268,6 @@ impl Preview {
                 preview.size = Some((Instant::now(), dimensions));
                 dimensions
             };
-            let area = ui
-                .ctx()
-                .layer_transform_to_global(ui.layer_id())
-                .unwrap_or_default()
-                * area;
-            let scale = ui.ctx().pixels_per_point();
 
             let Some((crop, r)) = frame.map(source, area) else {
                 return false;

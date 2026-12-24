@@ -46,13 +46,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         println!("cargo:rerun-if-changed=src/player.cpp");
         println!("cargo:rerun-if-changed=../lab/framing.h");
+        println!("cargo:rerun-if-changed=src/preview.cpp");
+        println!("cargo:rerun-if-changed=../lab/preview_link.h");
         cc::Build::new()
             .cpp(true)
             .flag("/std:c++17")
             .file("src/player.cpp")
+            .file("src/preview.cpp")
             .compile("vesper_media");
         for lib in [
-            "mfplay", "mfuuid", "ole32", "shell32", "uuid", "gdi32", "user32",
+            "d3d11", "dxgi", "mfplay", "mfuuid", "ole32", "shell32", "uuid", "gdi32", "user32",
         ] {
             println!("cargo:rustc-link-lib={lib}");
         }

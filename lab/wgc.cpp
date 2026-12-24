@@ -160,6 +160,7 @@ int wmain(int argc, wchar_t** argv) try {
                 &layout[0],&layout[1],&layout[2],&layout[3])!=4))
             throw std::runtime_error("Invalid capture layout");
     }
+    PreviewSender preview;
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout);
@@ -175,6 +176,9 @@ int wmain(int argc, wchar_t** argv) try {
         fileTimer.attach(CreateWaitableTimerW(nullptr,FALSE,(prefix+L"-timer").c_str()));
         if (!stopRequest || !saveRequest || !recordRequest || !pauseRequest || !splitRequest || !fileTimer) winrt::throw_last_error();
         ResetEvent(recordRequest.get());
+        const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3]);
+        if (preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source))
+            conversion->subscribe(preview);
     }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);

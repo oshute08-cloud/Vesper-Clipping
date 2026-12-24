@@ -86,6 +86,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     status = StatusFile(folder)
     lock = threading.Lock()
     latest = ''
+    preview_pid = 0
     saved = 0
     reason = ''
     phase = ''
@@ -123,7 +124,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\npreview {preview_pid}\n'
             status.flush(state)
 
     def listen(child):
@@ -199,8 +200,10 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         command.extend(map(str, (owner, fps, mbps, history)))
 
     def run_once():
+        nonlocal preview_pid
         with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
                       creationflags=HIDDEN) as child:
+            preview_pid = child.pid
             threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
             watchdog = threading.Timer(seconds+65, child.kill)
             if not owner:

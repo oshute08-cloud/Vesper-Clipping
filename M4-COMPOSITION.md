@@ -6,7 +6,13 @@ Open **Capture → Clip framing** with replay stopped. The three local slots hol
 - Zoom ranges from 100 to 300%. X and Y choose the anchor within the available crop or letterbox space. At 50% the picture is centred.
 - The clip layout is frozen when replay starts. A size change recomputes the rectangles when the capture worker reconnects. Existing files and the simulated Live scene are unaffected.
 
-The UI and native worker share `lab/framing.h`. DWM applies a source rectangle to the selected window preview. The compute path uses a constant buffer for framed clips and compiles out framing for an identity mapping. The video processor handles odd input sizes. The preview uses window thumbnails, so WGC and DWM can disagree about window borders. This is not an encoded-frame preview.
+The UI and native worker share `lab/framing.h`. The compute path uses a constant buffer for framed clips and compiles out framing for an identity mapping. The video processor handles odd input sizes.
+
+## Preview subscription
+
+Before replay starts, Capture uses a Windows thumbnail for setup. With replay armed, **GPU preview** copies the cropped BGRA input selected for encoding to a shared Direct3D 11 texture. The copy runs after encoder submission. A child surface displays that texture at the framed destination. This shows the selected source and framing before video colour conversion and compression. **Window preview** indicates the thumbnail fallback, which can differ at the borders. If the sharing device or swap chain fails, the next UI refresh can switch to that fallback. Toggle preview off and on to retry.
+
+The producer targets 30 fps in the card and up to 60 fps expanded. A zero-timeout keyed mutex skips busy frames. The UI owns the texture and publishes a subscription scoped to the capture session and worker PID. Disabling preview, leaving Capture or minimizing releases the viewer. Full coverage by the selected foreground game pauses the subscription. If the viewer stops refreshing its heartbeat, the worker drops the texture after 650 ms plus the next preview opportunity. The disabled path checks a control word and issues no preview copies. No pixels enter the control mapping or travel through Python.
 
 ## Segmented recording
 
@@ -28,4 +34,4 @@ The writer checks free space using the snapshot size, expected AAC streams and d
 
 ## Deferred validation
 
-Pending checks include pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Shared texture subscriptions, camera and image layers, the separate Live compositor, independent recording sessions and joining parts are still pending.
+Pending checks include GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Camera and image layers, the separate Live compositor, independent recording sessions and joining parts are still pending.
