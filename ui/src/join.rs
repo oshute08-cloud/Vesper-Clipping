@@ -1,6 +1,8 @@
+//! Run one media worker at a time, and join recordings with it.
 //! Join only the uninterrupted sequence containing the opened part.
 use super::*;
 use std::{
+    ffi::OsString,
     io::{self, BufRead, BufReader, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -65,6 +67,7 @@ pub struct Job(Arc<Mutex<Progress>>);
 struct Progress {
     message: String,
     done: bool,
+    code: Option<i32>,
     cancelled: bool,
     control: Option<std::process::ChildStdin>,
 }
@@ -73,18 +76,50 @@ impl Job {
         let state = self.0.lock().unwrap();
         (state.message.clone(), state.done)
     }
+    /// The worker's exit code once it has finished. -1 if it never ran.
+    pub fn code(&self) -> Option<i32> {
+        self.0.lock().unwrap().code
+    }
     pub fn cancel(&self) {
         let mut state = self.0.lock().unwrap();
         if !state.done {
             state.cancelled = true;
-            state.message = "Cancelling join…".into();
+            state.message = "Cancelling…".into();
             state.control = None;
         }
     }
     pub fn start(ctx: &Context, dir: PathBuf, parts: Parts) -> Self {
+        Self::launch(
+            ctx,
+            "lab/join_parts.py",
+            vec![dir.into()],
+            serde_json::to_vec(&parts).expect("serialize parts"),
+            format!("Preparing {} recording parts…", parts.len()),
+            |code| match code {
+                0 => "Joined recording saved · Original parts kept",
+                2 => "This joined recording already exists",
+                3 => "Not enough free space to join the recording",
+                4 => "Could not read or write recording files",
+                6 => "Join cancelled · Original parts kept",
+                5 => "Join failed · Check part continuity and audio tracks",
+                _ => "Join unavailable · Check the folder and media tools",
+            },
+        )
+    }
+    /// Start a Python worker which reads one line of JSON, prints its progress
+    /// and reports the result through its exit code.
+    pub fn launch(
+        ctx: &Context,
+        script: &'static str,
+        args: Vec<OsString>,
+        mut input: Vec<u8>,
+        message: String,
+        outcome: fn(i32) -> &'static str,
+    ) -> Self {
         let job = Self(Arc::new(Mutex::new(Progress {
-            message: format!("Preparing {} recording parts…", parts.len()),
+            message,
             done: false,
+            code: None,
             cancelled: false,
             control: None,
         })));
@@ -94,7 +129,6 @@ impl Job {
             let run = || -> io::Result<i32> {
                 let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
                     .join(r"Python\pythoncore-3.12-64\python.exe");
-                let mut input = serde_json::to_vec(&parts)?;
                 input.push(b'\n');
                 let mut child = Command::new(python)
                     .creation_flags(
@@ -102,8 +136,8 @@ impl Job {
                             | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
                     )
                     .current_dir(recorder::root())
-                    .args(["-B", "lab/join_parts.py"])
-                    .arg(dir)
+                    .args(["-B", script])
+                    .args(args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -131,19 +165,12 @@ impl Job {
                 let result = child.wait()?;
                 Ok(result.code().unwrap_or(-1))
             };
-            let message = match run() {
-                Ok(0) => "Joined recording saved · Original parts kept",
-                Ok(2) => "This joined recording already exists",
-                Ok(3) => "Not enough free space to join the recording",
-                Ok(4) => "Could not read or write recording files",
-                Ok(6) => "Join cancelled · Original parts kept",
-                Ok(5) => "Join failed · Check part continuity and audio tracks",
-                _ => "Join unavailable · Check the folder and media tools",
-            };
+            let code = run().unwrap_or(-1);
             {
                 let mut progress = state.0.lock().unwrap();
-                progress.message = message.into();
+                progress.message = outcome(code).into();
                 progress.done = true;
+                progress.code = Some(code);
                 progress.control = None;
             }
             ctx.request_repaint();

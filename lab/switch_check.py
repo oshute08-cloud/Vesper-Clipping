@@ -19,17 +19,19 @@ def judge(rows):
     """Return the problems found in one report."""
     problems = []
     by = lambda phase: [r for r in rows if r['phase'] == phase]
-    studio, clip = by('studio'), by('clip')
-    if any(int(r['thumbnails']) for r in studio):
-        problems.append('Thumbnails stayed loaded on Studio')
-    if any(int(r['clip']) for r in studio):
-        problems.append('A clip stayed open on Studio')
-    if not clip or not all(int(r['clip']) for r in clip):
-        problems.append('A clip did not open in Library')
+    # Live shows neither thumbnails nor clips, so it is the steady state.
+    live = by('live')
+    if any(int(r['thumbnails']) for r in live+by('studio')):
+        problems.append('Thumbnails stayed loaded outside Home and Library')
+    if any(int(r['clip']) for r in live):
+        problems.append('A clip stayed open on Live')
+    for phase, page in ('clip', 'Library'), ('studio', 'Studio'):
+        if not by(phase) or not all(int(r['clip']) for r in by(phase)):
+            problems.append(f'A clip did not open in {page}')
     # Drivers and Windows fill their caches first, so compare settled rounds.
-    third = max(1, len(studio)//3)
-    middle, last = studio[third:2*third], studio[-third:]
-    if len(studio) < 9:
+    third = max(1, len(live)//3)
+    middle, last = live[third:2*third], live[-third:]
+    if len(live) < 9:
         problems.append('Too few rounds to judge memory')
     else:
         for key, limit in ('private_mib', 12), ('texture_mib', 1), ('handles', 12):
@@ -59,7 +61,7 @@ def main():
                VESPER_REVIEW_CYCLE=str(args.switches))
     hidden = sp.STARTUPINFO(dwFlags=sp.STARTF_USESHOWWINDOW, wShowWindow=0)
     code = sp.run([ROOT/'target/release/Vesper.exe'], env=env, startupinfo=hidden,
-                  timeout=60+args.switches).returncode
+                  timeout=60+2*args.switches).returncode
     if code:
         raise SystemExit(f'Vesper exited with {code}')
     with open(out/'switches.csv', newline='') as f:

@@ -60,6 +60,7 @@ impl Background {
 }
 #[derive(Default)]
 pub struct Workspace {
+    pub desk: bool,
     pages: [Page; 5],
     background: Background,
     draft: Option<Page>,
@@ -71,6 +72,7 @@ pub struct Workspace {
 #[derive(Clone, Copy)]
 struct Layout {
     tab: usize,
+    desk: bool,
     cards: [Card; 5],
 }
 const TINTS: [(&str, [u8; 3]); 5] = [
@@ -84,7 +86,8 @@ const SMALLEST: f32 = 55.;
 const LARGEST: f32 = 150.;
 const CORNERS: [Vec2; 4] = [vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.)];
 const PAPERS: [&str; 4] = ["Graphite", "Glacier", "Orchid", "Ember"];
-fn regions(tab: usize, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
+/// `desk` selects the working Studio instead of the demo page.
+fn regions(tab: usize, desk: bool, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
     let g = dy - (dy * 0.35).min(90.);
     let right = 916. + dx;
     match tab {
@@ -109,6 +112,11 @@ fn regions(tab: usize, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
                 rect(right, 646. + dy * 0.6, 460., 134. + dy * 0.4),
             ),
             ("Audio & shortcuts", rect(24., 595. + dy, 872. + dx, 185.)),
+        ],
+        3 if desk => vec![
+            ("Viewer", rect(24., 86., 872. + dx, 400. + dy)),
+            ("Timeline", rect(24., 502. + dy, 1352. + dx, 284.)),
+            ("Sound & export", rect(right, 86., 460., 400. + dy)),
         ],
         3 => vec![
             ("Viewer", rect(24., 86., 872. + dx, 489. + dy)),
@@ -205,7 +213,7 @@ pub fn section(ui: &mut Ui, index: usize) -> Ui {
         return ui.new_child(builder);
     };
     let (dx, dy) = extra(ui);
-    let regions = regions(layout.tab, dx, dy);
+    let regions = regions(layout.tab, layout.desk, dx, dy);
     let Some(&(_, src)) = regions.get(index) else {
         return ui.new_child(builder);
     };
@@ -364,7 +372,7 @@ impl Workspace {
         let mut cards = self.pages[tab].cards;
         // A new window aspect can make a custom arrangement collide. Keep
         // all controls reachable until the original proportions return.
-        if conflict(&cards, &regions(tab, dx, dy), area(dx, dy)) {
+        if conflict(&cards, &regions(tab, self.desk, dx, dy), area(dx, dy)) {
             for c in &mut cards {
                 c.anchor = None;
                 c.scale = c.scale.min(100.);
@@ -373,7 +381,14 @@ impl Workspace {
         ui.ctx().data_mut(|d| {
             let key = Id::new("page-layout");
             if enabled {
-                d.insert_temp(key, Layout { tab, cards });
+                d.insert_temp(
+                    key,
+                    Layout {
+                        tab,
+                        desk: self.desk,
+                        cards,
+                    },
+                );
             } else {
                 d.remove::<Layout>(key);
             }
@@ -381,7 +396,7 @@ impl Workspace {
     }
     pub fn editor(&mut self, ui: &mut Ui, tab: usize) {
         let (dx, dy) = extra(ui);
-        let regions = regions(tab, dx, dy);
+        let regions = regions(tab, self.desk, dx, dy);
         let canvas = area(dx, dy);
         let page = self.draft.as_mut().unwrap();
         let right = 1376. + dx;
@@ -643,7 +658,7 @@ mod tests {
     #[test]
     fn corners_resize_smoothly_around_a_fixed_point() {
         let canvas = area(0., 0.);
-        let src = regions(0, 0., 0.)[0].1;
+        let src = regions(0, false, 0., 0.)[0].1;
         for toward in CORNERS {
             let mut card = Card {
                 scale: 70.,
@@ -696,7 +711,8 @@ mod tests {
         let factor = (924. / canvas.width()).min(535. / canvas.height());
         let preview =
             Rect::from_center_size(rect(24., 170., 924., 535.).center(), canvas.size() * factor);
-        let corner = preview.min + (regions(0, 0., 0.)[1].1.left_bottom() - canvas.min) * factor;
+        let corner =
+            preview.min + (regions(0, false, 0., 0.)[1].1.left_bottom() - canvas.min) * factor;
         let start = corner + vec2(8., -8.);
         let button = |pos, pressed| Event::PointerButton {
             pos,

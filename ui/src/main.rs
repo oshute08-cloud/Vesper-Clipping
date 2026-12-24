@@ -6,6 +6,10 @@ mod cinema;
 mod clip_image;
 mod density;
 #[cfg(windows)]
+mod edit;
+#[cfg(windows)]
+mod export;
+#[cfg(windows)]
 mod framing;
 mod glass;
 mod hotkey;
@@ -37,6 +41,8 @@ mod reel;
 mod scale_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(windows)]
+mod studio;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -298,6 +304,9 @@ struct App {
     shelf: Option<library::Library>,
     #[cfg(windows)]
     #[serde(skip)]
+    desk: studio::Studio,
+    #[cfg(windows)]
+    #[serde(skip)]
     live_scene: live::Scene,
     demo: Demo,
     #[serde(skip)]
@@ -407,6 +416,8 @@ impl App {
             #[cfg(windows)]
             shelf: None,
             #[cfg(windows)]
+            desk: studio::Studio::default(),
+            #[cfg(windows)]
             live_scene: live::Scene::default(),
             motion: motion::Motion::default(),
             glass_program: None,
@@ -486,6 +497,17 @@ impl App {
         self.settings = false;
         self.draft = None;
         self.notice.clear();
+    }
+    /// The real Library and Studio, instead of the demo.
+    fn working(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.shelf.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
     fn window_active(&self) -> bool {
         #[cfg(windows)]
@@ -593,7 +615,7 @@ impl App {
             41.,
             if self.window_active() {
                 "WINDOW REPLAY"
-            } else if self.tab < 2 {
+            } else if self.tab < 2 || (self.tab == 3 && self.working()) {
                 "LOCAL"
             } else {
                 "DEMO"
@@ -740,7 +762,9 @@ impl App {
                 ui,
                 530. + dx * 0.5,
                 833. + dy,
-                if shelf.player.is_some() {
+                if self.tab == 3 && self.desk.movie.is_some() && !self.settings {
+                    "S  Split   ·   Del  Remove   ·   I O  Start, end   ·   Ctrl Z  Undo   ·   Wheel  Zoom"
+                } else if shelf.player.is_some() {
                     "Space  Play   ·   ← →  5 s   ·   , .  Frame   ·   [ ]  Speed   ·   F  Full"
                 } else {
                     "Capture off    ·    Select a game to start replay"
@@ -1083,6 +1107,10 @@ impl App {
                 self.confirm_stop || self.recorder.controls,
                 self.recorder.active,
             );
+            if let Some((path, title)) = lib.edit.take() {
+                self.go(3);
+                self.desk.open(path, title);
+            }
             return;
         }
         let mut grid = widgets::section(ui, 1);
@@ -1474,6 +1502,14 @@ impl App {
         }
     }
     fn studio(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        if let Some(lib) = &self.shelf {
+            let blocked = self.confirm_stop || self.recorder.controls;
+            if self.desk.show(ui, &lib.root, blocked) {
+                self.go(1);
+            }
+            return;
+        }
         let (dx, dy) = extra(ui);
         let i = self.selected;
         let viewer = widgets::section(ui, 0);
@@ -2070,6 +2106,9 @@ impl eframe::App for App {
             {
                 if let Some(lib) = &mut self.shelf {
                     lib.sleep();
+                    self.desk.close();
+                    // Exports go on while the window is minimised.
+                    self.desk.queue.tick(ctx, self.recorder.active);
                 }
                 if let Some(screen) = &mut self.cinema {
                     screen.release();
@@ -2169,6 +2208,7 @@ impl eframe::App for App {
         if let (Some(gl), Some(program)) = (_gl, self.glass_program.take()) {
             program.destroy(gl);
         }
+        self.desk.close();
         self.live_scene.stop();
         if !self.quit && self.review.is_none() {
             use std::io::Write;
@@ -2187,7 +2227,13 @@ impl App {
         let Some(lib) = &mut self.shelf else {
             return;
         };
-        let Some(movie) = &mut lib.player else {
+        let editing = self.tab == 3;
+        let movie = if editing {
+            &mut self.desk.movie
+        } else {
+            &mut lib.player
+        };
+        let Some(movie) = movie else {
             if let Some(screen) = &mut self.cinema {
                 screen.release();
             }
@@ -2197,7 +2243,9 @@ impl App {
             self.cinema = cinema::Screen::new(frame);
         }
         movie.advance(self.cinema.as_mut());
-        if movie.failed() {
+        if movie.failed() && editing {
+            self.desk.fail();
+        } else if movie.failed() {
             lib.player = None;
             lib.error = library::UNPLAYABLE.into();
         }
@@ -2222,6 +2270,20 @@ impl App {
                 lib.saved(ctx, path);
                 self.query.clear();
                 self.favorite_only = false;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let real = self.shelf.is_some();
+            self.workspace.desk = real;
+            let visible = real
+                && self.tab == 3
+                && !self.settings
+                && self.draft.is_none()
+                && !self.workspace.editing();
+            self.desk.tick(ctx, visible);
+            if real {
+                self.desk.queue.tick(ctx, self.recorder.active);
             }
         }
         #[cfg(windows)]
@@ -2522,6 +2584,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.recorder.destination = Some(library.root.clone());
                     library.latest = app.recorder.latest_path();
                     app.shelf = Some(library);
+                    app.desk = studio::Studio::load(library::settings().join("studio"));
                 }
                 return Ok(Box::new(app));
             }

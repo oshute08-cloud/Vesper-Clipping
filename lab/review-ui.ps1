@@ -21,13 +21,17 @@ try {
         $env:VESPER_REVIEW_DIR = $output.FullName
         $env:VESPER_REVIEW_SCALE = "$density"
         $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
-        if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) {
+        if (!$app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
             throw "Review render failed at $density%"
         }
         if ($Clip) {
-            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise') {
+            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Studio','Studio-trim') {
                 if (!(Get-Item -LiteralPath (Join-Path $output.FullName "$name.png")).Length) { throw "Empty $name render" }
             }
+            # Playback skipped the cut, stopped on the last kept frame and exported.
+            $report = ConvertFrom-StringData (Get-Content -Raw -LiteralPath (Join-Path $output.FullName 'studio.txt'))
+            Write-Output "Studio: $($report.over) removed frames played, ended on $($report.end), $($report.export)"
+            if ([int]$report.over -gt 12 -or $report.end -ne '759' -or $report.export -ne 'Export saved in Library') { throw 'Studio rehearsal failed' }
             Write-Output $output.FullName
             continue
         }

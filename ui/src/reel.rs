@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 7] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 9] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -10,6 +10,8 @@ const SHOTS: [(&str, bool, Option<Pos2>); 7] = [
     ("Player-scrub", true, Some(pos2(700., 779.))),
     ("Player-clear", true, None),
     ("Customise", false, Some(pos2(708., 538.))),
+    ("Studio", false, None),
+    ("Studio-trim", false, Some(pos2(757., 637.))),
 ];
 #[derive(Default)]
 pub struct Reel {
@@ -19,6 +21,7 @@ pub struct Reel {
     held: bool,
     pointer: Option<Pos2>,
     switches: Option<Switches>,
+    trial: studio::Trial,
 }
 impl Reel {
     pub fn is_switching(&self) -> bool {
@@ -36,6 +39,15 @@ impl Reel {
             return;
         }
         let Some((name, _, target)) = SHOTS.get(self.step) else {
+            // Let go of the last drag.
+            if std::mem::take(&mut self.held) {
+                input.events.push(Event::PointerButton {
+                    pos: self.pointer.unwrap_or_default(),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
             return;
         };
         let elapsed = self.since.map_or(0., |s| s.elapsed().as_secs_f32());
@@ -52,6 +64,10 @@ impl Reel {
                 elapsed > 0.2
             }
             // Shrink the first widget from its lower right corner.
+            "Studio-trim" => {
+                pos.x += (elapsed - 0.4).clamp(0., 1.) * 60.;
+                elapsed > 0.2
+            }
             "Customise" => {
                 pos -= vec2(80., 62.) * ((elapsed - 0.4) * 2.).clamp(0., 1.);
                 elapsed > 0.2
@@ -106,15 +122,46 @@ impl App {
             reel.step += 1;
             reel.since = None;
             reel.pending = false;
-        } else if !reel.pending && since.elapsed() > Duration::from_millis(1200) {
+        } else if reel.step < SHOTS.len()
+            && !reel.pending
+            && since.elapsed() > Duration::from_millis(1200)
+        {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             reel.pending = true;
         }
         let shot = SHOTS.get(reel.step);
+        if shot.is_some_and(|s| s.0.starts_with("Studio")) {
+            if self.tab != 3 {
+                self.desk = studio::Studio::load(dir.join("studio"));
+                self.go(3);
+                let clip = std::env::var_os("VESPER_REVIEW_CLIP").unwrap();
+                self.desk.open(clip.into(), "Review clip".into());
+            }
+            // Loading time is not part of the pause before a render.
+            if !self.desk.review() {
+                self.reel.as_mut().unwrap().since = None;
+            }
+            self.draw(ctx);
+            ctx.request_repaint();
+            return;
+        }
         if shot.is_some_and(|s| s.0 == "Customise") {
             if !self.workspace.editing() {
                 self.go(0);
                 self.workspace.begin(0);
+            }
+            self.draw(ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if shot.is_none() && self.tab == 3 {
+            let dir = dir.clone();
+            let trial = &mut reel.trial;
+            if let Some(report) = self.desk.rehearse(trial, &dir) {
+                std::fs::write(dir.join("studio.txt"), report).expect("write Studio report");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.quit = true;
+                return;
             }
             self.draw(ctx);
             ctx.request_repaint();
@@ -170,7 +217,7 @@ impl App {
         let images = lib.map_or(0, |l| l.images());
         let movie = lib.and_then(|l| l.player.as_ref());
         let frame = movie.and_then(|m| m.resting()).unwrap_or(-1);
-        let open = usize::from(movie.is_some());
+        let open = usize::from(movie.is_some() || self.desk.movie.is_some());
         let s = self.reel.as_mut().unwrap().switches.as_mut().unwrap();
         let drawn = s.draws - s.before;
         s.before = s.draws;
@@ -218,9 +265,23 @@ impl App {
                 self.log_switch(ctx, "clip");
                 next(self, 2);
             }
-            0 | 2 if (phase == 2 || self.tab != 1) && (phase == 2 || after(380)) => {
-                if self.tab == 3 {
-                    self.log_switch(ctx, "studio");
+            // Studio opens it too, with its waveforms.
+            0 if self.tab == 3 && after(200) => {
+                if let Some(path) = clip {
+                    self.desk.open(path, "Clip".into());
+                }
+                next(self, 8);
+            }
+            8 if after(900) => {
+                self.log_switch(ctx, "studio");
+                next(self, 2);
+            }
+            0 | 2
+                if (phase == 2 || (self.tab != 1 && self.tab != 3))
+                    && (phase == 2 || after(380)) =>
+            {
+                if self.tab == 4 {
+                    self.log_switch(ctx, "live");
                 }
                 if count == target {
                     self.go(1);

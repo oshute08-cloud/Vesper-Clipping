@@ -141,15 +141,15 @@ const FINE: f32 = 7.;
 
 /// Timeline drag. A quick drag keeps the handle under the pointer. A slow one
 /// moves single frames, so the handle trails the pointer until it speeds up.
-struct Scrub {
-    frame: f64,
-    x: f32,
-    speed: f32,
-    resume: bool,
+pub(super) struct Scrub {
+    pub frame: f64,
+    pub x: f32,
+    pub speed: f32,
+    pub resume: bool,
 }
 impl Scrub {
     /// `frames` is the clip length and `x` the pointer from the track start.
-    fn drag(&mut self, x: f32, width: f32, frames: f64, dt: f32) {
+    pub fn drag(&mut self, x: f32, width: f32, frames: f64, dt: f32) {
         let dt = dt.clamp(0.001, 0.1);
         let moved = x - self.x;
         self.x = x;
@@ -214,6 +214,20 @@ pub struct Parked {
     restore_full: bool,
 }
 impl Parked {
+    /// A clip which has not been open yet. It loads paused on its first frame.
+    pub fn fresh(path: PathBuf) -> Self {
+        Self {
+            path,
+            frame: 0,
+            selected: 0,
+            rate: 2,
+            muted: false,
+            fps: 0.,
+            duration: 0.,
+            fullscreen: false,
+            restore_full: false,
+        }
+    }
     /// Reopen paused at the same frame.
     pub fn wake(self) -> Option<Player> {
         let mut movie = Player::open(self.path)?;
@@ -412,12 +426,41 @@ impl Player {
     fn frames(&self) -> i64 {
         ((self.duration * self.fps).round() as i64).max(1)
     }
-    fn show_frame(&mut self, frame: i64) {
+    pub fn show_frame(&mut self, frame: i64) {
         self.aim = Some(frame.clamp(0, self.frames() - 1));
         self.settle(false);
     }
     fn seek(&mut self, seconds: f64) {
         self.show_frame((seconds * self.fps + 0.02).floor() as i64);
+    }
+    pub fn playing(&self) -> bool {
+        self.state == 2 || self.resume
+    }
+    /// Playing without a jump under way, so the position can be trusted.
+    pub fn rolling(&self) -> bool {
+        self.state == 2 && self.aim.is_none() && self.sent.is_none()
+    }
+    /// The frame being shown or sought. Fractions only occur while playing.
+    pub fn head(&self) -> f64 {
+        if self.state == 2 && self.aim.is_none() {
+            self.position * self.fps
+        } else {
+            self.aim.unwrap_or(self.shown) as f64
+        }
+    }
+    pub fn pause(&mut self) {
+        self.resume = false;
+        if self.state == 2 {
+            self.command(0, 0.);
+            self.state = 3;
+        }
+    }
+    pub fn play_from(&mut self, frame: i64) {
+        self.resume = true;
+        self.show_frame(frame);
+    }
+    pub fn listening(&self) -> Option<&str> {
+        self.tracks.get(self.selected).map(String::as_str)
     }
     fn step(&mut self, by: i64) {
         self.resume = false;
@@ -445,7 +488,7 @@ impl Player {
             self.rate = index;
         }
     }
-    fn cycle_audio(&mut self) {
+    pub fn cycle_audio(&mut self) {
         let next = (self.selected + 1) % self.tracks.len();
         if self.command(6, next as f64) {
             self.selected = next;
@@ -509,6 +552,22 @@ impl Player {
         );
         map * video
     }
+    /// Draw the picture and keep the page awake while it changes.
+    pub fn stage(&mut self, ui: &Ui, area: Rect) -> Rect {
+        let video = self.paint(ui, area);
+        // Follow the display while frames move. An idle clip needs no redraws.
+        if self.state == 2 && ui.input(|i| i.focused) {
+            ui.ctx().request_repaint();
+        } else {
+            let busy = self.state != 3 && self.state != 1 || self.sent.is_some() || self.resume;
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(if busy { 8 } else { 120 }));
+        }
+        if self.sent.is_some() || self.aim.is_some() {
+            ui.ctx().request_repaint();
+        }
+        video
+    }
     pub fn show(&mut self, ui: &mut Ui, title: &str, blocked: bool) -> bool {
         let full = self.fullscreen;
         let (dx, dy) = extra(ui);
@@ -556,17 +615,12 @@ impl Player {
             if button(ui, rect(25., 96., 174., 43.), "‹   Library", false) {
                 return true;
             }
-            text(ui, 221., 117., recorder::short(title, 58), 24., WHITE);
-            if self.error {
-                right(
-                    ui,
-                    1370. + dx,
-                    117.,
-                    "Playback command unavailable",
-                    17.,
-                    MUTED,
-                );
-            }
+            let title = if self.error {
+                "Playback command unavailable".into()
+            } else {
+                recorder::short(title, 58)
+            };
+            text(ui, 221., 117., title, 24., WHITE);
         }
         let area = if full {
             ui.max_rect()
@@ -583,18 +637,7 @@ impl Player {
         if pressed.clicked() {
             self.speeds = false;
         }
-        let video = self.paint(ui, area);
-        // Follow the display while frames move. An idle clip needs no redraws.
-        if self.state == 2 && ui.input(|i| i.focused) {
-            ui.ctx().request_repaint();
-        } else {
-            let busy = self.state != 3 && self.state != 1 || self.sent.is_some() || self.resume;
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(if busy { 8 } else { 120 }));
-        }
-        if self.sent.is_some() || self.aim.is_some() {
-            ui.ctx().request_repaint();
-        }
+        let video = self.stage(ui, area);
         self.keys(ui, blocked);
         if hidden {
             ui.ctx().set_cursor_icon(CursorIcon::None);
@@ -846,7 +889,7 @@ impl Player {
     }
 }
 /// Raw pointer positions are in screen space. Convert to this layer.
-trait InLayer {
+pub(super) trait InLayer {
     fn x_in(self, ui: &Ui) -> f32;
 }
 impl InLayer for Pos2 {
@@ -859,7 +902,7 @@ impl InLayer for Pos2 {
     }
 }
 /// A bare symbol on glass. Only the primary control has its own surface.
-fn icon_button(
+pub(super) fn icon_button(
     ui: &Ui,
     r: Rect,
     label: &str,

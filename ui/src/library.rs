@@ -105,6 +105,8 @@ impl Clip {
             format!("Joined recording   {}", date(modified))
         } else if name.starts_with("Recording-") && recorder::valid_clip(&name) {
             format!("Recording   {}", date(modified))
+        } else if name.starts_with("Edit-") {
+            format!("Edit   {}", date(modified))
         } else if recorder::valid_clip(&name) {
             format!("Replay   {}", date(modified))
         } else {
@@ -218,6 +220,8 @@ pub struct Library {
     parts: join::Parts,
     last: Option<Instant>,
     pub latest: Option<PathBuf>,
+    /// A clip to open in Studio, with its title.
+    pub edit: Option<(PathBuf, String)>,
     files: worker::Worker,
     pictures: worker::Worker,
 }
@@ -304,6 +308,7 @@ impl Library {
             parts: vec![],
             last: None,
             latest: None,
+            edit: None,
             files: worker::Worker::default(),
             pictures: worker::Worker::default(),
         }
@@ -524,6 +529,16 @@ impl Library {
                 .unwrap_or_else(|| "Saved replay".into());
             if movie.show(ui, &title, blocked) {
                 self.player = None;
+            } else if !blocked
+                && !movie.fullscreen
+                && button(
+                    ui,
+                    rect(1194. + extra(ui).0, 96., 180., 43.),
+                    "Edit in Studio",
+                    false,
+                )
+            {
+                self.edit = Some((movie.path.clone(), title));
             } else if !blocked && !movie.fullscreen && !self.parts.is_empty() {
                 let (dx, _) = extra(ui);
                 let n = self.parts.len();
@@ -535,10 +550,10 @@ impl Library {
                     } else {
                         "No adjacent parts"
                     };
-                    right(ui, 1020. + dx, 117., reason, 17., MUTED);
+                    right(ui, 1174. + dx, 117., reason, 17., MUTED);
                 } else if button(
                     ui,
-                    rect(776. + dx, 96., 244., 43.),
+                    rect(930. + dx, 96., 244., 43.),
                     format!("Join {n} parts"),
                     false,
                 ) {
