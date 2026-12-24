@@ -13,7 +13,7 @@ Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1
 
 Vesper explicitly starts multitrack Vesper clips on Mix. Windows Media Foundation may enumerate video after the audio streams. Vesper uses the video position to detect reversed Windows MP4 stream order, maps the audio buttons back to file order and checks that video stays selected on each change. Use the Audio button beside Fullscreen to cycle through the isolated tracks and return to Mix. This works with existing Vesper recordings without rewriting them. The pinned ffprobe executable must be available to identify the track layout.
 
-Scroll through one continuous grid. Search and favourites stay above it. Open a clip and choose Fullscreen or press F or F11. The controls hide after two seconds during playback. Move the pointer to reveal them. Esc exits clip fullscreen first and returns to the grid on a second press. Space pauses and the left and right arrows skip five seconds.
+Scroll through one continuous grid. Search and favourites stay above it. Open a clip and choose Fullscreen or press F or F11. The clip covers the screen, and a glass control bar floats over it. Clips with another shape keep their proportions. The controls hide after two seconds during playback. Move the pointer to reveal them. Esc exits clip fullscreen first and returns to the grid on a second press. One symbol switches between play and pause. Space does the same, and the left and right arrows skip five seconds. Run `.\lab\review-ui.ps1 -Clip <path>` to render the player states and the widget editor from a hidden window.
 
 ## Implementation and evidence
 

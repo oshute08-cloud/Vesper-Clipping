@@ -1,9 +1,11 @@
 use super::*;
+use eframe::glow::{self, HasContext};
 use std::{
     ffi::{OsString, c_void},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::NonNull,
+    sync::Arc,
 };
 
 unsafe extern "C" {
@@ -15,10 +17,23 @@ unsafe extern "C" {
         height: *mut u32,
         duration: *mut f64,
     ) -> i32;
-    fn vesper_open(owner: usize, path: *const u16, tracks: u32) -> *mut c_void;
+    fn vesper_open(path: *const u16) -> *mut c_void;
     fn vesper_close(p: *mut c_void);
-    fn vesper_place(p: *mut c_void, x: i32, y: i32, w: i32, h: i32);
-    fn vesper_state(p: *mut c_void, position: *mut f64, duration: *mut f64) -> i32;
+    fn vesper_state(
+        p: *mut c_void,
+        position: *mut f64,
+        duration: *mut f64,
+        fps: *mut f64,
+        tracks: *mut u32,
+    ) -> i32;
+    fn vesper_frame(
+        p: *mut c_void,
+        texture: u32,
+        stamp: *mut f64,
+        width: *mut u32,
+        height: *mut u32,
+    ) -> i32;
+    fn vesper_unlock(p: *mut c_void);
     fn vesper_control(p: *mut c_void, action: i32, value: f64) -> i32;
 }
 
@@ -115,103 +130,253 @@ fn audio_tracks(path: &Path) -> Option<Vec<String>> {
     Some(tracks)
 }
 
+const SPEEDS: [f64; 6] = [0.25, 0.5, 1., 1.25, 1.5, 2.];
+/// Pointer travel per frame while dragging slowly, in design points.
+const FINE: f32 = 7.;
+
+/// Timeline drag. A quick drag keeps the handle under the pointer. A slow one
+/// moves single frames, so the handle trails the pointer until it speeds up.
+struct Scrub {
+    frame: f64,
+    x: f32,
+    speed: f32,
+    resume: bool,
+}
+impl Scrub {
+    /// `frames` is the clip length and `x` the pointer from the track start.
+    fn drag(&mut self, x: f32, width: f32, frames: f64, dt: f32) {
+        let dt = dt.clamp(0.001, 0.1);
+        let moved = x - self.x;
+        self.x = x;
+        self.speed += (moved.abs() / dt - self.speed) * (1. - (-dt / 0.07).exp());
+        let t = ((self.speed - 110.) / 330.).clamp(0., 1.);
+        let coarse = f64::from(t * t * (3. - 2. * t));
+        let whole = frames / f64::from(width);
+        let fine = whole.min(1. / f64::from(FINE));
+        self.frame += f64::from(moved) * (fine + (whole - fine) * coarse);
+        let under = f64::from(x) * whole;
+        self.frame += (under - self.frame) * coarse * (1. - (-f64::from(dt) * 22.).exp());
+        self.frame = self.frame.clamp(0., (frames - 1.).max(0.));
+    }
+    fn fine(&self) -> bool {
+        self.speed < 275.
+    }
+}
+
 pub struct Player {
     tracks: Vec<String>,
     selected: usize,
     handle: NonNull<c_void>,
-    bounds: [i32; 4],
+    /// Shared with the decoder. Must be deleted after it closes.
+    source: Option<(Arc<glow::Context>, glow::Texture)>,
+    picture: Option<cinema::Picture>,
     flight: motion::Flight,
     pub path: PathBuf,
     position: f64,
     duration: f64,
+    fps: f64,
+    /// The frame on screen, from its presentation time.
+    shown: i64,
     state: i32,
     muted: bool,
     rate: usize,
-    scrub: Option<f64>,
+    scrub: Option<Scrub>,
+    /// The frame to show next, and the request already sent for it.
+    aim: Option<i64>,
+    sent: Option<(i64, Instant)>,
+    resume: bool,
+    speeds: bool,
     error: bool,
     pub fullscreen: bool,
     restore_full: bool,
     last_move: Instant,
+    #[cfg(test)]
+    placed: Rect,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        unsafe { vesper_close(self.handle.as_ptr()) }
+        unsafe {
+            vesper_close(self.handle.as_ptr());
+            if let Some((gl, texture)) = self.source.take() {
+                gl.delete_texture(texture);
+            }
+        }
     }
 }
 
 impl Player {
-    pub fn open(owner: usize, path: PathBuf) -> Option<Self> {
+    pub fn open(path: PathBuf) -> Option<Self> {
         if !path.is_file() || !path.is_absolute() {
             return None;
         }
-        let mut tracks = audio_tracks(&path).unwrap_or_default();
-        let open = |count| NonNull::new(unsafe { vesper_open(owner, wide(&path).as_ptr(), count) });
-        let handle = open(tracks.len() as u32).or_else(|| {
-            if tracks.is_empty() {
-                return None;
-            }
-            tracks.clear();
-            open(0)
-        })?;
+        let handle = NonNull::new(unsafe { vesper_open(wide(&path).as_ptr()) })?;
         Some(Self {
             handle,
-            tracks,
+            source: None,
+            picture: None,
+            tracks: audio_tracks(&path).unwrap_or_default(),
             selected: 0,
             path,
-            bounds: [0; 4],
             flight: motion::Flight::default(),
             position: 0.,
             duration: 0.,
+            fps: 0.,
+            shown: 0,
             state: 0,
             muted: false,
-            rate: 1,
+            rate: 2,
             scrub: None,
+            aim: None,
+            sent: None,
+            resume: false,
+            speeds: false,
             error: false,
             fullscreen: false,
             restore_full: false,
             last_move: Instant::now(),
+            #[cfg(test)]
+            placed: Rect::NOTHING,
         })
     }
-    fn poll(&mut self) {
-        self.state =
-            unsafe { vesper_state(self.handle.as_ptr(), &mut self.position, &mut self.duration) };
+    /// Hold the controls on or off screen for a review render.
+    pub fn review(&mut self, clear: bool) {
+        self.last_move = Instant::now() - Duration::from_secs(if clear { 5 } else { 0 });
+        if clear {
+            self.speeds = false;
+        }
+    }
+    pub fn failed(&self) -> bool {
+        self.state < 0
     }
     fn command(&mut self, action: i32, value: f64) -> bool {
         self.error = unsafe { vesper_control(self.handle.as_ptr(), action, value) } == 0;
         !self.error
     }
-    fn cycle_audio(&mut self) {
-        let next = (self.selected + 1) % self.tracks.len();
-        let playing = self.state == 2;
-        let position = self.position;
-        if self.command(6, next as f64) {
-            self.selected = next;
-            self.seek(position);
-            if self.muted || !playing {
-                self.command(3, 1.);
+    /// Collect the newest decoded frame. Runs before each draw, with OpenGL
+    /// current. Without a screen, frames only advance the timeline.
+    pub fn advance(&mut self, screen: Option<&mut cinema::Screen>) {
+        let p = self.handle.as_ptr();
+        let mut count = 0;
+        self.state = unsafe {
+            vesper_state(
+                p,
+                &mut self.position,
+                &mut self.duration,
+                &mut self.fps,
+                &mut count,
+            )
+        };
+        if self.state <= 0 {
+            return;
+        }
+        // Container rates are rounded to 100 ns. Restore exact frame numbers.
+        if self.fps <= 0. {
+            self.fps = 60.;
+        } else if (self.fps - self.fps.round()).abs() < 0.01 {
+            self.fps = self.fps.round();
+        }
+        if count as usize != self.tracks.len() {
+            self.tracks.clear();
+        }
+        if let Some(screen) = &screen
+            && self.source.is_none()
+        {
+            let gl = screen.gl().clone();
+            self.source = unsafe { gl.create_texture() }.ok().map(|t| (gl, t));
+        }
+        let texture = self.source.as_ref().map_or(0, |(_, t)| t.0.get());
+        let (mut stamp, mut w, mut h) = (0., 0, 0);
+        let result = unsafe { vesper_frame(p, texture, &mut stamp, &mut w, &mut h) };
+        if result != 0 {
+            if let (Some(screen), Some((_, texture))) = (screen, &self.source) {
+                self.picture = Some(screen.store(*texture, w, h));
             }
-            self.command(1, 0.);
-            if !playing {
-                self.command(0, 0.);
-                self.seek(position);
-                if !self.muted {
-                    self.command(3, 0.);
-                }
+            if result == 1 {
+                unsafe { vesper_unlock(p) };
             }
-            if self.rate != 1 && !self.command(4, [0.5, 1., 1.5, 2.][self.rate]) {
-                self.rate = 1;
+            self.shown = (stamp * self.fps + 0.02).floor() as i64;
+        }
+        self.settle(result != 0);
+    }
+    fn seeking(&self) -> bool {
+        unsafe { vesper_control(self.handle.as_ptr(), 7, 0.) != 0 }
+    }
+    /// Work towards the wanted frame. Only one request is in flight, and the
+    /// latest target replaces any others, so a drag never builds a queue.
+    fn settle(&mut self, arrived: bool) {
+        if let Some((target, at)) = self.sent {
+            // The previous frame can be delivered once more after a request.
+            // Paused clips therefore wait for the exact frame. Files with an
+            // uneven frame rate may not have it, so stop waiting after a while.
+            let busy = self.seeking();
+            let settled = !busy && at.elapsed() > Duration::from_millis(400);
+            let landed = !busy && (self.shown == target || (arrived && self.state == 2));
+            if !landed && !settled && at.elapsed() < Duration::from_millis(1500) {
+                return;
+            }
+            self.sent = None;
+            if self.aim == Some(target) {
+                self.aim = None;
             }
         }
+        if let Some(target) = self.aim {
+            if target == self.shown && self.state == 3 {
+                self.aim = None;
+            } else {
+                // Decoding just the next frame is much quicker than a seek.
+                if self.state == 3 && target == self.shown + 1 {
+                    self.command(5, 0.);
+                } else {
+                    self.command(2, (target as f64 + 0.5) / self.fps);
+                }
+                self.sent = Some((target, Instant::now()));
+            }
+        }
+        if self.aim.is_none() && self.scrub.is_none() && std::mem::take(&mut self.resume) {
+            self.command(1, 0.);
+        }
+    }
+    fn frames(&self) -> i64 {
+        ((self.duration * self.fps).round() as i64).max(1)
+    }
+    fn show_frame(&mut self, frame: i64) {
+        self.aim = Some(frame.clamp(0, self.frames() - 1));
+        self.settle(false);
     }
     fn seek(&mut self, seconds: f64) {
-        self.command(2, seconds.clamp(0., (self.duration - 0.01).max(0.)));
+        self.show_frame((seconds * self.fps + 0.02).floor() as i64);
     }
-    fn place(&mut self, bounds: [i32; 4]) {
-        if self.bounds != bounds {
-            self.bounds = bounds;
-            let [x, y, w, h] = bounds;
-            unsafe { vesper_place(self.handle.as_ptr(), x, y, w, h) }
+    fn step(&mut self, by: i64) {
+        self.resume = false;
+        if self.state == 2 {
+            self.command(0, 0.);
+            self.state = 3;
+        }
+        self.show_frame(self.aim.unwrap_or(self.shown) + by);
+    }
+    fn toggle_play(&mut self) {
+        if self.state == 2 || self.resume {
+            self.resume = false;
+            self.command(0, 0.);
+        } else if self.state == 1 {
+            self.seek(0.);
+            self.resume = true;
+        } else if self.aim.is_some() {
+            self.resume = true;
+        } else {
+            self.command(1, 0.);
+        }
+    }
+    fn set_rate(&mut self, index: usize) {
+        if self.command(4, SPEEDS[index]) {
+            self.rate = index;
+        }
+    }
+    fn cycle_audio(&mut self) {
+        let next = (self.selected + 1) % self.tracks.len();
+        if self.command(6, next as f64) {
+            self.selected = next;
         }
     }
     fn toggle_full(&mut self, ctx: &Context) {
@@ -220,6 +385,7 @@ impl Player {
         }
         self.flight.start(ctx);
         self.fullscreen = !self.fullscreen;
+        self.speeds = false;
         self.last_move = Instant::now();
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
             self.fullscreen || self.restore_full,
@@ -241,218 +407,420 @@ impl Player {
                 self.show(&mut canvas, "", false);
             });
     }
-    pub fn show(&mut self, ui: &mut Ui, title: &str, blocked: bool) -> bool {
-        self.poll();
-        let full = self.fullscreen;
-        let (dx, mut dy) = extra(ui);
-        if full {
-            dy -= 16.;
+    /// Draw the frame inside `area`, keeping its shape. Returns its place on
+    /// the screen, which the glass needs to line up its refraction.
+    fn paint(&mut self, ui: &Ui, area: Rect) -> Rect {
+        let map = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        let slot = map.inverse() * self.flight.place(ui.ctx(), map * area);
+        #[cfg(test)]
+        {
+            self.placed = map * slot;
         }
+        let Some(picture) = self.picture else {
+            return map * slot;
+        };
+        let fit = (slot.width() / picture.size.x).min(slot.height() / picture.size.y);
+        let mut video = Rect::from_center_size(slot.center(), picture.size * fit);
+        // Absorb rounding, which would leave a hairline at the screen edge.
+        if (video.width() - slot.width()).abs() < 1.5
+            && (video.height() - slot.height()).abs() < 1.5
+        {
+            video = slot;
+        }
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        ui.painter().add(
+            epaint::RectShape::filled(video, if self.fullscreen { 0 } else { 14 }, Color32::WHITE)
+                .with_texture(picture.sharp, whole),
+        );
+        map * video
+    }
+    pub fn show(&mut self, ui: &mut Ui, title: &str, blocked: bool) -> bool {
+        let full = self.fullscreen;
+        let (dx, dy) = extra(ui);
         if ui.input(|i| {
             i.pointer.delta() != Vec2::ZERO || i.pointer.any_down() || !i.keys_down.is_empty()
         }) {
             self.last_move = Instant::now();
         }
-        let hide = full && self.state == 2 && self.last_move.elapsed() > Duration::from_secs(2);
+        let playing =
+            self.state == 2 || self.resume || self.scrub.as_ref().is_some_and(|s| s.resume);
+        let hide = full
+            && self.state == 2
+            && !self.speeds
+            && self.last_move.elapsed() > Duration::from_secs(2);
         let reveal = if ui.style().animation_time > 0. {
             ui.ctx().animate_bool_with_time_and_easing(
                 Id::new("player-controls"),
                 !hide,
-                0.22,
-                emath::easing::quadratic_in_out,
+                0.26,
+                emath::easing::cubic_in_out,
             )
         } else {
             f32::from(!hide)
         };
-        let hide = hide && reveal <= 0.;
-        if full {
-            ui.multiply_opacity(reveal);
-        }
-        let toggle = !blocked
-            && ui.input(|i| {
-                i.events.iter().any(|event| {
-                    matches!(event,
-            Event::Key{key,pressed:true,repeat:false,modifiers,..}
-            if modifiers.is_none() && (matches!(key,Key::F|Key::F11)||(full && *key==Key::Escape)))
+        let hidden = full && hide && reveal <= 0.;
+        let key = |k| {
+            !blocked
+                && ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.is_none() && *key == k)
+                    })
                 })
-            });
-        if toggle
-            || (!hide
-                && button(
-                    ui,
-                    rect(562. + dx * 0.5, 733. + dy, 150., 44.),
-                    if full {
-                        "Exit fullscreen"
-                    } else {
-                        "Fullscreen"
-                    },
-                    false,
-                ))
-        {
+        };
+        let escape = key(Key::Escape);
+        if escape && self.speeds {
+            self.speeds = false;
+        } else if key(Key::F) || key(Key::F11) || (full && escape) {
             self.toggle_full(ui.ctx());
             return false;
-        }
-        if !full
-            && (button(ui, rect(25., 96., 174., 43.), "‹   Library", false)
-                || (!blocked && ui.input(|i| i.key_pressed(Key::Escape))))
-        {
+        } else if !full && escape {
             return true;
         }
-        text(ui, 221., 117., recorder::short(title, 58), 24., WHITE);
-        if self.error || self.state < 0 {
-            right(
-                ui,
-                1370. + dx,
-                117.,
-                "Playback command unavailable",
-                17.,
-                MUTED,
-            );
+        if !full {
+            if button(ui, rect(25., 96., 174., 43.), "‹   Library", false) {
+                return true;
+            }
+            text(ui, 221., 117., recorder::short(title, 58), 24., WHITE);
+            if self.error {
+                right(
+                    ui,
+                    1370. + dx,
+                    117.,
+                    "Playback command unavailable",
+                    17.,
+                    MUTED,
+                );
+            }
         }
-        let video = if full {
-            let mut area = ui.max_rect();
-            area.max.y -= 128. * reveal;
-            area
+        let area = if full {
+            ui.max_rect()
         } else {
             let r = rect(26., 155., 1348. + dx, 525. + dy);
             media_slot(ui, r);
             r.shrink(5.)
         };
+        let pressed = ui.interact(area, ui.id().with("expand-video"), Sense::click());
+        if !blocked && pressed.double_clicked() {
+            self.toggle_full(ui.ctx());
+            return false;
+        }
+        if pressed.clicked() {
+            self.speeds = false;
+        }
+        let video = self.paint(ui, area);
+        // Follow the display while frames move. An idle clip needs no redraws.
+        if self.state == 2 && ui.input(|i| i.focused) {
+            ui.ctx().request_repaint();
+        } else {
+            let busy = self.state != 3 && self.state != 1 || self.sent.is_some() || self.resume;
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(if busy { 8 } else { 120 }));
+        }
+        if self.sent.is_some() || self.aim.is_some() {
+            ui.ctx().request_repaint();
+        }
+        self.keys(ui, blocked);
+        if hidden {
+            ui.ctx().set_cursor_icon(CursorIcon::None);
+            return false;
+        }
+        let bounds = ui.max_rect();
+        if full {
+            // The bar floats on the picture and bends it like any other glass.
+            let wallpaper = self
+                .picture
+                .map(|p| glass::scene(ui.ctx(), p.sharp, p.soft, video));
+            let width = (bounds.width() - 64.).min(1120.);
+            let bar = Rect::from_min_size(
+                pos2(
+                    bounds.center().x - width * 0.5,
+                    bounds.bottom() - 138. + 26. * (1. - reveal),
+                ),
+                vec2(width, 106.),
+            );
+            let opacity = ui.opacity();
+            ui.multiply_opacity(reveal);
+            self.controls(ui, bar, playing, blocked);
+            ui.set_opacity(opacity);
+            if let Some(previous) = wallpaper {
+                glass::restore(ui.ctx(), previous);
+            }
+        } else {
+            self.controls(ui, rect(26., 690. + dy, 1348. + dx, 98.), playing, blocked);
+        }
+        false
+    }
+    fn keys(&mut self, ui: &mut Ui, blocked: bool) {
+        if blocked || ui.ctx().wants_keyboard_input() {
+            return;
+        }
+        let press = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if press(Key::Space) {
+            self.toggle_play();
+        }
+        let now = self.aim.unwrap_or(self.shown) as f64 / self.fps.max(1.);
+        if press(Key::ArrowLeft) {
+            self.seek(now - 5.);
+        }
+        if press(Key::ArrowRight) {
+            self.seek(now + 5.);
+        }
+        if press(Key::Comma) {
+            self.step(-1);
+        }
+        if press(Key::Period) {
+            self.step(1);
+        }
+        if press(Key::OpenBracket) {
+            self.set_rate(self.rate.saturating_sub(1));
+        }
+        if press(Key::CloseBracket) {
+            self.set_rate((self.rate + 1).min(SPEEDS.len() - 1));
+        }
+    }
+    fn controls(&mut self, ui: &mut Ui, bar: Rect, playing: bool, blocked: bool) {
+        // Clicks between the buttons must not reach the picture underneath.
+        ui.interact(bar, ui.id().with("player-bar"), Sense::click());
+        surface(ui, bar, 30, Surface::Bar);
+        self.timeline(ui, bar, blocked);
+        let y = bar.bottom() - 34.;
+        let c = bar.center().x;
+        let at = |x: f32| Rect::from_center_size(pos2(x, y), Vec2::splat(42.));
+        let label = if playing { "Pause" } else { "Play" };
+        let big = Rect::from_center_size(pos2(c, y), Vec2::splat(52.));
+        let morph = tween(ui, ui.id().with("play-shape"), playing);
+        if icon_button(ui, big, label, true, |p, c, ink| {
+            icons::play_pause(p, c, morph, ink)
+        }) {
+            self.toggle_play();
+        }
+        let now = self.aim.unwrap_or(self.shown) as f64 / self.fps.max(1.);
+        for (x, label, seconds) in [
+            (-124., "Back 5 seconds", -5.),
+            (124., "Forward 5 seconds", 5.),
+        ] {
+            if icon_button(ui, at(c + x), label, false, |p, c, ink| {
+                icons::skip(p, c, seconds > 0., ink)
+            }) {
+                self.seek(now + seconds);
+            }
+        }
+        for (x, label, by) in [(-68., "Previous frame", -1), (68., "Next frame", 1)] {
+            if icon_button(ui, at(c + x), label, false, |p, c, ink| {
+                icons::frame(p, c, by > 0, ink)
+            }) {
+                self.step(by);
+            }
+        }
+        let left = bar.left() + 20.;
+        if button(
+            ui,
+            rect(left, y - 19., 78., 38.),
+            format!("{}×", SPEEDS[self.rate]),
+            self.speeds || self.rate != 2,
+        ) {
+            self.speeds = !self.speeds;
+        }
+        if !self.tracks.is_empty()
+            && button(
+                ui,
+                rect(left + 88., y - 19., 150., 38.),
+                format!("Audio   {}", self.tracks[self.selected]),
+                self.selected != 0,
+            )
+        {
+            self.cycle_audio();
+        }
+        let label = if self.muted { "Unmute" } else { "Mute" };
+        let muted = self.muted;
+        if icon_button(ui, at(bar.right() - 92.), label, false, |p, c, ink| {
+            icons::speaker(p, c, muted, ink)
+        }) && self.command(3, f64::from(!self.muted))
+        {
+            self.muted = !self.muted;
+        }
+        let full = self.fullscreen;
+        let label = if full {
+            "Exit fullscreen"
+        } else {
+            "Fullscreen"
+        };
+        if icon_button(ui, at(bar.right() - 42.), label, false, |p, c, ink| {
+            icons::expand(p, c, full, ink)
+        }) {
+            self.toggle_full(ui.ctx());
+        }
+        if self.speeds {
+            let menu = rect(left - 6., bar.top() - 62., 6. * 72. + 12., 50.);
+            ui.interact(menu, ui.id().with("speed-menu"), Sense::click());
+            surface(ui, menu, 25, Surface::Bar);
+            for (i, speed) in SPEEDS.iter().enumerate() {
+                let r = rect(left + i as f32 * 72., menu.top() + 6., 68., 38.);
+                if button(ui, r, format!("{speed}×"), self.rate == i) {
+                    self.set_rate(i);
+                    self.speeds = false;
+                }
+            }
+        }
+    }
+    fn timeline(&mut self, ui: &mut Ui, bar: Rect, blocked: bool) {
+        let frames = self.frames() as f64;
+        let y = bar.top() + 27.;
+        let track =
+            Rect::from_x_y_ranges(bar.left() + 94.0..=bar.right() - 94., y - 13.0..=y + 13.);
+        let response = ui
+            .interact(
+                track.expand2(vec2(8., 0.)),
+                ui.id().with("timeline"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let place =
+            |frame: f64| track.left() + track.width() * (frame / frames).clamp(0., 1.) as f32;
+        let held = response.is_pointer_button_down_on() && !blocked && self.duration > 0.;
+        if held && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let x = pos.x_in(ui) - track.left();
+            if let Some(scrub) = &mut self.scrub {
+                scrub.drag(x, track.width(), frames, ui.input(|i| i.stable_dt));
+            } else {
+                let resume = self.state == 2 || self.resume;
+                self.resume = false;
+                self.command(0, 0.);
+                // Picking up the handle keeps the current frame.
+                let current = self.aim.unwrap_or(self.shown) as f64;
+                let grabbed = (place(current) - track.left() - x).abs() < 12.;
+                self.scrub = Some(Scrub {
+                    frame: if grabbed {
+                        current + 0.5
+                    } else {
+                        f64::from(x / track.width()).clamp(0., 1.) * (frames - 1.)
+                    },
+                    x,
+                    speed: 0.,
+                    resume,
+                });
+            }
+            let target = self.scrub.as_ref().unwrap().frame as i64;
+            if self.aim.or(self.sent.map(|s| s.0)).unwrap_or(self.shown) != target {
+                self.show_frame(target);
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(scrub) = self.scrub.take() {
+            self.resume = scrub.resume;
+            self.show_frame(scrub.frame as i64);
+        }
+        let frame = self.scrub.as_ref().map_or_else(
+            || {
+                if self.state == 2 && self.aim.is_none() {
+                    self.position * self.fps
+                } else {
+                    self.aim.unwrap_or(self.shown) as f64
+                }
+            },
+            |s| s.frame,
+        );
+        let at = place(frame);
+        let grow = tween(
+            ui,
+            ui.id().with("timeline-grow"),
+            response.hovered() || held,
+        );
+        let half = 2.2 + 1.3 * grow;
+        let line = |from: f32, to: f32| {
+            Rect::from_min_max(pos2(from, y - half), pos2(to.max(from), y + half))
+        };
+        let p = ui.painter();
+        p.rect_filled(
+            line(track.left(), track.right()),
+            4,
+            Color32::from_white_alpha(58),
+        );
+        p.rect_filled(line(track.left(), at), 4, WHITE);
+        p.circle_filled(pos2(at, y), 6. + 2.5 * grow, WHITE);
+        let seconds = (frame / self.fps.max(1.)) as f32;
+        let small = FontId::proportional(16.);
+        for (x, align, value) in [
+            (track.left() - 18., Align2::RIGHT_CENTER, seconds),
+            (
+                track.right() + 18.,
+                Align2::LEFT_CENTER,
+                self.duration as f32,
+            ),
+        ] {
+            p.text(pos2(x, y), align, clock(value), small.clone(), WHITE);
+        }
+        if let Some(scrub) = &self.scrub {
+            let x = at.clamp(bar.left() + 118., bar.right() - 118.);
+            let tip = Rect::from_center_size(pos2(x, bar.top() - 30.), vec2(220., 38.));
+            surface(ui, tip, 19, Surface::Bar);
+            ui.painter().text(
+                tip.center(),
+                Align2::CENTER_CENTER,
+                format!(
+                    "{}.{:02}   ·   Frame {}{}",
+                    clock(seconds),
+                    (seconds.fract() * 100.) as u32,
+                    frame as i64 + 1,
+                    if scrub.fine() { "" } else { "  »" }
+                ),
+                FontId::proportional(16.),
+                WHITE,
+            );
+        }
+    }
+}
+/// Raw pointer positions are in screen space. Convert to this layer.
+trait InLayer {
+    fn x_in(self, ui: &Ui) -> f32;
+}
+impl InLayer for Pos2 {
+    fn x_in(self, ui: &Ui) -> f32 {
         let map = ui
             .ctx()
             .layer_transform_to_global(ui.layer_id())
             .unwrap_or_default();
-        if !blocked
-            && ui
-                .interact(video, ui.id().with("expand-video"), Sense::click())
-                .double_clicked()
-        {
-            self.toggle_full(ui.ctx());
-            return false;
-        }
-        let screen = self.flight.place(ui.ctx(), map * video);
-        let scale = ui.ctx().pixels_per_point();
-        self.place(
-            [screen.left(), screen.top(), screen.width(), screen.height()]
-                .map(|v| (v * scale).round() as i32),
-        );
-        if hide {
-            ui.ctx().set_cursor_icon(CursorIcon::None);
-            ui.ctx().request_repaint_after(Duration::from_millis(120));
-            return false;
-        }
-        let track = rect(33., 695. + dy, 1334. + dx, 26.);
-        let response = ui
-            .interact(track, ui.id().with("timeline"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if (response.clicked() || response.dragged() || response.drag_stopped())
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            self.scrub = Some(
-                self.duration * f64::from(((pos.x - track.left()) / track.width()).clamp(0., 1.)),
-            );
-        }
-        if (response.drag_stopped() || response.clicked())
-            && let Some(t) = self.scrub.take()
-        {
-            self.seek(t)
-        }
-        let time = self.scrub.unwrap_or(self.position);
-        let at =
-            track.left() + track.width() * (time / self.duration.max(0.001)).clamp(0., 1.) as f32;
-        let y = track.center().y;
-        ui.painter().line_segment(
-            [track.left_center(), track.right_center()],
-            Stroke::new(4_f32, LINE),
-        );
-        ui.painter().line_segment(
-            [track.left_center(), pos2(at, y)],
-            Stroke::new(4_f32, WHITE),
-        );
-        ui.painter()
-            .circle_filled(pos2(at, y), if response.hovered() { 8. } else { 6. }, WHITE);
-        let y = 733. + dy;
-        let playing = self.state == 2;
-        let toggle = !blocked
-            && !ui.ctx().wants_keyboard_input()
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
-        if button(
-            ui,
-            rect(26., y, 122., 44.),
-            if playing { "Pause" } else { "Play" },
-            false,
-        ) || toggle
-        {
-            if playing {
-                self.command(0, 0.);
-            } else {
-                if self.state == 1 {
-                    self.seek(0.);
-                }
-                self.command(1, 0.);
-            }
-        }
-        for (x, label, delta, key) in [
-            (160., "−5 s", -5., Key::ArrowLeft),
-            (262., "+5 s", 5., Key::ArrowRight),
-        ] {
-            if button(ui, rect(x, y, 90., 44.), label, false)
-                || (!blocked && ui.input(|i| i.key_pressed(key)))
-            {
-                self.seek(time + delta);
-            }
-        }
-        text(
-            ui,
-            380.,
-            y + 22.,
-            format!(
-                "{}   /   {}",
-                clock(time as f32),
-                clock(self.duration as f32)
-            ),
-            19.,
-            WHITE,
-        );
-        if !self.tracks.is_empty()
-            && button(
-                ui,
-                rect(724. + dx * 0.5, y, 169., 44.),
-                format!("Audio   {}  ›", self.tracks[self.selected]),
-                false,
-            )
-            && !blocked
-        {
-            self.cycle_audio();
-        }
-        if self.state == 3 && button(ui, rect(905. + dx, y, 154., 44.), "Next frame", false) {
-            self.command(5, 0.);
-        }
-        let speeds = [0.5, 1., 1.5, 2.];
-        if button(
-            ui,
-            rect(1072. + dx, y, 116., 44.),
-            format!("{}×", speeds[self.rate]),
-            false,
-        ) {
-            let next = (self.rate + 1) % speeds.len();
-            if self.command(4, speeds[next]) {
-                self.rate = next;
-            }
-        }
-        if button(
-            ui,
-            rect(1201. + dx, y, 172., 44.),
-            if self.muted { "Unmute" } else { "Mute" },
-            self.muted,
-        ) && self.command(3, f64::from(!self.muted))
-        {
-            self.muted = !self.muted;
-        }
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(if playing { 33 } else { 120 }));
-        false
+        (map.inverse() * self).x
     }
+}
+/// A bare symbol on glass. Only the primary control has its own surface.
+fn icon_button(
+    ui: &Ui,
+    r: Rect,
+    label: &str,
+    primary: bool,
+    draw: impl FnOnce(&Painter, Pos2, Color32),
+) -> bool {
+    let id = ui
+        .id()
+        .with(("icon", r.center().x as i32, r.width() as i32));
+    let response = ui
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let hover = tween(ui, id.with("hover"), response.hovered());
+    let down = tween(ui, id.with("down"), response.is_pointer_button_down_on());
+    let r = r.expand(1.2 * hover - 2.4 * down);
+    let radius = (r.width() * 0.5) as u8;
+    if primary {
+        surface(ui, r, radius, Surface::Control(0.35 + 0.65 * hover));
+    } else {
+        ui.painter()
+            .rect_filled(r, radius, Color32::from_white_alpha((30. * hover) as u8));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            r.expand(2.),
+            radius,
+            Stroke::new(1.5_f32, WHITE),
+            StrokeKind::Outside,
+        );
+    }
+    draw(ui.painter(), r.center(), WHITE);
+    response.clicked()
 }
 
 #[cfg(test)]
@@ -460,6 +828,49 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    fn drag(speed: f32, seconds: f32) -> (Scrub, f32) {
+        // A 60 second clip at 120 fps on a 1000 point timeline.
+        let mut scrub = Scrub {
+            frame: 3600.5,
+            x: 500.,
+            speed: 0.,
+            resume: false,
+        };
+        let steps = (seconds * 120.) as i32;
+        for i in 1..=steps {
+            let x = 500. + speed * i as f32 / 120.;
+            scrub.drag(x, 1000., 7200., 1. / 120.);
+        }
+        (scrub, 500. + speed * seconds)
+    }
+    #[test]
+    fn slow_timeline_drag_moves_single_frames() {
+        let (scrub, _) = drag(35., 1.);
+        assert_eq!(scrub.frame as i64, 3605);
+        assert!(scrub.fine());
+        let (scrub, _) = drag(-35., 1.);
+        assert_eq!(scrub.frame as i64, 3595);
+    }
+    #[test]
+    fn quick_timeline_drag_follows_the_pointer() {
+        let (scrub, x) = drag(700., 0.6);
+        assert!((scrub.frame / 7.2 - f64::from(x)).abs() < 3.);
+        assert!(!scrub.fine());
+        // Never leaves the clip.
+        let (scrub, _) = drag(2000., 1.);
+        assert_eq!(scrub.frame, 7199.);
+    }
+    #[test]
+    fn short_clips_never_drag_coarser_than_the_pointer() {
+        let mut scrub = Scrub {
+            frame: 5.,
+            x: 100.,
+            speed: 0.,
+            resume: false,
+        };
+        scrub.drag(150., 1000., 50., 0.1);
+        assert!(scrub.frame <= 7.6);
+    }
     #[test]
     #[ignore = "Windows desktop and a local 10+ second video-only MP4 via VESPER_PLAYER_TEST"]
     fn desktop_playback() {
@@ -467,26 +878,7 @@ mod tests {
         assert!(folder(None).unwrap().unwrap().is_absolute());
         let (image, duration) = thumbnail(&path);
         println!("thumbnail {} duration {duration}", image.is_some());
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                windows_sys::w!("STATIC"),
-                windows_sys::w!("Vesper playback test"),
-                WS_OVERLAPPEDWINDOW,
-                100,
-                100,
-                680,
-                430,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                std::ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null());
-        let video_ready = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 7, 0.) == 1 };
-        let mut movie = Player::open(hwnd as usize, path).expect("Media Foundation open");
-        movie.place([0, 0, 640, 360]);
+        let mut movie = Player::open(path).expect("Media Foundation open");
         let pump = |movie: &mut Player| {
             unsafe {
                 let mut msg = std::mem::zeroed();
@@ -495,7 +887,7 @@ mod tests {
                     DispatchMessageW(&msg);
                 }
             }
-            movie.poll();
+            movie.advance(None);
         };
         let wait = |movie: &mut Player, check: fn(&Player) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(6);
@@ -529,24 +921,20 @@ mod tests {
                     pump(&mut movie);
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                assert!(video_ready(&movie));
                 println!("SIGNAL {}", movie.tracks[movie.selected]);
-            }
-            drop(movie);
-            unsafe {
-                DestroyWindow(hwnd);
             }
             return;
         }
         if std::env::var_os("VESPER_MULTITRACK_TEST").is_some() {
             assert_eq!(movie.tracks, ["Mix", "Game", "Mic", "Discord"]);
             let selected = |m: &Player| unsafe { vesper_control(m.handle.as_ptr(), 8, 0.) };
-            assert!(video_ready(&movie), "Mix must preserve the video renderer");
             assert_eq!(selected(&movie), 0);
             movie.cycle_audio();
             wait(&mut movie, |m| m.state == 2 && m.position > 0.55);
             assert_eq!(selected(&movie), 1);
-            assert!(video_ready(&movie), "Game must preserve video");
+            let before = movie.shown;
+            wait(&mut movie, |m| m.position > 1.);
+            assert!(movie.shown > before + 5, "Game must preserve video");
         }
         assert!(movie.command(0, 0.));
         wait(&mut movie, |m| m.state == 3);
@@ -560,7 +948,6 @@ mod tests {
                 wait(&mut movie, |m| {
                     m.state == 3 && (7.9..8.2).contains(&m.position)
                 });
-                assert!(video_ready(&movie), "Video lost on audio track {index}");
                 assert_eq!(
                     unsafe { vesper_control(movie.handle.as_ptr(), 8, 0.) },
                     index
@@ -569,9 +956,42 @@ mod tests {
         }
         assert!(movie.command(1, 0.));
         wait(&mut movie, |m| m.state == 2 && m.position > 8.3);
-        if !movie.tracks.is_empty() {
-            assert!(video_ready(&movie));
+        // Each speed must change real playback time and survive a seek.
+        for (index, speed) in SPEEDS.iter().enumerate() {
+            movie.set_rate(index);
+            movie.seek(1.);
+            wait(&mut movie, |m| m.sent.is_none() && m.aim.is_none());
+            let (from, at) = (movie.position, Instant::now());
+            while at.elapsed() < Duration::from_millis(1200) {
+                pump(&mut movie);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let measured = (movie.position - from) / at.elapsed().as_secs_f64();
+            println!("speed {speed} measured {measured:.3}");
+            assert!(
+                (measured / speed - 1.).abs() < 0.12,
+                "{speed} ran at {measured}"
+            );
         }
+        movie.set_rate(2);
+        movie.toggle_play();
+        wait(&mut movie, |m| m.state == 3);
+        // Dragged frames replace each other, and single steps are exact.
+        for target in [240, 300, 301, 150] {
+            movie.show_frame(target);
+        }
+        wait(&mut movie, |m| m.aim.is_none() && m.sent.is_none());
+        assert_eq!(movie.shown, 150);
+        for (by, expected) in [(1, 151), (1, 152), (-1, 151), (-1, 150), (-1, 149)] {
+            movie.step(by);
+            wait(&mut movie, |m| m.aim.is_none() && m.sent.is_none());
+            assert_eq!(movie.shown, expected);
+        }
+        movie.seek(movie.duration - 0.2);
+        movie.toggle_play();
+        wait(&mut movie, |m| m.state == 1);
+        movie.toggle_play();
+        wait(&mut movie, |m| m.state == 2 && m.position < 1.);
         let ctx = Context::default();
         let mut app = App::new(&ctx);
         app.go(1);
@@ -618,9 +1038,16 @@ mod tests {
         let movie = app.shelf.as_mut().unwrap().player.as_mut().unwrap();
         assert!(movie.fullscreen);
         movie.last_move -= Duration::from_secs(4);
-        draw(&mut app, true, None);
-        let movie = app.shelf.as_ref().unwrap().player.as_ref().unwrap();
-        assert_eq!(movie.bounds, [0, 0, 1920, 1080]);
+        // Controls fade over the picture without changing its size.
+        for frame in 0..60 {
+            draw(&mut app, true, None);
+            let movie = app.shelf.as_ref().unwrap().player.as_ref().unwrap();
+            if frame > 30 {
+                let screen = rect(0., 0., 1920., 1080.);
+                assert!((movie.placed.min - screen.min).length() < 0.01);
+                assert!((movie.placed.max - screen.max).length() < 0.01);
+            }
+        }
         let leaving = draw(&mut app, true, Some(Key::Escape));
         assert!(
             leaving.viewport_output[&ViewportId::ROOT]
@@ -630,9 +1057,5 @@ mod tests {
         );
         let movie = app.shelf.as_mut().unwrap().player.take().unwrap();
         assert!(!movie.fullscreen);
-        drop(movie);
-        unsafe {
-            DestroyWindow(hwnd);
-        }
     }
 }

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Card {
     anchor: Option<[f32; 2]>,
-    scale: u8,
+    /// Percent. Dragging a corner gives fractions, so motion stays smooth.
+    scale: f32,
     hidden: bool,
     tint: u8,
     frost: u8,
@@ -14,7 +15,7 @@ impl Default for Card {
     fn default() -> Self {
         Self {
             anchor: None,
-            scale: 100,
+            scale: 100.,
             hidden: false,
             tint: 0,
             frost: 1,
@@ -63,6 +64,8 @@ pub struct Workspace {
     background: Background,
     draft: Option<Page>,
     selected: usize,
+    /// The fixed corner of a resize, and the pointer's offset from the other.
+    pinned: Option<(Pos2, Vec2)>,
     message: String,
 }
 #[derive(Clone, Copy)]
@@ -77,6 +80,9 @@ const TINTS: [(&str, [u8; 3]); 5] = [
     ("Iris", [130, 102, 192]),
     ("Amber", [178, 105, 49]),
 ];
+const SMALLEST: f32 = 55.;
+const LARGEST: f32 = 150.;
+const CORNERS: [Vec2; 4] = [vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.)];
 const PAPERS: [&str; 4] = ["Graphite", "Glacier", "Orchid", "Ember"];
 fn regions(tab: usize, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
     let g = dy - (dy * 0.35).min(90.);
@@ -122,7 +128,7 @@ fn area(dx: f32, dy: f32) -> Rect {
 impl Card {
     fn bounds(self, src: Rect, area: Rect) -> Rect {
         let size = src.size()
-            * (self.scale as f32 / 100.)
+            * (self.scale / 100.)
                 .min(area.width() / src.width())
                 .min(area.height() / src.height());
         let free = (area.size() - size).max(Vec2::ZERO);
@@ -132,6 +138,44 @@ impl Card {
             (src.center() - size * 0.5).clamp(area.min, area.min + free)
         };
         Rect::from_min_size(pos, size)
+    }
+    /// Resize from one corner while the opposite one stays at `fixed`.
+    /// `toward` holds the signs of the dragged corner.
+    fn stretch(&mut self, src: Rect, area: Rect, fixed: Pos2, toward: Vec2, pointer: Pos2) {
+        let diagonal = src.size() * toward;
+        let wanted = (pointer - fixed).dot(diagonal) / diagonal.length_sq();
+        let far = pos2(
+            if toward.x > 0. {
+                area.right()
+            } else {
+                area.left()
+            },
+            if toward.y > 0. {
+                area.bottom()
+            } else {
+                area.top()
+            },
+        );
+        let room = ((far - fixed) / diagonal).min_elem();
+        let scale = wanted.clamp(
+            SMALLEST / 100.,
+            (LARGEST / 100.).min(room).max(SMALLEST / 100.),
+        );
+        let size = src.size() * scale;
+        let min = fixed.min(fixed + size * toward);
+        let free = area.size() - size;
+        let part = |offset: f32, free: f32| {
+            if free > 0.01 {
+                (offset / free).clamp(0., 1.)
+            } else {
+                0.
+            }
+        };
+        self.scale = scale * 100.;
+        self.anchor = Some([
+            part(min.x - area.min.x, free.x),
+            part(min.y - area.min.y, free.y),
+        ]);
     }
     fn color(self) -> Color32 {
         let [r, g, b] = TINTS[self.tint as usize].1;
@@ -206,7 +250,7 @@ impl Workspace {
                 if src.cards.iter().all(|c| {
                     c.frost < 3
                         && (c.tint as usize) < TINTS.len()
-                        && (55..=150).contains(&c.scale)
+                        && (SMALLEST..=LARGEST).contains(&c.scale)
                         && c.anchor
                             .is_none_or(|a| a.iter().all(|v| (0.0..=1.0).contains(v)))
                 }) {
@@ -239,6 +283,7 @@ impl Workspace {
     }
     pub fn cancel(&mut self) {
         self.draft = None;
+        self.pinned = None;
         self.message.clear();
     }
     pub fn begin(&mut self, tab: usize) {
@@ -322,7 +367,7 @@ impl Workspace {
         if conflict(&cards, &regions(tab, dx, dy), area(dx, dy)) {
             for c in &mut cards {
                 c.anchor = None;
-                c.scale = c.scale.min(100);
+                c.scale = c.scale.min(100.);
             }
         }
         ui.ctx().data_mut(|d| {
@@ -366,16 +411,19 @@ impl Workspace {
             Stroke::new(1_f32, Color32::from_white_alpha(80)),
             StrokeKind::Outside,
         );
+        let shown = |dst: Rect| {
+            Rect::from_min_size(
+                preview.min + (dst.min - canvas.min) * factor,
+                dst.size() * factor,
+            )
+        };
         for (i, (name, src)) in regions.iter().enumerate() {
             let card = &mut page.cards[i];
             if card.hidden {
                 continue;
             }
             let dst = card.bounds(*src, canvas);
-            let r = Rect::from_min_size(
-                preview.min + (dst.min - canvas.min) * factor,
-                dst.size() * factor,
-            );
+            let r = shown(dst);
             let res = ui
                 .interact(r, ui.id().with(("move", i)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab);
@@ -402,6 +450,64 @@ impl Workspace {
                 FontId::proportional(19.),
                 WHITE,
             );
+        }
+        // Corners come after every body, so a neighbour never takes the grab.
+        for (i, (_, src)) in regions.iter().enumerate() {
+            let card = &mut page.cards[i];
+            if card.hidden {
+                continue;
+            }
+            for (k, toward) in CORNERS.into_iter().enumerate() {
+                let dst = card.bounds(*src, canvas);
+                let corner = shown(dst).center() + shown(dst).size() * 0.5 * toward;
+                // Reach mostly inwards, where a neighbour's corner is not.
+                let grab = Rect::from_center_size(corner - toward * 9., Vec2::splat(30.));
+                let res = ui
+                    .interact(grab, ui.id().with(("resize", i, k)), Sense::drag())
+                    .on_hover_cursor(if k % 2 == 0 {
+                        CursorIcon::ResizeNwSe
+                    } else {
+                        CursorIcon::ResizeNeSw
+                    });
+                if let Some(pos) = res.interact_pointer_pos() {
+                    let pointer = canvas.min + (pos - preview.min) / factor;
+                    if res.drag_started() {
+                        self.selected = i;
+                        let half = dst.size() * 0.5 * toward;
+                        self.pinned = Some((dst.center() - half, pointer - (dst.center() + half)));
+                    }
+                    if res.dragged()
+                        && let Some((fixed, offset)) = self.pinned
+                    {
+                        card.stretch(*src, canvas, fixed, toward, pointer - offset);
+                    }
+                }
+                if res.drag_stopped() {
+                    self.pinned = None;
+                }
+                let active = res.dragged() || res.hovered();
+                if self.selected == i || active {
+                    let r = shown(card.bounds(*src, canvas));
+                    let at = r.center() + (r.size() * 0.5 - Vec2::splat(7.)) * toward;
+                    let radius = 5. + 2. * tween(ui, res.id.with("grow"), active);
+                    ui.painter().circle(
+                        at,
+                        radius,
+                        WHITE,
+                        Stroke::new(1.5_f32, Color32::from_black_alpha(120)),
+                    );
+                }
+                if res.dragged() {
+                    let r = shown(card.bounds(*src, canvas));
+                    ui.painter().text(
+                        r.center() + vec2(0., 26.),
+                        Align2::CENTER_CENTER,
+                        format!("{:.0}%", card.scale),
+                        FontId::proportional(17.),
+                        MUTED,
+                    );
+                }
+            }
         }
         let x = 1000. + dx;
         panel(ui, rect(x - 24., 163., 400., 362.));
@@ -432,13 +538,13 @@ impl Workspace {
             *c = Card::default();
         }
         if button(ui, rect(x, 334., 58., 42.), "−", false) {
-            c.scale = c.scale.saturating_sub(5).max(55);
+            c.scale = (((c.scale / 5.).ceil() - 1.) * 5.).max(SMALLEST);
         }
         text(
             ui,
             x + 101.,
             355.,
-            format!("Size   {}%", c.scale),
+            format!("Size   {:.0}%", c.scale),
             19.,
             WHITE,
         );
@@ -446,8 +552,8 @@ impl Workspace {
             let src = regions[self.selected].1;
             let max_size = (canvas.width() / src.width())
                 .min(canvas.height() / src.height())
-                .min(1.5);
-            c.scale = (c.scale + 5).min((max_size * 100.).floor() as u8);
+                .min(LARGEST / 100.);
+            c.scale = (((c.scale / 5.).floor() + 1.) * 5.).min((max_size * 100.).floor());
         }
         if button(
             ui,
@@ -484,7 +590,7 @@ impl Workspace {
         let hint = if !error.is_empty() {
             error
         } else if self.message.is_empty() {
-            "Drag widgets to move them. Cycle the widget name to restore hidden sections."
+            "Drag a widget to move it, or a corner to resize it. Cycle the widget name to restore hidden sections."
         } else {
             &self.message
         };
@@ -531,7 +637,87 @@ mod tests {
         let found = Background::from_tabs(serde_json::from_str(&old).unwrap()).unwrap();
         assert!(found.palette == 2 && found.dim == 1);
         let pages: [Page; 5] = serde_json::from_str(&old).unwrap();
-        assert!(pages[4].cards[4].scale == 80 && pages[4].cards[4].frost == 2);
+        assert!(pages[4].cards[4].scale == 80. && pages[4].cards[4].frost == 2);
         assert!(Background::from_tabs(vec![Background::default(); 5]).is_none());
+    }
+    #[test]
+    fn corners_resize_smoothly_around_a_fixed_point() {
+        let canvas = area(0., 0.);
+        let src = regions(0, 0., 0.)[0].1;
+        for toward in CORNERS {
+            let mut card = Card {
+                scale: 70.,
+                anchor: Some([0.4, 0.6]),
+                ..Default::default()
+            };
+            let start = card.bounds(src, canvas);
+            let half = start.size() * 0.5 * toward;
+            let (fixed, corner) = (start.center() - half, start.center() + half);
+            let mut last = start.width();
+            for step in 1..=200 {
+                let pointer = corner + src.size().normalized() * toward * step as f32 * 0.25;
+                card.stretch(src, canvas, fixed, toward, pointer);
+                let now = card.bounds(src, canvas);
+                // No jumps, and the opposite corner never drifts.
+                let grown = now.width() - last;
+                assert!((0.0..0.4).contains(&grown), "{grown}");
+                let still = now.center() - now.size() * 0.5 * toward;
+                assert!(still.distance(fixed) < 0.05);
+                last = now.width();
+            }
+            assert!(card.scale > 73.);
+            for far in [-9000., 9000.] {
+                card.stretch(src, canvas, fixed, toward, corner + toward * far);
+                assert!((SMALLEST..=LARGEST).contains(&card.scale));
+                assert!(canvas.expand(0.1).contains_rect(card.bounds(src, canvas)));
+            }
+        }
+    }
+    #[test]
+    fn dragging_a_corner_in_the_editor_resizes_that_widget() {
+        let ctx = Context::default();
+        let mut space = Workspace::default();
+        space.begin(0);
+        let mut run = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 1400., 802.)),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| space.editor(ui, 0));
+            });
+            space.draft.as_ref().unwrap().cards
+        };
+        // The replay widget's lower left corner in the scaled preview.
+        let canvas = area(0., 0.);
+        let factor = (924. / canvas.width()).min(535. / canvas.height());
+        let preview =
+            Rect::from_center_size(rect(24., 170., 924., 535.).center(), canvas.size() * factor);
+        let corner = preview.min + (regions(0, 0., 0.)[1].1.left_bottom() - canvas.min) * factor;
+        let start = corner + vec2(8., -8.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run(vec![Event::PointerMoved(start)]);
+        run(vec![Event::PointerMoved(start)]);
+        run(vec![button(start, true)]);
+        let mut cards = run(vec![Event::PointerMoved(start + vec2(20., -20.))]);
+        for i in 0..30 {
+            let next = run(vec![Event::PointerMoved(
+                start + vec2(20. + i as f32, -20. - i as f32),
+            )]);
+            assert!(next[1].scale <= cards[1].scale);
+            cards = next;
+        }
+        run(vec![button(start + vec2(49., -49.), false)]);
+        assert!((60.0..95.).contains(&cards[1].scale), "{}", cards[1].scale);
+        assert!(cards[1].scale.fract() != 0.);
+        assert!(cards[0] == Card::default() && cards[2] == Card::default());
     }
 }

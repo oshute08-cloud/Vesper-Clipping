@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod chrome;
 #[cfg(windows)]
+mod cinema;
+#[cfg(windows)]
 mod clip_image;
 mod density;
 #[cfg(windows)]
@@ -29,6 +31,8 @@ mod player;
 mod preview;
 #[cfg(windows)]
 mod recorder;
+#[cfg(windows)]
+mod reel;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
@@ -298,6 +302,12 @@ struct App {
     motion: motion::Motion,
     #[serde(skip)]
     glass_program: Option<optics::Program>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    cinema: Option<cinema::Screen>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    reel: Option<reel::Reel>,
     #[serde(default)]
     glass_quality: optics::Quality,
     #[serde(skip)]
@@ -398,6 +408,10 @@ impl App {
             live_scene: live::Scene::default(),
             motion: motion::Motion::default(),
             glass_program: None,
+            #[cfg(windows)]
+            cinema: None,
+            #[cfg(windows)]
+            reel: None,
             // A hidden review window never has focus. Adaptive would render Light.
             glass_quality: match std::env::var("VESPER_REVIEW_GLASS").as_deref() {
                 _ if review.is_none() => optics::Quality::default(),
@@ -725,7 +739,7 @@ impl App {
                 530. + dx * 0.5,
                 833. + dy,
                 if shelf.player.is_some() {
-                    "Space   Play / pause      ·      ←  →   Skip 5 s      ·      Esc   Back"
+                    "Space  Play   ·   ← →  5 s   ·   , .  Frame   ·   [ ]  Speed   ·   F  Full"
                 } else {
                     "Capture off    ·    Select a game to start replay"
                 },
@@ -1961,6 +1975,10 @@ impl App {
         self.draft = Some(d);
     }
     fn screenshots(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        if self.reel.is_some() {
+            return;
+        }
         let Some(dir) = self.review.clone() else {
             return;
         };
@@ -2109,11 +2127,29 @@ impl eframe::App for App {
             }
         }
         optics::Frame::begin(ctx, self.glass_program, self.glass_quality);
+        #[cfg(windows)]
+        self.project(_frame);
+        #[cfg(windows)]
+        if self.reel.is_some() {
+            self.render_clip(ctx);
+            return;
+        }
         self.draw(ctx);
     }
 
     #[cfg(windows)]
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
+        if let Some(reel) = &mut self.reel {
+            reel.point(input);
+        }
+    }
+
+    #[cfg(windows)]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(lib) = &mut self.shelf {
+            lib.player = None;
+        }
+        #[cfg(windows)]
         if let (Some(gl), Some(program)) = (_gl, self.glass_program.take()) {
             program.destroy(gl);
         }
@@ -2129,6 +2165,27 @@ impl eframe::App for App {
     }
 }
 impl App {
+    /// Bring the open clip's newest frame into the app's textures.
+    #[cfg(windows)]
+    fn project(&mut self, frame: &mut eframe::Frame) {
+        let Some(lib) = &mut self.shelf else {
+            return;
+        };
+        let Some(movie) = &mut lib.player else {
+            if let Some(screen) = &mut self.cinema {
+                screen.release();
+            }
+            return;
+        };
+        if self.cinema.is_none() {
+            self.cinema = cinema::Screen::new(frame);
+        }
+        movie.advance(self.cinema.as_mut());
+        if movie.failed() {
+            lib.player = None;
+            lib.error = library::UNPLAYABLE.into();
+        }
+    }
     fn draw(&mut self, ctx: &Context) {
         #[cfg(windows)]
         self.recorder.tick(
@@ -2377,7 +2434,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 height: 128,
             })
             .with_decorations(false)
-            .with_inner_size([1400., 860. + chrome::HEIGHT])
+            .with_inner_size(if std::env::var_os("VESPER_REVIEW_CLIP").is_some() {
+                [1600., 900.]
+            } else {
+                [1400., 860. + chrome::HEIGHT]
+            })
             .with_min_inner_size([960., 590. + chrome::HEIGHT]),
         ..Default::default()
     };
@@ -2391,6 +2452,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .inspect_err(|err| eprintln!("Glass shader: {err}"))
                     .ok()
             });
+            #[cfg(windows)]
+            if app.review.is_some()
+                && let Some(clip) = std::env::var_os("VESPER_REVIEW_CLIP")
+            {
+                let mut library = library::Library::load();
+                library.player = player::Player::open(clip.into());
+                app.shelf = Some(library);
+                app.go(1);
+                app.reel = Some(reel::Reel::default());
+            }
             #[cfg(windows)]
             let program = app.glass_program;
             #[cfg(windows)]

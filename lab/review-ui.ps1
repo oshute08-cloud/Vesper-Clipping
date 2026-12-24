@@ -1,6 +1,6 @@
 # Render the demo's own GL surface at three egui pixel densities.
 [CmdletBinding()]
-param([switch]$Fullscreen, [ValidateSet('Auto','50%','60%','70%','80%','90%','100%')][string]$UiScale='Auto')
+param([switch]$Fullscreen, [ValidateSet('Auto','50%','60%','70%','80%','90%','100%')][string]$UiScale='Auto', [string]$Clip)
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path "$PSScriptRoot\..\target\release\Vesper.exe").Path
 $dir = Join-Path "$PSScriptRoot\..\runs" ("M1-" + (Get-Date -Format yyyyMMdd-HHmmss-fff))
@@ -8,11 +8,14 @@ $previous = $env:VESPER_REVIEW_DIR
 $scale = $env:VESPER_REVIEW_SCALE
 $full = $env:VESPER_REVIEW_FULLSCREEN
 $preference = $env:VESPER_REVIEW_UI_SCALE
+$movie = $env:VESPER_REVIEW_CLIP
 try {
     $env:VESPER_REVIEW_UI_SCALE = $UiScale
     $factor = if ($UiScale -eq 'Auto') { 1.0 } else { [double]$UiScale.TrimEnd('%') / 100 }
     $env:VESPER_REVIEW_FULLSCREEN = if ($Fullscreen) { '1' } else { $null }
-    $samples = if ($Fullscreen) { 'Fullscreen' } else { 100,125,150 }
+    # With -Clip, render the player and widget editor instead of the tabs.
+    $env:VESPER_REVIEW_CLIP = if ($Clip) { (Resolve-Path -LiteralPath $Clip).Path } else { $null }
+    $samples = if ($Clip) { 100 } elseif ($Fullscreen) { 'Fullscreen' } else { 100,125,150 }
     foreach ($density in $samples) {
         $output = New-Item -ItemType Directory -Path (Join-Path $dir "$density")
         $env:VESPER_REVIEW_DIR = $output.FullName
@@ -20,6 +23,13 @@ try {
         $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
         if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) {
             throw "Review render failed at $density%"
+        }
+        if ($Clip) {
+            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise') {
+                if (!(Get-Item -LiteralPath (Join-Path $output.FullName "$name.png")).Length) { throw "Empty $name render" }
+            }
+            Write-Output $output.FullName
+            continue
         }
         $rendered = Get-Content -LiteralPath (Join-Path $output.FullName 'pixels-per-point.txt')
         if ($Fullscreen) {
@@ -47,4 +57,5 @@ try {
     $env:VESPER_REVIEW_SCALE = $scale
     $env:VESPER_REVIEW_FULLSCREEN = $full
     $env:VESPER_REVIEW_UI_SCALE = $preference
+    $env:VESPER_REVIEW_CLIP = $movie
 }

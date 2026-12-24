@@ -4,9 +4,17 @@
 #include <cwchar>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <mfplay.h>
+#include <d3d11_4.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfmediaengine.h>
+#include <timeapi.h>
+#include <gl/GL.h>
 #include <algorithm>
-#include <array>
+#include <atomic>
+#include <cmath>
+#include <type_traits>
+#include <vector>
 #include <propkey.h>
 #include <wrl/client.h>
 #include <new>
@@ -18,52 +26,183 @@ struct Apartment {
     ~Apartment() { if (SUCCEEDED(status)) CoUninitialize(); }
 };
 
+// Media Engine reports from its own threads and may outlive the clip briefly.
+class Notify final : public IMFMediaEngineNotify {
+    std::atomic<ULONG> refs{1};
+public:
+    std::atomic<bool> loaded{}, failed{};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (id!=__uuidof(IUnknown) && id!=__uuidof(IMFMediaEngineNotify)) { *out=nullptr; return E_NOINTERFACE; }
+        *out=this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto left=--refs;
+        if (!left) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE EventNotify(DWORD event, DWORD_PTR, DWORD) override {
+        if (event==MF_MEDIA_ENGINE_EVENT_CANPLAY) loaded=true;
+        if (event==MF_MEDIA_ENGINE_EVENT_ERROR) failed=true;
+        return S_OK;
+    }
+};
+
+// WGL_NV_DX_interop2 shares the decoded texture with OpenGL on the GPU.
+struct Interop {
+    HANDLE (WINAPI *open)(void*){};
+    BOOL (WINAPI *close)(HANDLE){};
+    HANDLE (WINAPI *attach)(HANDLE,void*,GLuint,GLenum,GLenum){};
+    BOOL (WINAPI *detach)(HANDLE,HANDLE){};
+    BOOL (WINAPI *lock)(HANDLE,GLint,HANDLE*){};
+    BOOL (WINAPI *unlock)(HANDLE,GLint,HANDLE*){};
+    bool load() {
+        const auto get=[](auto& f, const char* name) {
+            f=reinterpret_cast<std::decay_t<decltype(f)>>(wglGetProcAddress(name));
+            return f!=nullptr;
+        };
+        return get(open,"wglDXOpenDeviceNV") && get(close,"wglDXCloseDeviceNV") &&
+               get(attach,"wglDXRegisterObjectNV") && get(detach,"wglDXUnregisterObjectNV") &&
+               get(lock,"wglDXLockObjectsNV") && get(unlock,"wglDXUnlockObjectsNV");
+    }
+};
+
+// Created, controlled and destroyed on the window thread. Frames stay on the
+// GPU and are drawn by the app, so controls can sit on top of the picture.
 struct Player {
     Apartment apartment;
-    HWND surface{};
-    ComPtr<IMFPMediaPlayer> media;
-    ComPtr<IMFPMediaItem> item;
-    DWORD tracks{};
-    std::array<DWORD,4> audio{};
-    bool videoSelected() const {
-        BOOL present{},enabled{};
-        return item && SUCCEEDED(item->HasVideo(&present,&enabled)) && present && enabled;
+    bool platform{};
+    ComPtr<Notify> notify;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFMediaEngineEx> engine;
+    ComPtr<ID3D11Texture2D> frame, staging;
+    DWORD width{}, height{};
+    std::vector<DWORD> audio;
+    bool mapped{}, precise{}, copying{};
+    Interop gl;
+    HANDLE bridge{}, shared{};
+
+    bool open(const wchar_t* path) {
+        platform=SUCCEEDED(MFStartup(MF_VERSION));
+        if (!platform || FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
+                D3D11_SDK_VERSION,&device,nullptr,&context))) return false;
+        ComPtr<ID3D11Multithread> shared_context;
+        if (FAILED(context.As(&shared_context))) return false;
+        shared_context->SetMultithreadProtected(TRUE);
+        UINT token{};
+        ComPtr<IMFMediaEngineClassFactory> factory;
+        ComPtr<IMFAttributes> settings;
+        ComPtr<IMFMediaEngine> basic;
+        notify.Attach(new(std::nothrow) Notify);
+        if (!notify || FAILED(MFCreateDXGIDeviceManager(&token,&manager)) ||
+            FAILED(manager->ResetDevice(device.Get(),token)) ||
+            FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&factory))) ||
+            FAILED(MFCreateAttributes(&settings,3)) ||
+            FAILED(settings->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,notify.Get())) ||
+            FAILED(settings->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER,manager.Get())) ||
+            FAILED(settings->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,DXGI_FORMAT_B8G8R8A8_UNORM)) ||
+            FAILED(factory->CreateInstance(0,settings.Get(),&basic)) || FAILED(basic.As(&engine))) return false;
+        BSTR url=SysAllocString(path);
+        if (!url) return false;
+        const auto hr=engine->SetSource(url);
+        SysFreeString(url);
+        return SUCCEEDED(hr);
     }
-    bool identifyStreams(DWORD count) {
-        // Vesper writes video first, then Mix and the isolated tracks. The
-        // Windows MP4 source can enumerate the entire list backwards. Use
-        // the position of the single video stream to detect that ordering.
-        if (count>audio.size() || !videoSelected()) return false;
-        for (DWORD i=0;i<=count;++i) {
-            BOOL selected{};
-            if (FAILED(item->GetStreamSelection(i,&selected))) return false;
-            if (selected) {
-                if (FAILED(item->SetStreamSelection(i,FALSE))) return false;
-                BOOL present{},enabled{};
-                const auto hr=item->HasVideo(&present,&enabled);
-                if (FAILED(item->SetStreamSelection(i,TRUE)) || FAILED(hr) || !present) return false;
-                if (!enabled) {
-                    if (i==count) std::reverse(audio.begin(),audio.begin()+tracks);
-                    else if (i!=0) return false;
-                    continue;
-                }
+    // Vesper writes video first, then Mix and the isolated tracks. The Windows
+    // MP4 source can enumerate the entire list backwards.
+    void identify() {
+        if (mapped || !notify->loaded) return;
+        mapped=true;
+        DWORD count{}, video=0;
+        if (FAILED(engine->GetNumberOfStreams(&count))) count=0;
+        for (DWORD i=0;i<count;++i) {
+            PROPVARIANT type{};
+            if (SUCCEEDED(engine->GetStreamAttribute(i,MF_MT_MAJOR_TYPE,&type)) && type.vt==VT_CLSID) {
+                if (*type.puuid==MFMediaType_Audio) audio.push_back(i);
+                if (*type.puuid==MFMediaType_Video) video=i;
             }
-            if (tracks>=count) return false;
-            audio[tracks++]=i;
+            PropVariantClear(&type);
         }
-        return tracks==count && videoSelected();
+        if (!audio.empty() && video>audio.back()) std::reverse(audio.begin(),audio.end());
+        // Windows may start on any track. Choose Mix before the first sample.
+        if (audio.size()>1) select(0);
+        engine->Play();
     }
     bool select(DWORD track) {
-        if (!item || track>=tracks) return false;
-        for (DWORD i=0;i<tracks;++i) {
-            if (FAILED(item->SetStreamSelection(audio[i],i==track))) return false;
+        if (track>=audio.size()) return false;
+        for (DWORD i=0;i<audio.size();++i)
+            if (FAILED(engine->SetStreamSelection(audio[i],i==track))) return false;
+        return SUCCEEDED(engine->ApplyStreamSelections());
+    }
+    // Media Engine schedules frames with ordinary waits. The default Windows
+    // timer step drops most frames above 1x, so refine it only while playing.
+    void pace(bool on) {
+        if (on!=precise) on ? timeBeginPeriod(1) : timeEndPeriod(1);
+        precise=on;
+    }
+    // After a frame step, Windows drops a seek to the frame just before it and
+    // reports success. Leaving the area first makes the same seek take effect.
+    bool seek(double seconds) {
+        const auto go=[&](double to) {
+            return SUCCEEDED(engine->SetCurrentTimeEx(to,MF_MEDIA_ENGINE_SEEK_MODE_NORMAL));
+        };
+        if (!go(seconds)) return false;
+        if (engine->IsSeeking()) return true;
+        return go(seconds>0.2 ? seconds-0.1 : seconds+0.1) && go(seconds);
+    }
+    bool prepare() {
+        if (frame) return true;
+        if (FAILED(engine->GetNativeVideoSize(&width,&height)) || !width || !height) return false;
+        D3D11_TEXTURE2D_DESC desc{width,height,1,1,DXGI_FORMAT_B8G8R8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,0};
+        return SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&frame));
+    }
+    bool share(GLuint texture) {
+        if (shared) return true;
+        if (copying) return false;
+        if (gl.load() && (bridge=gl.open(device.Get()))!=nullptr)
+            shared=gl.attach(bridge,frame.Get(),texture,GL_TEXTURE_2D,0);
+        copying=!shared;
+        return !copying;
+    }
+    // Other drivers: one copy through system memory.
+    bool upload(GLuint texture) {
+        if (!staging) {
+            D3D11_TEXTURE2D_DESC desc{};
+            frame->GetDesc(&desc);
+            desc.Usage=D3D11_USAGE_STAGING;
+            desc.BindFlags=0;
+            desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&desc,nullptr,&staging))) return false;
         }
-        return videoSelected() && SUCCEEDED(media->SetMediaItem(item.Get()));
+        context->CopyResource(staging.Get(),frame.Get());
+        D3D11_MAPPED_SUBRESOURCE data{};
+        if (FAILED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&data))) return false;
+        glBindTexture(GL_TEXTURE_2D,texture);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,data.RowPitch/4);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width,height,0,GL_BGRA_EXT,GL_UNSIGNED_BYTE,data.pData);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+        glBindTexture(GL_TEXTURE_2D,0);
+        context->Unmap(staging.Get(),0);
+        return true;
     }
     ~Player() {
-        item.Reset();
-        if (media) { media->Shutdown(); media.Reset(); }
-        if (IsWindow(surface)) DestroyWindow(surface);
+        pace(false);
+        if (shared) gl.detach(bridge,shared);
+        if (bridge) gl.close(bridge);
+        if (engine) engine->Shutdown();
+        engine.Reset();
+        frame.Reset();
+        staging.Reset();
+        manager.Reset();
+        context.Reset();
+        device.Reset();
+        if (platform) MFShutdown();
     }
 };
 }
@@ -138,78 +277,68 @@ int vesper_thumbnail(const wchar_t* path, unsigned char* pixels, unsigned int* w
     return ok;
 }
 
-// Media Foundation presents directly to a child of the current Vesper window.
-// Only the window thread creates, controls and destroys this object.
-Player* vesper_open(HWND owner, const wchar_t* path, unsigned tracks) {
-    if (!IsWindow(owner)) return nullptr;
-    auto* p = new(std::nothrow) Player;
-    if (!p) return nullptr;
-    p->surface = CreateWindowExW(0,L"STATIC",nullptr,WS_CHILD|WS_DISABLED|SS_BLACKRECT,
-        0,0,640,360,owner,nullptr,GetModuleHandleW(nullptr),nullptr);
-    if (!p->surface || FAILED(MFPCreateMediaPlayer(tracks?nullptr:path,!tracks,0,nullptr,p->surface,&p->media))) {
-        delete p;
-        return nullptr;
-    }
-    if (tracks) {
-        DWORD count{};
-        if (FAILED(p->media->CreateMediaItemFromURL(path,TRUE,0,&p->item)) ||
-            FAILED(p->item->GetNumberOfStreams(&count)) || count!=tracks+1) {
-            delete p;
-            return nullptr;
-        }
-        if (!p->identifyStreams(tracks)) {
-            delete p;
-            return nullptr;
-        }
-    }
-    if (tracks && (!p->select(0) || FAILED(p->media->Play()))) {
-        delete p;
-        return nullptr;
-    }
+Player* vesper_open(const wchar_t* path) {
+    auto* p=new(std::nothrow) Player;
+    if (p && !p->open(path)) { delete p; p=nullptr; }
     return p;
 }
 void vesper_close(Player* p) { delete p; }
-void vesper_place(Player* p, int x, int y, int w, int h) {
-    SetWindowPos(p->surface,HWND_TOP,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-    p->media->UpdateVideo();
+// 0 loading, 1 ended, 2 playing, 3 paused, -1 failed.
+int vesper_state(Player* p, double* position, double* duration, double* fps, unsigned* tracks) {
+    if (p->notify->failed) return -1;
+    if (!p->notify->loaded) return 0;
+    p->identify();
+    *tracks=static_cast<unsigned>(p->audio.size());
+    *position=p->engine->GetCurrentTime();
+    const double length=p->engine->GetDuration();
+    *duration=std::isfinite(length) ? length : 0;
+    if (*fps<=0) {
+        DWORD count{};
+        p->engine->GetNumberOfStreams(&count);
+        for (DWORD i=0;i<count;++i) {
+            PROPVARIANT rate{};
+            if (SUCCEEDED(p->engine->GetStreamAttribute(i,MF_MT_FRAME_RATE,&rate)) && rate.vt==VT_UI8 && rate.uhVal.LowPart)
+                *fps=double(rate.uhVal.HighPart)/rate.uhVal.LowPart;
+            PropVariantClear(&rate);
+        }
+    }
+    const bool ended=p->engine->IsEnded(), paused=p->engine->IsPaused();
+    p->pace(!ended && !paused);
+    return ended ? 1 : paused ? 3 : 2;
 }
-int vesper_state(Player* p, double* position, double* duration) {
-    MFP_MEDIAPLAYER_STATE state{};
-    if (FAILED(p->media->GetState(&state))) return -1;
-    PROPVARIANT value{};
-    if (SUCCEEDED(p->media->GetPosition(GUID_NULL,&value))) *position = value.hVal.QuadPart / 1.e7;
-    PropVariantClear(&value);
-    if (SUCCEEDED(p->media->GetDuration(GUID_NULL,&value))) *duration = value.hVal.QuadPart / 1.e7;
-    PropVariantClear(&value);
-    return static_cast<int>(state);
+// Take the next due frame. 0 none, 1 locked for OpenGL until vesper_unlock,
+// 2 uploaded, 3 taken without an OpenGL target.
+int vesper_frame(Player* p, unsigned texture, double* stamp, unsigned* width, unsigned* height) {
+    LONGLONG ticks{};
+    if (!p->notify->loaded || p->engine->OnVideoStreamTick(&ticks)!=S_OK || !p->prepare()) return 0;
+    const MFVideoNormalizedRect all{0,0,1,1};
+    const RECT target{0,0,LONG(p->width),LONG(p->height)};
+    const MFARGB black{0,0,0,255};
+    if (FAILED(p->engine->TransferVideoFrame(p->frame.Get(),&all,&target,&black))) return 0;
+    *stamp=ticks/1.e7;
+    *width=p->width;
+    *height=p->height;
+    if (!texture) return 3;
+    if (p->share(texture)) return p->gl.lock(p->bridge,1,&p->shared) ? 1 : 0;
+    return p->upload(texture) ? 2 : 0;
 }
+void vesper_unlock(Player* p) { p->gl.unlock(p->bridge,1,&p->shared); }
 int vesper_control(Player* p, int action, double value) {
-    auto* media = p->media.Get();
+    auto* engine=p->engine.Get();
     switch (action) {
-        case 0: return SUCCEEDED(media->Pause());
-        case 1: return SUCCEEDED(media->Play());
-        case 2: {
-            PROPVARIANT time{};
-            time.vt=VT_I8;
-            time.hVal.QuadPart=static_cast<LONGLONG>(value*1.e7);
-            return SUCCEEDED(media->SetPosition(GUID_NULL,&time));
-        }
-        case 3: return SUCCEEDED(media->SetMute(value!=0));
-        case 4: return SUCCEEDED(media->SetRate(static_cast<float>(value)));
-        case 5: return SUCCEEDED(media->FrameStep());
+        case 0: return SUCCEEDED(engine->Pause());
+        case 1: return SUCCEEDED(engine->Play());
+        case 2: return p->seek(value);
+        case 3: return SUCCEEDED(engine->SetMuted(value!=0));
+        case 4: return SUCCEEDED(engine->SetPlaybackRate(value));
+        case 5: return SUCCEEDED(engine->FrameStep(TRUE));
         case 6: return p->select(static_cast<DWORD>(value));
-        case 7: {
-            SIZE size{};
-            return p->videoSelected() && SUCCEEDED(media->GetNativeVideoSize(&size,nullptr)) &&
-                   size.cx>0 && size.cy>0;
-        }
+        case 7: return engine->IsSeeking();
         case 8: {
-            ComPtr<IMFPMediaItem> item;
-            if (FAILED(media->GetMediaItem(&item)) || !item) return -1;
             int selected=-1;
-            for (DWORD i=0;i<p->tracks;++i) {
+            for (size_t i=0;i<p->audio.size();++i) {
                 BOOL enabled{};
-                if (FAILED(item->GetStreamSelection(p->audio[i],&enabled))) return -1;
+                if (FAILED(engine->GetStreamSelection(p->audio[i],&enabled))) return -1;
                 if (enabled) { if (selected!=-1) return -1; selected=int(i); }
             }
             return selected;

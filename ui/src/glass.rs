@@ -49,7 +49,7 @@ enum Picture {
     Failed,
 }
 #[derive(Clone, Copy)]
-struct Light {
+pub struct Light {
     sharp: TextureId,
     soft: TextureId,
     uv: Rect,
@@ -239,6 +239,34 @@ pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8)
         uv,
         Color32::from_gray(dim).gamma_multiply(strength),
     );
+}
+
+/// Let following surfaces refract a picture placed at `area` on the screen.
+/// Returns the wallpaper state for `restore`.
+#[cfg(windows)]
+pub fn scene(ctx: &Context, sharp: TextureId, soft: TextureId, area: Rect) -> Option<Light> {
+    let screen = ctx.screen_rect();
+    let size = area.size().max(Vec2::splat(1.));
+    let uv = |p: Pos2| ((p - area.min) / size).to_pos2();
+    let light = Light {
+        sharp,
+        soft,
+        uv: Rect::from_min_max(uv(screen.min), uv(screen.max)),
+        dim: 225,
+    };
+    ctx.data_mut(|d| {
+        let key = Id::new("optics");
+        let previous = d.get_temp(key);
+        d.insert_temp(key, light);
+        previous
+    })
+}
+#[cfg(windows)]
+pub fn restore(ctx: &Context, light: Option<Light>) {
+    ctx.data_mut(|d| match light {
+        Some(light) => d.insert_temp(Id::new("optics"), light),
+        None => d.remove::<Light>(Id::new("optics")),
+    });
 }
 
 pub fn set_finish(ui: &Ui, tint: Color32, frost: u8) {

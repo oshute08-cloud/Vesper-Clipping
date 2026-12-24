@@ -155,6 +155,7 @@ fn scan(dir: &Path, earlier: bool) -> io::Result<Vec<Clip>> {
     });
     Ok(clips)
 }
+pub const UNPLAYABLE: &str = "Cannot play this clip. Check the file and its video codec.";
 type Preview = (String, Option<ColorImage>, f64);
 pub struct Library {
     pub root: PathBuf,
@@ -395,9 +396,9 @@ impl Library {
         } else {
             vec![]
         };
-        self.player = player::Player::open(self.owner, path);
+        self.player = player::Player::open(path);
         if self.player.is_none() {
-            self.error = "Cannot play this clip. Check the file and its video codec.".into();
+            self.error = UNPLAYABLE.into();
         }
     }
     pub(super) fn choose(&mut self, ctx: &Context, rec: &mut recorder::Recorder) {

@@ -79,3 +79,118 @@ pub fn gear(p: &Painter, c: Pos2, color: Color32) {
         stroke,
     ));
 }
+
+/// One symbol which folds between a play triangle (0) and pause bars (1).
+#[cfg(windows)]
+pub fn play_pause(p: &Painter, c: Pos2, t: f32, color: Color32) {
+    // Each half is a quad. The triangle's halves meet on its centre line.
+    let halves = [
+        (
+            [(-6., -9.5), (1.5, -4.75), (1.5, 4.75), (-6., 9.5)],
+            [(-7., -9.), (-2.2, -9.), (-2.2, 9.), (-7., 9.)],
+        ),
+        (
+            [(1.4, -4.81), (9., 0.), (9., 0.), (1.4, 4.81)],
+            [(2.2, -9.), (7., -9.), (7., 9.), (2.2, 9.)],
+        ),
+    ];
+    for (play, pause) in halves {
+        let points = (0..4)
+            .map(|i| {
+                let (a, b) = (play[i], pause[i]);
+                c + vec2(lerp(a.0..=b.0, t), lerp(a.1..=b.1, t))
+            })
+            .collect::<Vec<_>>();
+        p.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    }
+}
+
+/// A step to the neighbouring frame.
+#[cfg(windows)]
+pub fn frame(p: &Painter, c: Pos2, forward: bool, color: Color32) {
+    let s = if forward { 1. } else { -1. };
+    let stroke = Stroke::new(1.9_f32, color);
+    p.line_segment([c + vec2(-5. * s, -6.5), c + vec2(-5. * s, 6.5)], stroke);
+    let at = |x: f32, y: f32| c + vec2(x * s, y);
+    let mut points = vec![at(-1., -6.5), at(7., 0.), at(-1., 6.5)];
+    if !forward {
+        points.reverse();
+    }
+    p.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+/// Five seconds along an open circular arrow.
+#[cfg(windows)]
+pub fn skip(p: &Painter, c: Pos2, forward: bool, color: Color32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let s = if forward { 1. } else { -1. };
+    let stroke = Stroke::new(1.7_f32, color);
+    let at = |angle: f32, r: f32| c + vec2(angle.cos() * r * s, angle.sin() * r);
+    p.line(
+        (0..=28)
+            .map(|i| at(-FRAC_PI_2 + 0.62 + i as f32 / 28. * (TAU - 0.62), 10.5))
+            .collect(),
+        stroke,
+    );
+    let tip = c + vec2(5.5 * s, -10.5);
+    let mut points = vec![tip, c + vec2(-0.5 * s, -14.4), c + vec2(-0.5 * s, -6.6)];
+    if forward {
+        points.reverse();
+    }
+    p.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    p.text(
+        c + vec2(0., 0.5),
+        Align2::CENTER_CENTER,
+        "5",
+        FontId::proportional(12.),
+        color,
+    );
+}
+
+#[cfg(windows)]
+pub fn speaker(p: &Painter, c: Pos2, muted: bool, color: Color32) {
+    let stroke = Stroke::new(1.7_f32, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    p.add(Shape::convex_polygon(
+        vec![at(-9., -3.2), at(-5., -3.2), at(-5., 3.2), at(-9., 3.2)],
+        color,
+        Stroke::NONE,
+    ));
+    p.add(Shape::convex_polygon(
+        vec![at(-5.2, -3.2), at(0., -7.6), at(0., 7.6), at(-5.2, 3.2)],
+        color,
+        Stroke::NONE,
+    ));
+    if muted {
+        p.line_segment([at(3.8, -3.6), at(10.6, 3.6)], stroke);
+        p.line_segment([at(10.6, -3.6), at(3.8, 3.6)], stroke);
+    } else {
+        for r in [4.6, 8.8] {
+            p.line(
+                (0..=10)
+                    .map(|i| at(1., 0.) + Vec2::angled((i as f32 / 10. - 0.5) * 1.75) * r)
+                    .collect(),
+                stroke,
+            );
+        }
+    }
+}
+
+/// Corner brackets, pointing outwards to expand and inwards to return.
+#[cfg(windows)]
+pub fn expand(p: &Painter, c: Pos2, full: bool, color: Color32) {
+    let stroke = Stroke::new(1.8_f32, color);
+    let (corner, arm) = if full { (2.8, 8.4) } else { (8., 2.6) };
+    for x in [-1., 1.] {
+        for y in [-1., 1.] {
+            p.line(
+                vec![
+                    c + vec2(x * arm, y * corner),
+                    c + vec2(x * corner, y * corner),
+                    c + vec2(x * corner, y * arm),
+                ],
+                stroke,
+            );
+        }
+    }
+}
