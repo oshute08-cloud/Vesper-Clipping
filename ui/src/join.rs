@@ -1,0 +1,153 @@
+//! Join only the uninterrupted sequence containing the opened part.
+use super::*;
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+fn part(path: &Path) -> Option<(&str, u32, u32)> {
+    let name = path.file_name()?.to_str()?;
+    if !recorder::valid_clip(name) {
+        return None;
+    }
+    let mut fields = name
+        .strip_prefix("Recording-")?
+        .strip_suffix(".mp4")?
+        .split('-');
+    let (session, first, last) = (
+        fields.next()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    );
+    (first <= last).then_some((session, first, last))
+}
+
+pub type Parts = Vec<(String, u64)>;
+pub fn sequence<'a>(path: &Path, clips: impl Iterator<Item = (&'a Path, u64)>) -> Parts {
+    let Some((id, _, _)) = part(path) else {
+        return vec![];
+    };
+    let mut list: Vec<_> = clips
+        .filter_map(|(p, size)| {
+            if p.parent() != path.parent() {
+                return None;
+            }
+            let (session, a, b) = part(p)?;
+            (session == id).then_some((a, b, p, size))
+        })
+        .collect();
+    list.sort_unstable_by_key(|v| v.0);
+    let Some(index) = list.iter().position(|v| v.2 == path) else {
+        return vec![];
+    };
+    if list.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return vec![];
+    }
+    let mut left = index;
+    let mut right = index;
+    while left > 0 && list[left - 1].1.checked_add(1) == Some(list[left].0) {
+        left -= 1;
+    }
+    while right + 1 < list.len() && list[right].1.checked_add(1) == Some(list[right + 1].0) {
+        right += 1;
+    }
+    list[left..=right]
+        .iter()
+        .map(|(_, _, p, size)| (p.file_name().unwrap().to_string_lossy().into_owned(), *size))
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct Job(Arc<Mutex<Progress>>);
+struct Progress {
+    message: String,
+    done: bool,
+    cancelled: bool,
+    control: Option<std::process::ChildStdin>,
+}
+impl Job {
+    pub fn status(&self) -> (String, bool) {
+        let state = self.0.lock().unwrap();
+        (state.message.clone(), state.done)
+    }
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        if !state.done {
+            state.cancelled = true;
+            state.message = "Cancelling join…".into();
+            state.control = None;
+        }
+    }
+    pub fn start(ctx: &Context, dir: PathBuf, parts: Parts) -> Self {
+        let job = Self(Arc::new(Mutex::new(Progress {
+            message: format!("Preparing {} recording parts…", parts.len()),
+            done: false,
+            cancelled: false,
+            control: None,
+        })));
+        let state = job.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let run = || -> io::Result<i32> {
+                let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                    .join(r"Python\pythoncore-3.12-64\python.exe");
+                let mut input = serde_json::to_vec(&parts)?;
+                input.push(b'\n');
+                let mut child = Command::new(python)
+                    .creation_flags(
+                        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+                            | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
+                    )
+                    .current_dir(recorder::root())
+                    .args(["-B", "lab/join_parts.py"])
+                    .arg(dir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                // EOF after the request cancels the worker, including on UI exit.
+                {
+                    let mut control = child.stdin.take().unwrap();
+                    let sent = control.write_all(&input).is_ok();
+                    let mut progress = state.0.lock().unwrap();
+                    if sent && !progress.cancelled {
+                        progress.control = Some(control);
+                    }
+                }
+                for line in BufReader::new(child.stdout.take().unwrap())
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let mut progress = state.0.lock().unwrap();
+                    if !progress.cancelled {
+                        progress.message = line;
+                    }
+                    drop(progress);
+                    ctx.request_repaint();
+                }
+                let result = child.wait()?;
+                Ok(result.code().unwrap_or(-1))
+            };
+            let message = match run() {
+                Ok(0) => "Joined recording saved · Original parts kept",
+                Ok(2) => "This joined recording already exists",
+                Ok(3) => "Not enough free space to join the recording",
+                Ok(4) => "Could not read or write recording files",
+                Ok(6) => "Join cancelled · Original parts kept",
+                Ok(5) => "Join failed · Check part continuity and audio tracks",
+                _ => "Join unavailable · Check the folder and media tools",
+            };
+            {
+                let mut progress = state.0.lock().unwrap();
+                progress.message = message.into();
+                progress.done = true;
+                progress.control = None;
+            }
+            ctx.request_repaint();
+        });
+        job
+    }
+}

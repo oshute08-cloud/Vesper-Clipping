@@ -96,7 +96,11 @@ impl Clip {
         let modified = metadata.modified().ok()?;
         let bytes = metadata.len();
         let name = path.file_name()?.to_string_lossy();
-        let title = if name.starts_with("Recording-") && recorder::valid_clip(&name) {
+        let title = if name.starts_with("Joined-")
+            && recorder::valid_clip(&name.replacen("Joined-", "Recording-", 1))
+        {
+            format!("Joined recording   {}", date(modified))
+        } else if name.starts_with("Recording-") && recorder::valid_clip(&name) {
             format!("Recording   {}", date(modified))
         } else if recorder::valid_clip(&name) {
             format!("Replay   {}", date(modified))
@@ -167,6 +171,8 @@ pub struct Library {
     loading: Option<Receiver<io::Result<Vec<Clip>>>>,
     recovery: Option<Receiver<Option<(usize, usize)>>>,
     recovery_status: String,
+    joining: Option<join::Job>,
+    parts: join::Parts,
     last: Option<Instant>,
     pub latest: Option<PathBuf>,
 }
@@ -247,6 +253,8 @@ impl Library {
             loading: None,
             recovery: None,
             recovery_status: String::new(),
+            joining: None,
+            parts: vec![],
             last: None,
             latest: None,
         }
@@ -320,6 +328,14 @@ impl Library {
         });
     }
     fn tick(&mut self, ctx: &Context) {
+        if let Some(job) = &self.joining {
+            let (status, done) = job.status();
+            self.recovery_status = status;
+            if done {
+                self.joining = None;
+                self.refresh(ctx);
+            }
+        }
         if let Some(rx) = &self.recovery
             && let Ok(result) = rx.try_recv()
         {
@@ -371,14 +387,22 @@ impl Library {
     }
     pub fn open(&mut self, path: PathBuf) {
         self.error.clear();
+        self.parts = if path.parent() == Some(&self.root) {
+            join::sequence(
+                &path,
+                self.clips.iter().map(|c| (c.path.as_path(), c.bytes)),
+            )
+        } else {
+            vec![]
+        };
         self.player = player::Player::open(self.owner, path);
         if self.player.is_none() {
             self.error = "Cannot play this clip. Check the file and its video codec.".into();
         }
     }
     pub(super) fn choose(&mut self, ctx: &Context, rec: &mut recorder::Recorder) {
-        if self.recovery.is_some() {
-            self.error = "Wait for recovery to finish before changing folders.".into();
+        if self.recovery.is_some() || self.joining.is_some() {
+            self.error = "Wait for the Library job to finish before changing folders.".into();
             return;
         }
         if rec.active {
@@ -400,7 +424,7 @@ impl Library {
             Err(()) => self.error = "Could not open the folder picker.".into(),
         }
     }
-    pub fn watch(&mut self, ui: &mut Ui, blocked: bool) {
+    pub fn watch(&mut self, ui: &mut Ui, blocked: bool, capturing: bool) {
         if let Some(movie) = &mut self.player {
             let title = self
                 .clips
@@ -410,6 +434,34 @@ impl Library {
                 .unwrap_or_else(|| "Saved replay".into());
             if movie.show(ui, &title, blocked) {
                 self.player = None;
+            } else if !blocked && !movie.fullscreen && !self.parts.is_empty() {
+                let (dx, _) = extra(ui);
+                let n = self.parts.len();
+                if capturing || self.recovery.is_some() || self.joining.is_some() || n < 2 {
+                    let reason = if capturing {
+                        "Stop capture to join parts"
+                    } else if self.recovery.is_some() || self.joining.is_some() {
+                        "Library busy"
+                    } else {
+                        "No adjacent parts"
+                    };
+                    right(ui, 1020. + dx, 117., reason, 17., MUTED);
+                } else if button(
+                    ui,
+                    rect(776. + dx, 96., 244., 43.),
+                    format!("Join {n} parts"),
+                    false,
+                ) {
+                    self.player = None;
+                    self.error.clear();
+                    self.joining = Some(join::Job::start(
+                        ui.ctx(),
+                        self.root.clone(),
+                        std::mem::take(&mut self.parts),
+                    ));
+                    self.scroll = 0.;
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -556,7 +608,11 @@ impl Library {
         if button(ui, rect(783., 96., 177., 43.), "Choose folder", false) {
             self.choose(ui.ctx(), rec)
         }
-        if !self.earlier
+        if let Some(job) = &self.joining {
+            if button(ui, rect(1124., 96., 244., 43.), "Cancel join", false) {
+                job.cancel();
+            }
+        } else if !self.earlier
             && button(
                 ui,
                 rect(1124., 96., 244., 43.),

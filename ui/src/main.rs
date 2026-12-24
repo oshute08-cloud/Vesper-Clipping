@@ -10,6 +10,8 @@ mod hotkey;
 #[cfg(test)]
 mod hover_tests;
 mod icons;
+#[cfg(windows)]
+mod join;
 #[cfg(test)]
 mod keyboard_tests;
 #[cfg(windows)]
@@ -1041,7 +1043,11 @@ impl App {
         if let Some(lib) = &mut self.shelf
             && lib.player.is_some()
         {
-            lib.watch(ui, self.confirm_stop || self.recorder.controls);
+            lib.watch(
+                ui,
+                self.confirm_stop || self.recorder.controls,
+                self.recorder.active,
+            );
             return;
         }
         let mut grid = widgets::section(ui, 1);
