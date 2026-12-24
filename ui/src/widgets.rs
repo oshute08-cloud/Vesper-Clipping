@@ -24,13 +24,43 @@ impl Default for Card {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Page {
     cards: [Card; 5],
+}
+/// One backdrop shared by every tab.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Background {
     palette: u8,
     picture: Option<PathBuf>,
     dim: u8,
 }
+impl Background {
+    fn valid(&self) -> bool {
+        (self.palette as usize) < PAPERS.len() && self.dim < 4
+    }
+    /// Earlier layouts stored a background per tab. Keep the first one the
+    /// user changed, starting from Home.
+    fn from_tabs(tabs: Vec<Self>) -> Option<Self> {
+        tabs.into_iter()
+            .find(|b| b.valid() && *b != Self::default())
+    }
+    #[cfg(windows)]
+    fn load() -> Self {
+        let dir = library::settings();
+        let file = dir.join("background.json");
+        if let Some(saved) = library::read::<Self>(&file).filter(Self::valid) {
+            return saved;
+        }
+        let Some(old) = library::read(&dir.join("workspace.json")).and_then(Self::from_tabs) else {
+            return Self::default();
+        };
+        // Saving a layout drops the old fields, so keep the choice now.
+        let _ = library::store(&file, &old);
+        old
+    }
+}
 #[derive(Default)]
 pub struct Workspace {
     pages: [Page; 5],
+    background: Background,
     draft: Option<Page>,
     selected: usize,
     message: String,
@@ -166,19 +196,20 @@ impl Workspace {
     pub fn load() -> Self {
         let mut state = Self::default();
         #[cfg(windows)]
+        {
+            state.background = Background::load();
+        }
+        #[cfg(windows)]
         if let Some(pages) = library::read::<[Page; 5]>(&library::settings().join("workspace.json"))
         {
             for (dst, src) in state.pages.iter_mut().zip(pages) {
-                if (src.palette as usize) < PAPERS.len()
-                    && src.dim < 4
-                    && src.cards.iter().all(|c| {
-                        c.frost < 3
-                            && (c.tint as usize) < TINTS.len()
-                            && (55..=150).contains(&c.scale)
-                            && c.anchor
-                                .is_none_or(|a| a.iter().all(|v| (0.0..=1.0).contains(v)))
-                    })
-                {
+                if src.cards.iter().all(|c| {
+                    c.frost < 3
+                        && (c.tint as usize) < TINTS.len()
+                        && (55..=150).contains(&c.scale)
+                        && c.anchor
+                            .is_none_or(|a| a.iter().all(|v| (0.0..=1.0).contains(v)))
+                }) {
                     *dst = src;
                 }
             }
@@ -190,12 +221,9 @@ impl Workspace {
         let mut state = Self::default();
         if let Ok(name) = std::env::var("VESPER_REVIEW_PAPER") {
             if let Some(i) = PAPERS.iter().position(|p| *p == name) {
-                state.pages.iter_mut().for_each(|p| p.palette = i as u8);
+                state.background.palette = i as u8;
             } else {
-                state
-                    .pages
-                    .iter_mut()
-                    .for_each(|p| p.picture = Some(name.clone().into()));
+                state.background.picture = Some(name.into());
             }
         }
         // One finish per page: Clear Capture, Smoked Studio, Jade Live.
@@ -218,9 +246,73 @@ impl Workspace {
         self.draft = Some(self.pages[tab].clone());
         self.message.clear();
     }
-    pub fn paper(&self, ui: &Ui, tab: usize) {
-        let page = self.draft.as_ref().unwrap_or(&self.pages[tab]);
-        glass::background(ui, page.palette, page.picture.as_deref(), page.dim);
+    pub fn paper(&self, ui: &Ui) {
+        let b = &self.background;
+        glass::background(ui, b.palette, b.picture.as_deref(), b.dim);
+    }
+    /// The Settings row for the shared background. Choices apply at once.
+    /// Returns a message if the picker or the save fails.
+    pub fn background_row(
+        &mut self,
+        ui: &mut Ui,
+        y: f32,
+        owner: usize,
+        save: bool,
+    ) -> Option<&'static str> {
+        let mut next = self.background.clone();
+        let mut error = None;
+        for (i, name) in PAPERS.iter().enumerate() {
+            let lit = next.picture.is_none() && next.palette as usize == i;
+            if button(ui, rect(211. + i as f32 * 128., y, 120., 40.), *name, lit) {
+                next.palette = i as u8;
+                next.picture = None;
+            }
+        }
+        if button(
+            ui,
+            rect(723., y, 150., 40.),
+            "Picture…",
+            next.picture.is_some(),
+        ) {
+            #[cfg(windows)]
+            match player::pick(owner, 2) {
+                Ok(Some(path)) => next.picture = Some(path),
+                Err(()) => error = Some("Picture picker unavailable"),
+                _ => {}
+            }
+        }
+        if button(
+            ui,
+            rect(881., y, 150., 40.),
+            format!("Dim   {}%    ›", [38, 50, 64, 78][next.dim as usize]),
+            false,
+        ) {
+            next.dim = (next.dim + 1) % 4;
+        }
+        if next != self.background {
+            self.background = next;
+            #[cfg(windows)]
+            if save
+                && library::store(
+                    &library::settings().join("background.json"),
+                    &self.background,
+                )
+                .is_err()
+            {
+                error = Some("Background applies to this session only");
+            }
+            ui.ctx().request_repaint();
+        }
+        #[cfg(not(windows))]
+        let _ = (owner, save);
+        error
+    }
+    pub fn picture_hint(&self, ctx: &Context) -> &'static str {
+        if self.background.picture.is_some() {
+            glass::picture_status(ctx)
+        } else {
+            ""
+        }
     }
     pub fn prepare(&self, ui: &Ui, tab: usize, enabled: bool) {
         let (dx, dy) = extra(ui);
@@ -242,7 +334,7 @@ impl Workspace {
             }
         });
     }
-    pub fn editor(&mut self, ui: &mut Ui, tab: usize, owner: usize) {
+    pub fn editor(&mut self, ui: &mut Ui, tab: usize) {
         let (dx, dy) = extra(ui);
         let regions = regions(tab, dx, dy);
         let canvas = area(dx, dy);
@@ -312,7 +404,7 @@ impl Workspace {
             );
         }
         let x = 1000. + dx;
-        panel(ui, rect(x - 24., 163., 400., 613. + dy));
+        panel(ui, rect(x - 24., 163., 400., 362.));
         text(ui, x, 199., "Widget", 22., WHITE);
         let i = self.selected;
         if button(
@@ -373,49 +465,19 @@ impl Workspace {
         ) {
             c.frost = (c.frost + 1) % 3;
         }
-        text(ui, x, 479., "Tab background", 22., WHITE);
-        if button(
+        text(
             ui,
-            rect(x, 506., 352., 42.),
-            if page.picture.is_some() {
-                "Picture    ›".into()
-            } else {
-                format!("{}    ›", PAPERS[page.palette as usize])
-            },
-            false,
-        ) {
-            if page.picture.take().is_none() {
-                page.palette = (page.palette + 1) % 4;
-            }
-            self.message.clear();
-        }
-        #[cfg(windows)]
-        if button(ui, rect(x, 561., 352., 42.), "Choose picture…", false) {
-            match player::pick(owner, 2) {
-                Ok(Some(path)) => {
-                    page.picture = Some(path);
-                    self.message.clear();
-                }
-                Err(()) => self.message = "Picture picker unavailable".into(),
-                _ => {}
-            }
-        }
-        if button(
-            ui,
-            rect(x, 616., 352., 42.),
-            format!("Dim   {}%    ›", [38, 50, 64, 78][page.dim as usize]),
-            false,
-        ) {
-            page.dim = (page.dim + 1) % 4;
-        }
-        text(ui, x, 700., "PNG or JPEG · Stored on this PC", 17., MUTED);
-        text(ui, x, 733., "Backgrounds stay out of clips.", 17., MUTED);
+            x,
+            465.,
+            "The background is shared by every tab.",
+            17.,
+            MUTED,
+        );
+        text(ui, x, 489., "Change it in Settings.", 17., MUTED);
         let error = if conflict(&page.cards, &regions, canvas) {
             "Separate overlapping widgets before saving."
         } else if page.cards[..regions.len()].iter().all(|c| c.hidden) {
             "Show at least one widget."
-        } else if page.picture.is_some() {
-            glass::picture_status(ui.ctx())
         } else {
             ""
         };
@@ -449,5 +511,27 @@ impl Workspace {
             self.pages = pages;
             self.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tab_backgrounds_become_one_and_layouts_survive() {
+        let old = r#"[{"cards":[C,C,C,C,C],"palette":0,"picture":null,"dim":0},
+            {"cards":[C,C,C,C,C],"palette":9,"picture":null,"dim":0},
+            {"cards":[C,C,C,C,C],"palette":2,"picture":null,"dim":1},
+            {"cards":[C,C,C,C,C],"palette":1,"picture":null,"dim":0},
+            {"cards":[C,C,C,C,C],"palette":0,"picture":null,"dim":0}]"#
+            .replace(
+                'C',
+                r#"{"anchor":null,"scale":80,"hidden":false,"tint":1,"frost":2}"#,
+            );
+        let found = Background::from_tabs(serde_json::from_str(&old).unwrap()).unwrap();
+        assert!(found.palette == 2 && found.dim == 1);
+        let pages: [Page; 5] = serde_json::from_str(&old).unwrap();
+        assert!(pages[4].cards[4].scale == 80 && pages[4].cards[4].frost == 2);
+        assert!(Background::from_tabs(vec![Background::default(); 5]).is_none());
     }
 }

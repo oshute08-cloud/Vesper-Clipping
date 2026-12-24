@@ -1572,7 +1572,7 @@ impl App {
             ui,
             62.,
             186.,
-            "Clip shortcut and UI scale are saved on this PC. Device controls are simulated.",
+            "Shortcut, scale, glass and background are saved on this PC. Device controls are simulated.",
             20.,
             MUTED,
         );
@@ -1716,7 +1716,7 @@ impl App {
             );
             text(ui, x + 118., y, *action, 18., MUTED);
         }
-        text(ui, 63., 610. + dy, "Liquid Glass", 19., WHITE);
+        text(ui, 63., 602. + dy, "Liquid Glass", 19., WHITE);
         use optics::Quality;
         for (i, (mode, name)) in [
             (Quality::Adaptive, "Adaptive"),
@@ -1728,7 +1728,7 @@ impl App {
         {
             if button(
                 ui,
-                rect(211. + i as f32 * 128., 588. + dy, 120., 44.),
+                rect(211. + i as f32 * 128., 582. + dy, 120., 40.),
                 name,
                 self.glass_quality == mode,
             ) {
@@ -1752,13 +1752,37 @@ impl App {
             Quality::Full => format!("{engine} while the window is visible"),
             Quality::Light => "Simplified reflections and reduced motion".into(),
         };
-        text(ui, 617., 610. + dy, hint, 17., MUTED);
-        if button(ui, rect(63., 679. + dy, 220., 49.), "Return", true) {
+        text(ui, 617., 602. + dy, hint, 17., MUTED);
+        text(ui, 63., 654. + dy, "Background", 19., WHITE);
+        #[cfg(windows)]
+        let (owner, save) = self
+            .shelf
+            .as_ref()
+            .map_or((0, false), |lib| (lib.owner, true));
+        #[cfg(not(windows))]
+        let (owner, save) = (0, false);
+        if let Some(error) = self.workspace.background_row(ui, 634. + dy, owner, save) {
+            self.notice = error.into();
+        }
+        let status = self.workspace.picture_hint(ui.ctx());
+        text(
+            ui,
+            307.,
+            716. + dy,
+            if status.is_empty() {
+                "Used on every tab. Pictures can be PNG or JPEG and stay out of clips."
+            } else {
+                status
+            },
+            17.,
+            if status.is_empty() { MUTED } else { WHITE },
+        );
+        if button(ui, rect(63., 691. + dy, 220., 49.), "Return", true) {
             self.settings = false;
         }
         if button(
             ui,
-            rect(1080. + dx, 679. + dy, 248., 49.),
+            rect(1080. + dx, 691. + dy, 248., 49.),
             if self.window_active() {
                 "Stop capture and quit"
             } else if self.recording {
@@ -2195,7 +2219,7 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_gray(8)))
             .show(ctx, |ui| {
-                self.workspace.paper(ui, self.tab);
+                self.workspace.paper(ui);
                 let screen = ctx.input(chrome::content);
                 let (size, scale) = density::canvas(screen.size(), self.ui_scale.factor(ctx));
                 let offset = screen.center().to_vec2() - 0.5 * size * scale;
@@ -2272,11 +2296,7 @@ impl App {
                     if let Some(d) = self.draft {
                         self.editor(ui, d);
                     } else if self.workspace.editing() {
-                        #[cfg(windows)]
-                        let owner = self.shelf.as_ref().map_or(0, |lib| lib.owner);
-                        #[cfg(not(windows))]
-                        let owner = 0;
-                        self.workspace.editor(ui, self.tab, owner);
+                        self.workspace.editor(ui, self.tab);
                     } else if self.settings {
                         self.preferences(ui)
                     } else {
