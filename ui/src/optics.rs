@@ -18,12 +18,27 @@ pub enum Quality {
 pub struct Program {
     handle: glow::Program,
     vao: glow::VertexArray,
-    params: [Option<glow::UniformLocation>; 5],
+    params: [Option<glow::UniformLocation>; 7],
 }
 #[derive(Clone, Copy, Default)]
 pub struct Frame {
     pub program: Option<Program>,
     pub light: bool,
+}
+/// Optical settings for one surface, in design points and display colour.
+#[derive(Clone, Copy)]
+pub struct Material {
+    pub radius: f32,
+    /// Slab depth relative to the corner radius. Controls how far edges bend.
+    pub depth: f32,
+    pub dim: f32,
+    pub diffusion: f32,
+    /// Share of the undiffused backdrop visible through the centre.
+    pub clarity: f32,
+    pub rim: f32,
+    pub recessed: bool,
+    pub coat: [f32; 4],
+    pub tint: [f32; 4],
 }
 impl Frame {
     pub fn begin(ctx: &Context, program: Option<Program>, quality: Quality) {
@@ -76,7 +91,16 @@ impl Program {
                     return Err(gl.get_program_info_log(handle));
                 }
                 let loc = |name| gl.get_uniform_location(handle, name);
-                let params = ["viewportPx", "wallpaper", "material", "light", "fade"].map(loc);
+                let params = [
+                    "viewportPx",
+                    "wallpaper",
+                    "material",
+                    "light",
+                    "fade",
+                    "coat",
+                    "tint",
+                ]
+                .map(loc);
                 gl.use_program(Some(handle));
                 gl.uniform_1_i32(loc("paper").as_ref(), 0);
                 gl.uniform_1_i32(loc("haze").as_ref(), 1);
@@ -100,15 +124,7 @@ impl Program {
             gl.delete_program(self.handle);
         }
     }
-    pub fn paint(
-        self,
-        ui: &Ui,
-        r: Rect,
-        textures: [TextureId; 2],
-        uv: Rect,
-        material: [f32; 4],
-        strength: f32,
-    ) {
+    pub fn paint(self, ui: &Ui, r: Rect, textures: [TextureId; 2], uv: Rect, material: Material) {
         let screen = ui.ctx().screen_rect();
         let pointer = if ui.style().animation_time > 0. {
             ui.ctx().pointer_hover_pos()
@@ -133,8 +149,6 @@ impl Program {
             let mouse = pointer.map_or(vec2(-1e5, -1e5), |p| {
                 (p - info.viewport.min) * info.pixels_per_point
             });
-            let mut settings = material;
-            settings[0] *= scale;
             let values = [
                 [
                     info.viewport.left() * info.pixels_per_point,
@@ -143,9 +157,21 @@ impl Program {
                     pixels.y,
                 ],
                 [origin.x, origin.y, step.x, step.y],
-                settings,
-                [mouse.x, mouse.y, 165. * scale, strength],
-                [opacity, 0., 0., 0.],
+                [
+                    material.radius * scale,
+                    material.depth,
+                    material.dim,
+                    material.diffusion,
+                ],
+                [mouse.x, mouse.y, 165. * scale, material.rim],
+                [
+                    opacity,
+                    scale,
+                    material.clarity,
+                    u8::from(material.recessed) as f32,
+                ],
+                material.coat,
+                material.tint,
             ];
             let gl = painter.gl();
             unsafe {

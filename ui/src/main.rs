@@ -398,8 +398,17 @@ impl App {
             live_scene: live::Scene::default(),
             motion: motion::Motion::default(),
             glass_program: None,
-            glass_quality: optics::Quality::default(),
-            workspace: widgets::Workspace::default(),
+            // A hidden review window never has focus. Adaptive would render Light.
+            glass_quality: match std::env::var("VESPER_REVIEW_GLASS").as_deref() {
+                _ if review.is_none() => optics::Quality::default(),
+                Ok("Light") => optics::Quality::Light,
+                _ => optics::Quality::Full,
+            },
+            workspace: if review.is_some() {
+                widgets::Workspace::review()
+            } else {
+                widgets::Workspace::default()
+            },
             density: density::Density::default(),
             ui_scale,
             tab: 0,
@@ -1980,7 +1989,7 @@ impl App {
                     _ => {}
                 }
             }
-        } else {
+        } else if ctx.cumulative_pass_nr() > 2 && glass::picture_status(ctx) != glass::LOADING {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             self.pending = true;
         }

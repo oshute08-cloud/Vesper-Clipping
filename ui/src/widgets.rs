@@ -185,6 +185,27 @@ impl Workspace {
         }
         state
     }
+    /// Review renders can select a built-in background without saved settings.
+    pub fn review() -> Self {
+        let mut state = Self::default();
+        if let Ok(name) = std::env::var("VESPER_REVIEW_PAPER") {
+            if let Some(i) = PAPERS.iter().position(|p| *p == name) {
+                state.pages.iter_mut().for_each(|p| p.palette = i as u8);
+            } else {
+                state
+                    .pages
+                    .iter_mut()
+                    .for_each(|p| p.picture = Some(name.clone().into()));
+            }
+        }
+        // One finish per page: Clear Capture, Smoked Studio, Jade Live.
+        if std::env::var_os("VESPER_REVIEW_FINISHES").is_some() {
+            state.pages[2].cards.iter_mut().for_each(|c| c.frost = 0);
+            state.pages[3].cards.iter_mut().for_each(|c| c.frost = 2);
+            state.pages[4].cards.iter_mut().for_each(|c| c.tint = 2);
+        }
+        state
+    }
     pub fn editing(&self) -> bool {
         self.draft.is_some()
     }

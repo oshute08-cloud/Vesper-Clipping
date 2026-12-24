@@ -19,6 +19,8 @@ fn field(ctx: &Context, name: &'static str, sample: impl Fn(f32, f32) -> Color32
     }
     let n = if matches!(name, "graphite" | "orchid" | "glacier" | "ember") {
         1024
+    } else if name.ends_with("-haze") {
+        512
     } else {
         128
     };
@@ -128,6 +130,7 @@ pub fn scene_picture(ctx: &Context, path: &std::path::Path) -> Result<TextureHan
     }
 }
 
+pub const LOADING: &str = "Loading picture…";
 pub fn picture_status(ctx: &Context) -> &'static str {
     ctx.data(|d| d.get_temp::<&'static str>(Id::new("picture-status")))
         .unwrap_or("")
@@ -143,6 +146,8 @@ fn ribbons(ctx: &Context, palette: u8, diffuse: bool) -> TextureId {
         }[palette as usize],
         |x, y| {
             let ridge = |d: f32, w: f32| 1. / (1. + (d / w).powi(2));
+            // Break up 8-bit contours in the long dark gradients.
+            let noise = ((x * 1291.7 + y * 7873.3).sin() * 43758.547).rem_euclid(1.);
             let a = y - 0.075 - 0.57 * (x - 0.73).powi(2) + 0.076 * (6.4 * x).sin();
             let b = x - 1.04 + 0.53 * y - 0.19 * y * y;
             let c = y - 1.06 + 0.67 * x - 0.14 * (5. * x).sin();
@@ -163,7 +168,7 @@ fn ribbons(ctx: &Context, palette: u8, diffuse: bool) -> TextureId {
                 _ => ([85., 85., 86.], [191., 192., 193.]),
             };
             let [r, g, b] =
-                std::array::from_fn(|i| (11. + base[i] * bloom + accent[i] * silk) as u8);
+                std::array::from_fn(|i| (11. + base[i] * bloom + accent[i] * silk + noise) as u8);
             Color32::from_rgb(r, g, b)
         },
     )
@@ -183,7 +188,7 @@ pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8)
         )
     } else {
         status = match custom {
-            Some(Picture::Loading) => "Loading picture…",
+            Some(Picture::Loading) => LOADING,
             Some(Picture::Failed) => "Cannot open picture. Choose a smaller PNG or JPEG.",
             _ => "",
         };
@@ -391,6 +396,53 @@ fn refract(ui: &Ui, r: Rect, radius: f32, power: f32, frost: u8) {
     ui.painter().add(rim);
 }
 
+fn backing(kind: Surface) -> Color32 {
+    match kind {
+        Surface::Panel | Surface::Bar => Color32::from_rgba_unmultiplied(24, 24, 25, 170),
+        Surface::Well => Color32::from_rgba_unmultiplied(11, 11, 12, 225),
+        Surface::Control(a) => Color32::from_white_alpha((20. + 26. * a) as u8),
+        Surface::Lens => Color32::from_white_alpha(46),
+        Surface::Pearl => Color32::from_gray(232),
+    }
+}
+
+/// Body density carries legibility. The shader thins it towards the rim, where
+/// refraction is strongest and no text is placed.
+fn optical(
+    kind: Surface,
+    radius: u8,
+    dim: u8,
+    tint: Color32,
+    frost: u8,
+) -> crate::optics::Material {
+    let gray = |v: f32, a: f32| [v, v, v * 1.02, a];
+    let (depth, rim, coat) = match kind {
+        Surface::Panel => (2.1, 0.80, gray(0.085, [0.30, 0.52, 0.74][frost as usize])),
+        Surface::Bar => (1.35, 0.85, gray(0.10, 0.42)),
+        Surface::Control(a) => (
+            1.0,
+            0.50 + 0.25 * a,
+            gray(0.235 + 0.17 * a, 0.66 + 0.04 * a),
+        ),
+        Surface::Lens => (1.25, 1.10, gray(0.52, 0.40)),
+        Surface::Well => (0., 0.55, gray(0.05, 0.62)),
+        Surface::Pearl => (0.8, 0.45, gray(0.90, 0.965)),
+    };
+    let tinted = matches!(kind, Surface::Panel | Surface::Well | Surface::Control(_));
+    let [r, g, b, a] = tint.to_srgba_unmultiplied().map(|v| v as f32 / 255.);
+    crate::optics::Material {
+        radius: radius as f32,
+        depth,
+        dim: dim as f32 / 255.,
+        diffusion: [1.05, 0.95, 0.62][frost as usize],
+        clarity: [0.38, 0., 0.][frost as usize],
+        rim,
+        recessed: matches!(kind, Surface::Well),
+        coat,
+        tint: [r, g, b, if tinted { a } else { 0. }],
+    }
+}
+
 pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
     if !ui.is_rect_visible(r) || !r.is_positive() {
         return;
@@ -450,15 +502,37 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         ),
     };
     let panel = matches!(kind, Surface::Panel);
+    let floating = matches!(kind, Surface::Panel | Surface::Bar);
     let frame = crate::optics::Frame::get(ui.ctx());
     if !frame.light && !matches!(kind, Surface::Well) {
         let shadow = epaint::Shadow {
-            offset: [0, if panel { 7 } else { 3 }],
-            blur: if panel { 21 } else { 7 },
+            offset: [0, if floating { 9 } else { 2 }],
+            blur: if floating { 30 } else { 8 },
             spread: 0,
-            color: Color32::from_black_alpha(if panel { 88 } else { 58 }),
+            color: Color32::from_black_alpha(if floating { 92 } else { 44 }),
         };
         ui.painter().add(shadow.as_shape(r, radius));
+    }
+    let radius = radius.min((r.width().min(r.height()) * 0.5) as u8);
+    // Slim tracks and unfocused windows use the simple path below.
+    if radius > 1
+        && !frame.light
+        && r.height() >= 20.
+        && let Some(program) = frame.program
+        && let Some(light) = ui.ctx().data(|d| d.get_temp::<Light>(Id::new("optics")))
+    {
+        // Transitions replay the outgoing page without its GL callbacks. This
+        // backing stands in for the lens there and is covered by it here.
+        ui.painter()
+            .rect_filled(r.shrink(1.), radius.saturating_sub(1), backing(kind));
+        program.paint(
+            ui,
+            r,
+            [light.sharp, light.soft],
+            light.uv,
+            optical(kind, radius, light.dim, tint, frost),
+        );
+        return;
     }
     let power = match kind {
         Surface::Lens => 1.35,
@@ -468,9 +542,7 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         Surface::Well => 0.5,
         Surface::Pearl => 0.,
     };
-    let radius = radius.min((r.width().min(r.height()) * 0.5) as u8);
     let mut classic = false;
-    let mut optical = false;
     // Recessed wells are nearly opaque. Avoid a second backdrop pass there.
     if radius > 1
         && !matches!(kind, Surface::Well | Surface::Pearl)
@@ -494,16 +566,6 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
                 )
                 .with_texture(light.soft, uv),
             );
-        } else if let Some(program) = frame.program {
-            program.paint(
-                ui,
-                r,
-                [light.sharp, light.soft],
-                light.uv,
-                [radius as f32, power, light.dim as f32 / 255., diffusion],
-                strength / 140.,
-            );
-            optical = true;
         } else {
             refract(ui, r, radius as f32, power, frost);
             classic = true;
@@ -530,7 +592,7 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
     }
     if classic {
         edge(ui, r, radius as f32, strength, true);
-    } else if !optical {
+    } else {
         ui.painter().rect_stroke(
             r,
             radius,

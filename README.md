@@ -12,6 +12,8 @@ Each tab has its own background, dimming level and widget layout. Cycle the buil
 
 For a Library clip or an enabled Capture preview, use **Fullscreen**, double-click the picture or press **F**. Esc restores the previous view. Motion follows the Windows animation preference at launch. Glass samples the app background. It does not read the desktop or change the recording layout.
 
+`ui/src/glass.frag` bends the background with Snell refraction through a convex rim and leaves the centre flat for text. Body colour, widget tint and highlights are applied in the same pass. Tune each surface in `optical()` in `ui/src/glass.rs`. Review renders use Full glass because a hidden window never has focus. Set `VESPER_REVIEW_GLASS=Light` to check the simplified path, and `VESPER_REVIEW_PAPER` to Graphite, Glacier, Orchid, Ember or a picture path. `VESPER_REVIEW_FINISHES=1` shows Clear on Capture, Smoked on Studio and Jade on Live.
+
 ## Resume locally
 
 Open C:\Vesper Project as the workspace. The GitHub Desktop clone is Vesper\Vesper-Clipping. Sync main before editing. Keep the downloaded installers and Vesper-Build-Kit outside Git. Read START-HERE.md, Vesper.md and Performance/Experiments.csv in that kit.
