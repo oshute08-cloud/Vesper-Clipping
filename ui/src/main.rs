@@ -670,8 +670,12 @@ impl App {
                 833. + dy,
                 format!(
                     "{}    /    {}",
-                    if self.recorder.paused {
+                    if self.recorder.paused && self.recorder.replay_off {
+                        "File paused · Replay off"
+                    } else if self.recorder.paused {
                         "File paused · Replay on"
+                    } else if self.recorder.recording && self.recorder.replay_off {
+                        "● Recording · Replay off"
                     } else if self.recorder.recording {
                         "● Recording"
                     } else {
@@ -802,7 +806,9 @@ impl App {
                     ui,
                     1346. + dx,
                     128.,
-                    if self.recorder.armed {
+                    if self.recorder.recording && self.recorder.replay_off {
+                        "Off · Recording"
+                    } else if self.recorder.buffering() {
                         "Buffering"
                     } else if self.recorder.active {
                         "Starting"
@@ -835,7 +841,11 @@ impl App {
                     right(ui, 1346. + dx, y, value, 19., WHITE);
                 }
                 let primary = rect(944. + dx, 396. + growth, 404., 57.);
-                if self.recorder.armed {
+                if self.recorder.active && self.recorder.replay_off {
+                    if button(ui, primary, "Start replay", self.recorder.recording) {
+                        self.recorder.set_replay(true);
+                    }
+                } else if self.recorder.armed {
                     if draw_button(
                         ui,
                         primary,

@@ -219,16 +219,18 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
         if end:
             break
         part = header.startswith(b'PART ')
-        match = re.fullmatch(rb'(?:LIVE|PART) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\n', header)
+        match = re.fullmatch(rb'(?:LIVE|PART) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)(?: (\d+))?\n', header)
         if not match:
             raise ValueError('Invalid live replay stream')
-        first, last, size, mark, ready, origin, freq = map(int, match.groups())
+        # Replay can restart during a recording. Clips begin no earlier than that.
+        first, last, size, mark, ready, origin, freq, floor = (int(v or 0) for v in match.groups())
         if part:
             valid = (session and part_end < first <= last and first % fps == 0
                      and last-first < 10*fps)
             part_end = last
         else:
-            valid = previous < last and first == max(0, last+1-history*fps)//fps*fps
+            valid = (previous < last and floor % fps == 0 and floor <= last
+                     and first == max(floor, max(0, last+1-history*fps)//fps*fps))
             previous = last
         if (not valid or last >= 2**31
                 or not 0 < size <= 480000000 or freq <= 0 or not origin <= mark <= ready

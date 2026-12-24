@@ -258,6 +258,7 @@ const STOP_FILE: i32 = 9;
 const PAUSE_FILE: i32 = 10;
 const SPLIT_FILE: i32 = 11;
 const START_FILE: i32 = 12;
+const SWITCH_REPLAY: i32 = 13;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -273,6 +274,7 @@ fn act(state: &mut App, choice: i32) -> Outcome {
         PAUSE_FILE => state.recorder.toggle_pause(),
         SPLIT_FILE => state.recorder.split_file(),
         START_FILE => state.recorder.set_recording(true),
+        SWITCH_REPLAY => state.recorder.set_replay(state.recorder.replay_off),
         STOP_FILE if state.recorder.active => state.recorder.set_recording(false),
         STOP if state.recorder.active => state.recorder.command(true),
         SAVE if state.recorder.active => state.recorder.command(false),
@@ -319,7 +321,7 @@ impl Menu {
         )?;
         menu.separator()?;
         if state.recorder.active {
-            menu.add(SAVE, "&Save window replay", state.recorder.armed)?;
+            menu.add(SAVE, "&Save window replay", state.recorder.buffering())?;
             if state.recorder.recording {
                 menu.add(
                     PAUSE_FILE,
@@ -331,7 +333,25 @@ impl Menu {
                     true,
                 )?;
                 menu.add(SPLIT_FILE, "Split recording", !state.recorder.paused)?;
-                menu.add(STOP_FILE, "Stop &recording · Keep replay", true)?;
+                let off = state.recorder.replay_off;
+                menu.add(
+                    STOP_FILE,
+                    if off {
+                        "Stop &recording · End session"
+                    } else {
+                        "Stop &recording · Keep replay"
+                    },
+                    true,
+                )?;
+                menu.add(
+                    SWITCH_REPLAY,
+                    if off {
+                        "Start replay"
+                    } else {
+                        "Stop replay · Keep recording"
+                    },
+                    true,
+                )?;
             } else if state.recorder.armed {
                 menu.add(
                     START_FILE,

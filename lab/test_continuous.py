@@ -58,6 +58,18 @@ class Continuous(unittest.TestCase):
         self.assertEqual(len(result['clips']), 128)
         self.assertEqual(result['clips'][-1]['frames'], 7240)
 
+    def test_replay_restarted_during_recording(self):
+        def clip(first, floor, slot=9839):
+            stamp = 1000+slot*100
+            return f'LIVE {first} {slot} 10 {stamp} {stamp+1} 1000 12000 {floor}\n'.encode()+b'0123456789'
+        with patch.object(replay, 'mux', self.success):
+            result = self.receive(stream(9840, clip(9600, 9600)))
+            self.assertEqual(result['clips'][0]['frames'], 240)
+            # The older range, or an unaligned start, must not pass as a clip.
+            for bad in (clip(2640, 9600), clip(9600, 0), clip(9601, 9601)):
+                with self.assertRaises(ValueError):
+                    self.receive(stream(9840, bad))
+
     def test_custom_clock_and_history(self):
         for fps, history in [(30,15), (60,120), (144,30), (240,60)]:
             slot = (history+5)*fps+3

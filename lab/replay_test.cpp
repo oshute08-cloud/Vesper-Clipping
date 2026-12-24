@@ -88,6 +88,35 @@ void exercise() {
     rejects([&]{ full.snapshot(); });
 }
 
+// Replay off keeps enough for a recording part, then frees the rest.
+void switchable() {
+    History h(32,1000000,32);
+    auto feed = [&](Slot from, Slot to) {
+        for (Slot i=from; i<to; ++i) {
+            const auto data=packet(i,0);
+            h.append(0,i,data.data(),data.size());
+            h.trim(8,16);
+        }
+    };
+    feed(0,7200);
+    const size_t full=h.allocated();
+    h.retain(11);
+    feed(7200,9600);
+    assert(h.snapshot().first==9600-11*120);
+    assert(h.allocated()<full/3);
+    assert(h.snapshot(8400).first==8400);
+    h.retain(60);
+    feed(9600,9840);
+    // Replay resumed at 9600. Older groups exist only for the recording.
+    const auto clip=h.snapshot(-1,9600);
+    assert(clip.first==9600 && clip.last==9839);
+    Bytes expected;
+    for (Slot i=9600;i<9840;++i) { const auto d=packet(i,0); expected.insert(expected.end(),d.begin(),d.end()); }
+    assert(flatten(clip)==expected);
+    feed(9840,18000);
+    assert(h.snapshot(-1,9600).first==10800);
+}
+
 // Optional input from the original 7200-frame M1 NVENC probe.
 void fixture(const char* folder) {
     std::ifstream stream(std::string(folder)+"/native.h264",std::ios::binary);
@@ -168,6 +197,7 @@ int main(int argc, char** argv) {
     assert(std::string(admission(31,600,30,1))=="accepted");
     assert(std::string(admission(32,600,31,2))=="busy");
     exercise();
+    switchable();
     if (argc==2) fixture(argv[1]);
     std::cout<<"Replay history checks passed\n";
 }

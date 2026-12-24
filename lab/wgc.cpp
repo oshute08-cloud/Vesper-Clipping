@@ -169,7 +169,7 @@ int wmain(int argc, wchar_t** argv) try {
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo);
-    winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer;
+    winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer, replayRequest;
     if (continuous) {
         const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();
         stopRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-stop").c_str()));
@@ -178,8 +178,24 @@ int wmain(int argc, wchar_t** argv) try {
         pauseRequest.attach(CreateEventW(nullptr,TRUE,FALSE,(prefix+L"-pause").c_str()));
         splitRequest.attach(CreateEventW(nullptr,FALSE,FALSE,(prefix+L"-split").c_str()));
         fileTimer.attach(CreateWaitableTimerW(nullptr,FALSE,(prefix+L"-timer").c_str()));
-        if (!stopRequest || !saveRequest || !recordRequest || !pauseRequest || !splitRequest || !fileTimer) winrt::throw_last_error();
-        ResetEvent(recordRequest.get());
+        replayRequest.attach(CreateEventW(nullptr,TRUE,TRUE,(prefix+L"-replay").c_str()));
+        if (!stopRequest || !saveRequest || !recordRequest || !pauseRequest || !splitRequest || !fileTimer || !replayRequest) winrt::throw_last_error();
+        wchar_t begin[8]{};
+        // A recording can start without a replay buffer or a clip shortcut.
+        if (GetEnvironmentVariableW(L"VESPER_START",begin,8)==6 && !wcscmp(begin,L"record")) {
+            wchar_t raw[8]{};
+            const int minutes=GetEnvironmentVariableW(L"VESPER_LIMIT",raw,8) ? _wtoi(raw) : 0;
+            LARGE_INTEGER due{};
+            due.QuadPart=-600000000LL*minutes;
+            if (minutes<0 || minutes>120 ||
+                (minutes && !SetWaitableTimer(fileTimer.get(),&due,0,nullptr,nullptr,FALSE)))
+                throw std::runtime_error("Recording timer unavailable");
+            ResetEvent(replayRequest.get());
+            SetEvent(recordRequest.get());
+        } else {
+            SetEvent(replayRequest.get());
+            ResetEvent(recordRequest.get());
+        }
         const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3]);
         if (preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source))
             conversion->subscribe(preview);
@@ -237,7 +253,7 @@ int wmain(int argc, wchar_t** argv) try {
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0,continuous);
     session.StartCapture();
     const Tick start = now();
-    if (continuous) sink->recording(recordRequest.get(),pauseRequest.get(),splitRequest.get(),fileTimer.get(),start+f,f);
+    if (continuous) sink->recording(recordRequest.get(),pauseRequest.get(),splitRequest.get(),fileTimer.get(),replayRequest.get(),start+f,f);
     Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
@@ -281,6 +297,7 @@ int wmain(int argc, wchar_t** argv) try {
                     announced = true;
                 }
             }
+            if (continuous && !stopping && sink->idle()) { stopping=true; keys->release(); }
             if (stopping && !sink->awaiting()) break;
             if (!stopping) keys->poll(*sink,start+f,f,picker->limit());
             if (result >= WAIT_OBJECT_0+4 && result <= WAIT_OBJECT_0+eventCount) continue;

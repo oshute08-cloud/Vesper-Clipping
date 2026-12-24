@@ -91,9 +91,10 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     reason = ''
     phase = ''
     recording = 'part-off'
+    replay = 'replay-off' if owner and os.environ.get('VESPER_START') == 'record' else 'replay-on'
 
     def event(message):
-        nonlocal latest, saved, reason, phase, recording
+        nonlocal latest, saved, reason, phase, recording, replay
         with lock:
             if not owner:
                 with (folder / 'events').open('a', encoding='ascii') as out:
@@ -109,7 +110,10 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 recording = 'part-failed'
             elif message in ('part-on', 'part-paused'):
                 recording = message
-            elif message in ('recovering', 'failed') and recording in ('part-on', 'part-paused'):
+            elif message in ('replay-on', 'replay-off'):
+                replay = message
+            elif message in ('recovering', 'failed') and (
+                    recording in ('part-on', 'part-paused') or replay == 'replay-off'):
                 recording = 'part-interrupted'
             elif message == 'part-timed' and recording in ('part-on', 'part-paused'):
                 recording = message
@@ -124,14 +128,15 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\npreview {preview_pid}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n'
             status.flush(state)
 
     def listen(child):
         nonlocal interruption
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
-            if msg in ('PART_ON', 'PART_PAUSED', 'PART_TIMED', 'PART_OFF', 'PART_FAILED'):
+            if msg in ('PART_ON', 'PART_PAUSED', 'PART_TIMED', 'PART_OFF', 'PART_FAILED',
+                       'REPLAY_ON', 'REPLAY_OFF'):
                 event(msg.lower().replace('_', '-'))
             elif msg == 'ARMED':
                 event('armed')
@@ -250,6 +255,12 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         except (ValueError, RuntimeError, EOFError, OSError):
             if not owner or not interruption or phase == 'stopping':
                 raise
+            if replay == 'replay-off':
+                # The recording has ended and there is no replay to refill.
+                event('ended')
+                return
+            # Reconnect for replay only. Never restart a recording by itself.
+            os.environ.pop('VESPER_START', None)
             attempts += 1
             consecutive = 1 if time.monotonic()-started > 15 else min(5,consecutive+1)
             try:

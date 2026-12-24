@@ -52,7 +52,17 @@ Before starting a file, click **Auto-stop off** to cycle through 5, 15, 30, 60 o
 
 The native recorder holds references to compressed replay pages from the part's first keyframe through the final packet before the next part. It uses the same NVENC stream, layout and audio timeline as replay. Each part is a standalone MP4 named `Recording-<session>-<first>-<last>.mp4` in the selected Library folder. No automatic joining or deletion occurs. At 40 Mbps allow roughly 18 GB per hour plus audio and MP4 overhead. This can create 360 files per hour.
 
-The two-job writer reserves capacity for automatic parts during recording. Extra hotkey requests can return busy. A failed part or unavailable queue stops file recording. If the source reconnects, check the last saved part and start disk recording again. The current part and queued writes can be lost on interruption. The earlier completed parts remain independently playable. This mode shares the replay session and cannot keep recording after that session stops.
+The two-job writer reserves capacity for automatic parts during recording. Extra hotkey requests can return busy. A failed part or unavailable queue stops file recording. If the source reconnects, check the last saved part and start disk recording again. The current part and queued writes can be lost on interruption. The earlier completed parts remain independently playable. See **Recording without replay** to keep recording after replay stops.
+
+## Recording without replay
+
+Recording and replay share one capture and one encoder but switch separately. While recording, select **Stop replay** on Capture, or **Stop replay · Keep recording** in the tray menu or Capture controls. The change applies at the next keyframe. Parts continue without a gap, the replay memory is released over a few seconds and the clip shortcut declines with **Replay is off**. **Start replay** resumes with an empty buffer, so a clip never includes pictures from while replay was off.
+
+Choose **Record only** on Capture to begin without replay. Set **Auto-stop** first if needed. With replay off, stopping the recording, the timer or a failed part ends the session. The clip shortcut stays reserved until then.
+
+A source interruption, such as a window resize, ends the recording as before. With replay on, capture reconnects and replay refills. With replay off, the session ends and the earlier parts are kept. The unfinished part, up to ten seconds, is lost.
+
+`py -3.12 -B lab\independent_check.py` runs four real sessions on synthetic windows in about a minute. It checks part continuity, the fresh replay clip, Record only, a one-minute timer and an interruption.
 
 ## Joining recording parts
 
@@ -70,4 +80,4 @@ The writer checks free space using the snapshot size, expected AAC streams and d
 
 ## Deferred validation
 
-Pending checks include camera permissions, orientation, device disconnect, release on minimize, Live scene persistence, camera isolation during replay, clip logo exclusion from Live on repeated frames, independent Live framing, transparent PNG edges, opacity on repeat frames, GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Joins still need runtime checks for AAC boundaries, long sessions, cancellation, drive exhaustion, existing outputs and missing parts. Independent recording sessions remain pending.
+Pending checks include camera permissions, orientation, device disconnect, release on minimize, Live scene persistence, camera isolation during replay, clip logo exclusion from Live on repeated frames, independent Live framing, transparent PNG edges, opacity on repeat frames, GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Joins still need runtime checks for AAC boundaries, long sessions, cancellation, drive exhaustion, existing outputs and missing parts. Recording without replay still needs checks with a real game, enabled audio, long sessions and memory release.

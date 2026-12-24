@@ -24,8 +24,26 @@ class Pipe {
     struct Timing { Slot mark{}, ready{}, origin{}, frequency{}; };
     Timing pending[2]{}, timing[2]{};
     unsigned acceptedCount{}, serviced{};
-    HANDLE recordEvent{}, pauseEvent{}, splitEvent{}, fileTimer{};
+    HANDLE recordEvent{}, pauseEvent{}, splitEvent{}, fileTimer{}, replayEvent{};
     bool paused{};
+    // Replay and disk recording share one encoder but switch independently.
+    // Parts never exceed ten seconds, so eleven cover one without replay.
+    static constexpr unsigned recordingSeconds=11;
+    const unsigned replaySeconds;
+    bool replaying=true;
+    Slot replayStart{}, floors[2]{};
+    const char* replayNotice{};
+    static bool on(HANDLE event) { return WaitForSingleObject(event,0)==WAIT_OBJECT_0; }
+    void switchReplay(Slot slot) {
+        const bool wanted=on(replayEvent);
+        // An accepted clip still needs the full range.
+        if (wanted==replaying || (!wanted && !marks.empty())) return;
+        replaying=wanted;
+        history.retain(wanted ? replaySeconds : recordingSeconds);
+        // Never include pictures from while replay was off in a later clip.
+        if (wanted) replayStart=slot;
+        replayNotice=wanted ? "REPLAY_ON" : "REPLAY_OFF";
+    }
     Slot partStart=-1, sessionStart{}, sessionFreq{}, last=-1, lastReady{};
     bool part[2]{};
     const char* notice{};
@@ -92,8 +110,8 @@ class Pipe {
             auto& job = jobs[i%jobs.size()];
             const auto& t = timing[i%2];
             bool ok = !failed && (continuous
-                ? fprintf(stdout,part[i%2] ? "PART %lld %lld %zu %lld %lld %lld %lld\n" : "LIVE %lld %lld %zu %lld %lld %lld %lld\n",
-                    job->first,job->last,job->bytes,t.mark,t.ready,t.origin,t.frequency)
+                ? fprintf(stdout,part[i%2] ? "PART %lld %lld %zu %lld %lld %lld %lld\n" : "LIVE %lld %lld %zu %lld %lld %lld %lld %lld\n",
+                    job->first,job->last,job->bytes,t.mark,t.ready,t.origin,t.frequency,floors[i%2])
                 : fprintf(stdout,"CLIP %lld %lld %zu\n",job->first,job->last,job->bytes)) > 0;
             for (auto& p : job->pages) {
                 if (ok) ok = fwrite(p->data.get(),1,p->used,stdout) == p->used;
@@ -113,7 +131,7 @@ class Pipe {
 public:
     const unsigned rate;
     explicit Pipe(std::wstring_view spec, Slot count, unsigned hz=fps, unsigned length=60)
-        : history(65536,pageBudget,reserveBytes,hz,length), continuous(count==0), rate(hz) {
+        : history(65536,pageBudget,reserveBytes,hz,length), replaySeconds(length), continuous(count==0), rate(hz) {
         const bool interactive = spec == L"f8" || spec == L"test-f8";
         while (!interactive && !spec.empty()) {
             const auto end = spec.find(L',');
@@ -138,8 +156,16 @@ public:
             fprintf(stderr,"%s\n",notice);
             notice=nullptr;
         }
+        if (replayNotice) {
+            fprintf(stderr,"%s\n",replayNotice);
+            replayNotice=nullptr;
+        }
     }
-    void recording(HANDLE event, HANDLE pause, HANDLE cut, HANDLE timer, Slot start, Slot freq) {
+    void recording(HANDLE event, HANDLE pause, HANDLE cut, HANDLE timer, HANDLE replay,
+                   Slot start, Slot freq) {
+        replayEvent=replay;
+        replaying=on(replay);
+        if (!replaying) history.retain(recordingSeconds);
         recordEvent=event;
         pauseEvent=pause;
         splitEvent=cut;
@@ -147,12 +173,17 @@ public:
         sessionStart=start;
         sessionFreq=freq;
     }
+    // Nothing left to do. The owner can end the session.
+    bool idle() const {
+        return !replaying && !on(replayEvent) && !on(recordEvent) && partStart<0 && !paused && marks.empty();
+    }
     size_t liveBytes() const { return history.liveBytes(); }
     bool marked(Slot slot) const { return !marks.empty() && marks.front()==slot; }
     // Called on the same owner as append, before dispatching a deadline.
     // Reserve one transfer now, then wait for its exact NVENC completion.
     bool awaiting() const { return !marks.empty(); }
     std::string_view request(Slot slot, Slot count, Slot stamp, Slot origin, Slot frequency) {
+        if (replayEvent && (!replaying || !on(replayEvent))) return "off";
         const auto active = submitted.load()-completed.load();
         std::string_view status = admission(slot,count,previous,active+marks.size());
         if (status != "accepted") return status;
@@ -167,15 +198,20 @@ public:
     }
     void append(unsigned gen, Slot slot, const void* data, size_t n, Slot ready) {
         // Cut before adding the next IDR. No frame is shared between parts.
-        if (recordEvent && slot%rate==0) boundary(slot);
+        if (recordEvent && slot%rate==0) {
+            boundary(slot);
+            switchReplay(slot);
+        }
         history.append(gen,slot,data,n);
+        if (!replaying) history.trim(8);
         last=slot;
         lastReady=ready;
         if (marks.empty() || marks.front() != slot) return;
         const unsigned i = submitted.load();
         if (failed || i-completed.load() >= jobs.size())
             throw std::runtime_error("Replay output failed or queue full");
-        jobs[i%jobs.size()] = history.snapshot();
+        jobs[i%jobs.size()] = history.snapshot(-1,replayStart);
+        floors[i%2]=replayStart;
         part[i%2]=false;
         timing[i%2] = pending[serviced++%2];
         timing[i%2].ready = ready;

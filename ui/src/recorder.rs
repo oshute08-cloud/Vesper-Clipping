@@ -268,6 +268,11 @@ pub(super) struct Recorder {
     pub limit_minutes: u16,
     #[serde(skip)]
     recording_request: Option<(Instant, bool)>,
+    /// The session only records to disk. No replay history is kept.
+    #[serde(default)]
+    pub replay_off: bool,
+    #[serde(skip)]
+    replay_request: Option<(Instant, bool)>,
     pub status: String,
     #[serde(skip)]
     pub controls: bool,
@@ -387,7 +392,7 @@ impl Recorder {
         self.targets = windows();
         self.page = 0;
     }
-    fn start(&mut self) -> io::Result<()> {
+    fn start(&mut self, record_only: bool) -> io::Result<()> {
         if self.active {
             return Err(io::Error::other("Already running"));
         }
@@ -415,6 +420,11 @@ impl Recorder {
         self.mix.configure(&mut command);
         command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
         command.env("VESPER_FRAMING", self.layouts.current().profile());
+        command.env(
+            "VESPER_START",
+            if record_only { "record" } else { "replay" },
+        );
+        command.env("VESPER_LIMIT", self.limit_minutes.to_string());
         command.env_remove("VESPER_CLIP_DIR");
         if let Some(dir) = &self.destination {
             super::library::check_folder(dir)
@@ -470,7 +480,14 @@ impl Recorder {
         self.recording = false;
         self.paused = false;
         self.recording_request = None;
-        self.status = "Starting window replay…".into();
+        self.replay_request = None;
+        self.replay_off = record_only;
+        self.status = if record_only {
+            "Starting recording…"
+        } else {
+            "Starting window replay…"
+        }
+        .into();
         self.active = true;
         self.levels = [-2; 3];
         self.armed = false;
@@ -492,6 +509,27 @@ impl Recorder {
         }
         if self.file_signal("record", on) {
             self.recording_request = Some((Instant::now(), on));
+        }
+    }
+    /// Replay and recording switch separately. The worker ends the session
+    /// once both are off, so replay can only stop here during a recording.
+    pub fn set_replay(&mut self, on: bool) {
+        if on != self.replay_off || (!on && !self.recording) {
+            return;
+        }
+        if self.file_signal("replay", on) {
+            self.replay_request = Some((Instant::now(), on));
+        }
+    }
+    /// Clips can be saved now.
+    pub fn buffering(&self) -> bool {
+        self.armed && !self.replay_off
+    }
+    fn stop_file_label(&self) -> &'static str {
+        if self.replay_off {
+            "Stop recording · End session"
+        } else {
+            "Stop recording · Keep replay"
         }
     }
     // The worker owns the timer so closing the UI to tray cannot lose a deadline.
@@ -520,6 +558,16 @@ impl Recorder {
             CloseHandle(timer);
             ok
         }
+    }
+    fn next_limit(&mut self) {
+        self.limit_minutes = match self.limit_minutes {
+            0 => 5,
+            5 => 15,
+            15 => 30,
+            30 => 60,
+            60 => 120,
+            _ => 0,
+        };
     }
     pub fn timer_label(&self) -> String {
         if self.limit_minutes == 0 {
@@ -581,6 +629,13 @@ impl Recorder {
     }
     pub fn command(&mut self, stop: bool) {
         if !self.active || (!stop && !self.armed) {
+            return;
+        }
+        if !stop && self.replay_off {
+            self.feedback = Some((
+                Instant::now(),
+                "Replay is off · Start replay to save clips".into(),
+            ));
             return;
         }
         // A native event only reaches a running worker. Persist Stop across
@@ -714,11 +769,18 @@ impl Recorder {
                     self.recording = true;
                     self.paused = event == "part-paused";
                 }
+                "replay-on" => self.replay_off = false,
+                "replay-off" => self.replay_off = true,
                 "part-timed" => {
                     if self.recording {
                         self.feedback = Some((
                             Instant::now(),
-                            "Timer ended recording · Replay still on".into(),
+                            if self.replay_off {
+                                "Timer ended recording"
+                            } else {
+                                "Timer ended recording · Replay still on"
+                            }
+                            .into(),
                         ));
                     }
                     self.recording = false;
@@ -743,6 +805,7 @@ impl Recorder {
                     );
                 }
                 "low-space" => self.status = "Free up disk space, then save again.".into(),
+                "request off" => self.status = "Replay is off · No clip saved".into(),
                 s if s.starts_with("request ") => self.status = "Save declined. Try again.".into(),
                 s if s.starts_with("ready ") => {
                     let file = &s[6..];
@@ -761,6 +824,17 @@ impl Recorder {
                 }
                 _ => {}
             }
+        }
+        if self.replay_off && self.status.starts_with("Buffering") {
+            self.status = "Recording without replay".into();
+        }
+        if !self.active
+            || !self.armed
+            || self.replay_request.is_some_and(|(at, on)| {
+                on != self.replay_off || at.elapsed() > Duration::from_secs(3)
+            })
+        {
+            self.replay_request = None;
         }
         if !self.active || !self.armed {
             self.recording = false;
@@ -1287,6 +1361,8 @@ impl Recorder {
                 390.,
                 if self.paused {
                     "File paused"
+                } else if self.recording && self.replay_off {
+                    "Off · Recording"
                 } else if self.recording {
                     "Recording"
                 } else if self.armed {
@@ -1302,8 +1378,36 @@ impl Recorder {
                 MUTED,
             );
             let valid = self.profile.valid();
+            let mut ready = false;
             if self.active {
-                if button(ui, rect(x, 424., 402., 52.), "Stop capture", true) {
+                // Replay can stop alone only while a recording holds the session.
+                let split = self.armed && self.recording;
+                if split {
+                    let on = self.replay_request.map_or(!self.replay_off, |(_, on)| on);
+                    if button(
+                        ui,
+                        rect(x, 424., if self.replay_off { 402. } else { 196. }, 52.),
+                        if on { "Stop replay" } else { "Start replay" },
+                        false,
+                    ) && self.replay_request.is_none()
+                    {
+                        self.set_replay(!on);
+                    }
+                }
+                let stop = if split {
+                    rect(x + 206., 424., 196., 52.)
+                } else {
+                    rect(x, 424., 402., 52.)
+                };
+                // With replay off, stopping the recording ends the session.
+                if !(split && self.replay_off)
+                    && button(
+                        ui,
+                        stop,
+                        if split { "Stop both" } else { "Stop capture" },
+                        true,
+                    )
+                {
                     self.command(true);
                 }
             } else if self.framing_draft.is_some() && !self.open {
@@ -1331,14 +1435,19 @@ impl Recorder {
                     self.open = true;
                     self.refresh();
                 }
-            } else if button(ui, rect(x, 424., 402., 52.), "Start replay", true)
-                && let Err(error) = self.start()
-            {
-                self.status = if error.kind() == io::ErrorKind::Other {
-                    error.to_string()
-                } else {
-                    "Cannot start. Check capture tools.".into()
-                };
+            } else {
+                ready = true;
+                let replay = button(ui, rect(x, 424., 196., 52.), "Start replay", true);
+                let record = button(ui, rect(x + 206., 424., 196., 52.), "Record only", false);
+                if (replay || record)
+                    && let Err(error) = self.start(record)
+                {
+                    self.status = if error.kind() == io::ErrorKind::Other {
+                        error.to_string()
+                    } else {
+                        "Cannot start. Check capture tools.".into()
+                    };
+                }
             }
             if self.armed {
                 let desired = self.recording_request.map_or(self.recording, |(_, on)| on);
@@ -1346,7 +1455,7 @@ impl Recorder {
                     ui,
                     rect(x, 492., 402., 46.),
                     if desired {
-                        "Stop recording · Keep replay"
+                        self.stop_file_label()
                     } else {
                         "Record to disk · 10s parts"
                     },
@@ -1381,22 +1490,18 @@ impl Recorder {
                         self.limit_minutes > 0,
                     )
                 {
-                    self.limit_minutes = match self.limit_minutes {
-                        0 => 5,
-                        5 => 15,
-                        15 => 30,
-                        30 => 60,
-                        60 => 120,
-                        _ => 0,
-                    };
+                    self.next_limit();
                 }
                 let hint = if self.recording_request.is_some() {
                     "Waiting for next keyframe…".into()
+                } else if self.replay_request.is_some() {
+                    "Switching replay at next keyframe…".into()
                 } else if self.paused {
-                    if self.limit_minutes > 0 {
-                        "Timer and replay continue during pause"
-                    } else {
-                        "Replay continues during pause"
+                    match (self.limit_minutes > 0, self.replay_off) {
+                        (true, false) => "Timer and replay continue during pause",
+                        (false, false) => "Replay continues during pause",
+                        (true, true) => "Timer continues during pause",
+                        (false, true) => "Nothing is saved during pause",
                     }
                     .into()
                 } else if self.recording {
@@ -1408,6 +1513,35 @@ impl Recorder {
                     )
                 };
                 text(ui, x, 606., hint, 17., MUTED);
+            } else if ready {
+                if button(
+                    ui,
+                    rect(x, 492., 402., 42.),
+                    self.timer_label(),
+                    self.limit_minutes > 0,
+                ) {
+                    self.next_limit();
+                }
+                text(
+                    ui,
+                    x,
+                    562.,
+                    format!(
+                        "Replay ≈ {} MB   ·   Disk ≈ {:.1} GB/hour",
+                        u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8,
+                        f32::from(self.profile.mbps) * 0.45
+                    ),
+                    17.,
+                    MUTED,
+                );
+                text(
+                    ui,
+                    x,
+                    593.,
+                    "NVENC H.264   ·   Keep the game visible",
+                    17.,
+                    MUTED,
+                );
             } else {
                 text(ui, x, 512., "Video buffer", 18., MUTED);
                 right(
@@ -1528,7 +1662,9 @@ impl Recorder {
                     )
                     .clicked()
                 };
-                if self.armed && action(ui, &format!("Save replay    {}", self.hotkey.label())) {
+                if self.buffering()
+                    && action(ui, &format!("Save replay    {}", self.hotkey.label()))
+                {
                     self.command(false);
                     self.controls = false;
                 }
@@ -1557,8 +1693,21 @@ impl Recorder {
                     self.split_file();
                     self.controls = false;
                 }
-                if self.recording && action(ui, "Stop recording · Keep replay") {
+                if self.recording && action(ui, self.stop_file_label()) {
                     self.set_recording(false);
+                    self.controls = false;
+                }
+                if self.recording
+                    && action(
+                        ui,
+                        if self.replay_off {
+                            "Start replay"
+                        } else {
+                            "Stop replay · Keep recording"
+                        },
+                    )
+                {
+                    self.set_replay(self.replay_off);
                     self.controls = false;
                 }
                 if self.active && action(ui, "Stop capture") {
@@ -1637,6 +1786,32 @@ mod tests {
     }
 
     #[test]
+    fn recording_outlives_replay() {
+        let mut r = Recorder {
+            active: true,
+            ..Default::default()
+        };
+        // Without a recording there is nothing to keep, so replay stays on.
+        r.apply("live 0 \narmed\n\narmed\npart-off\nreplay-on\npreview 7\n");
+        r.set_replay(false);
+        assert!(r.buffering() && r.replay_request.is_none());
+        r.apply("live 0 \narmed\n\nreplay-off\npart-on\nreplay-off\npreview 7\n");
+        assert!(r.active && r.armed && r.recording && r.replay_off && !r.buffering());
+        assert_eq!(r.status, "Recording without replay");
+        r.command(false);
+        assert!(r.message().starts_with("Replay is off"));
+        assert_eq!(r.stop_file_label(), "Stop recording · End session");
+        // Closing to the tray keeps the mode.
+        let mut r: Recorder = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(r.recording && r.replay_off);
+        r.apply("live 2 Recording-5-0-599.mp4\nstopping\n\nended\npart-interrupted\nreplay-off\npreview 7\n");
+        assert!(!r.active && !r.recording && r.status.contains("Earlier parts kept"));
+        r.active = true;
+        r.apply("live 0 \narmed\n\nreplay-on\npart-on\nreplay-on\npreview 7\n");
+        assert!(r.recording && r.buffering());
+    }
+
+    #[test]
     fn recovering_preserves_saved_clips_and_disables_save() {
         let mut r = Recorder {
             active: true,
@@ -1675,7 +1850,7 @@ mod tests {
             ..Default::default()
         };
         fs::create_dir(r.destination.as_ref().unwrap()).unwrap();
-        r.start().unwrap();
+        r.start(false).unwrap();
         println!("Testing {:?}", r.folder());
         let start = Instant::now();
         let mut requested = 0;
@@ -1720,7 +1895,7 @@ mod tests {
     #[test]
     fn no_target_cannot_arm_or_publish() {
         let mut recorder = Recorder::default();
-        assert!(recorder.start().is_err());
+        assert!(recorder.start(false).is_err());
         recorder.apply("ready replay-../x.mp4\nhotkey\nfailed\n");
         assert_eq!(recorder.saved, 0);
         assert!(!recorder.active && recorder.status.contains("F8"));
@@ -1802,7 +1977,7 @@ mod tests {
             .clone();
         target.born += 1;
         app.recorder.chosen = Some(target.clone());
-        assert!(app.recorder.start().is_err());
+        assert!(app.recorder.start(false).is_err());
         target.born -= 1;
         app.recorder.chosen = None;
         app.recorder.targets = vec![target];

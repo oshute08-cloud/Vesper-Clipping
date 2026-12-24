@@ -75,7 +75,8 @@ inline bool randomAccess(const unsigned char* data, size_t n) {
 }
 
 class History {
-    const unsigned rate, seconds;
+    const unsigned rate;
+    unsigned seconds;
     struct Group {
         Slot first;
         std::vector<std::shared_ptr<Page>> pages;
@@ -169,8 +170,21 @@ public:
         }
         ++next;
     }
+    // Shorten or restore the retained range. Groups retire on later appends.
+    void retain(unsigned length) { seconds=length; }
+    // Return spare pages to Windows a few at a time, keeping some for reuse.
+    void trim(size_t count, size_t spare=64) {
+        for (size_t i=retired.size(); i && count && retired.size()>spare; --i) {
+            if (retired[i-1].use_count()!=1) continue;
+            if (i!=retired.size()) std::swap(retired[i-1],retired.back());
+            retired.pop_back();
+            --pageCount;
+            --count;
+        }
+    }
     bool hasReserve() const { return limit*pageSize-liveBytes() >= reserve; }
-    Clip snapshot(Slot from = -1) {
+    // 'from' must be an exact boundary. 'since' only hides earlier groups.
+    Clip snapshot(Slot from = -1, Slot since = 0) {
         if (!visible) throw std::runtime_error("Empty replay");
         if (!hasReserve()) throw std::runtime_error("Producer reserve protected");
         size_t begin=0;
@@ -179,6 +193,7 @@ public:
             if (begin==visible || group(begin).first!=from)
                 throw std::runtime_error("Recording boundary expired");
         }
+        while (begin+1<visible && group(begin).first<since) ++begin;
         Clip clip{generation,group(begin).first,next-1,0,{}};
         size_t pages = 0;
         for (size_t i=begin;i<visible;++i) pages += group(i).pages.size();
