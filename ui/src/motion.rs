@@ -209,7 +209,7 @@ mod tests {
         m.change(Page::Tab(0), 0, 2.05, true);
         assert_eq!(m.indicator(2.05), mid);
         assert!(m.interrupted);
-        assert_eq!(m.indicator(2.22), 0.);
+        assert_eq!(m.indicator(2.05 + DURATION + 0.01), 0.);
         m.change(Page::Tab(3), 3, 3., false);
         assert_eq!(m.indicator(3.), 3.);
     }

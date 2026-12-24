@@ -97,6 +97,8 @@ fn windows_button_coordinates_follow_scale_and_letterboxing() {
 #[test]
 fn tab_and_space_navigate_without_a_pointer() {
     let (ctx, mut app) = setup();
+    // Customise comes before the tabs in the header.
+    press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
     for i in 0..5 {
         press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
         press(&ctx, &mut app, Key::Space, Modifiers::NONE);
@@ -152,14 +154,14 @@ fn keyboard_only_save_edit_queue_and_cancel() {
     press(&ctx, &mut app, Key::Num2, Modifiers::CTRL);
     assert_eq!(app.tab, 1);
     // Header, search, favourites, then the newest tile.
-    for _ in 0..9 {
+    for _ in 0..10 {
         press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
     }
     press(&ctx, &mut app, Key::Enter, Modifiers::NONE);
     assert_eq!(app.tab, 3);
     assert_eq!(app.selected, 0);
     // The Library tile is gone. Tab starts from the Studio header.
-    for _ in 0..11 {
+    for _ in 0..12 {
         press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
     }
     press(&ctx, &mut app, Key::Space, Modifiers::NONE);

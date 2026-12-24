@@ -321,10 +321,12 @@ impl Scene {
                 &mut self.game,
                 key,
                 ui,
-                r,
-                config.mode,
-                camera,
-                config.mirror,
+                preview::Placement {
+                    area: r,
+                    mode: config.mode,
+                    camera,
+                    mirror: config.mirror,
+                },
                 video,
             ) {
                 self.failed_source = Some(key);

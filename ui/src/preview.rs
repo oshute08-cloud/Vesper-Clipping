@@ -138,17 +138,27 @@ pub struct CameraFrame<'a> {
     pub size: [u32; 2],
     pub sequence: u64,
 }
+/// Where the game and the webcam sit in the Live preview.
+pub struct Placement {
+    pub area: Rect,
+    pub mode: u8,
+    pub camera: Rect,
+    pub mirror: bool,
+}
 impl LiveView {
     pub fn show(
         slot: &mut Option<Self>,
         key: (usize, usize, u128, u32),
         ui: &Ui,
-        area: Rect,
-        mode: u8,
-        camera: Rect,
-        mirror: bool,
+        place: Placement,
         frame: Option<CameraFrame<'_>>,
     ) -> bool {
+        let Placement {
+            area,
+            mode,
+            camera,
+            mirror,
+        } = place;
         if slot.as_ref().is_some_and(|v| v.key != key) {
             *slot = None;
         }

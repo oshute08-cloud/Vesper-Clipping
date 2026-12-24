@@ -1450,13 +1450,13 @@ impl App {
     fn studio(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         let i = self.selected;
-        let mut viewer = widgets::section(ui, 0);
+        let viewer = widgets::section(ui, 0);
         let mut timeline = widgets::section(ui, 1);
         let mut tools = widgets::section(ui, 2);
         let ui = &mut tools;
         let r = rect(24., 86., 872. + dx, 489. + dy);
-        media_slot(&mut viewer, r);
-        panel(&mut timeline, rect(24., 594. + dy, 872. + dx, 186.));
+        media_slot(&viewer, r);
+        panel(&timeline, rect(24., 594. + dy, 872. + dx, 186.));
         panel(ui, rect(916. + dx, 86., 460., 694. + dy));
         text(ui, 944. + dx, 130., "Studio", 28., WHITE);
         let Some(c) = self.demo.clips.get_mut(i) else {

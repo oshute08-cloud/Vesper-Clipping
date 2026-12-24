@@ -222,18 +222,15 @@ impl Logo {
                 "Choose image"
             },
             false,
-        ) {
-            if let Some(path) = player::pick(owner, 3)
-                .map_err(|_| io::Error::other("Could not open the image picker"))?
-            {
-                let (pic, stamp) = load(&path).ok_or_else(|| {
-                    io::Error::other("Choose a PNG or JPEG up to 20 MB and 8192 px")
-                })?;
-                self.path = Some(path);
-                self.fingerprint = stamp;
-                self.enabled = true;
-                self.upload(ui.ctx(), pic);
-            }
+        ) && let Some(path) = player::pick(owner, 3)
+            .map_err(|_| io::Error::other("Could not open the image picker"))?
+        {
+            let (pic, stamp) = load(&path)
+                .ok_or_else(|| io::Error::other("Choose a PNG or JPEG up to 20 MB and 8192 px"))?;
+            self.path = Some(path);
+            self.fingerprint = stamp;
+            self.enabled = true;
+            self.upload(ui.ctx(), pic);
         }
         if self.path.is_some() {
             if button(

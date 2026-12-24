@@ -51,8 +51,10 @@ fn devices() -> Option<Vec<Input>> {
     }
     let words = output
         .stdout
-        .chunks_exact(2)
-        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| u16::from_le_bytes(*v))
         .collect::<Vec<_>>();
     let data = String::from_utf16(&words).ok()?;
     let mut parts = data.split_terminator('\0');
