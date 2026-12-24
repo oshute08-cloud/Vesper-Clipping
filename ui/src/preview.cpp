@@ -15,6 +15,7 @@ struct Viewer {
     std::unique_ptr<LiveSurface> live;
     HWND owner{}, source{}, window{};
     LONG64 token{};
+    LONG width{}, height{}, desktop{};
     HANDLE shared{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -129,19 +130,25 @@ struct Viewer {
     }
 };
 
-extern "C" Viewer* vesper_view_open(HWND owner,HWND source,const wchar_t* prefix,LONG* width,LONG* height) noexcept try {
+extern "C" Viewer* vesper_view_open(HWND owner,HWND source,const wchar_t* prefix,LONG* width,LONG* height,LONG* desktop) noexcept try {
     auto v=std::make_unique<Viewer>();
     if (!v->map.connect(prefix,false)) return nullptr;
     *width=v->map.link->width;
     *height=v->map.link->height;
     if (*width<1 || *height<1 || *width>16384 || *height>16384) return nullptr;
+    *desktop=v->map.link->desktop;
+    v->width=*width; v->height=*height; v->desktop=*desktop;
     v->owner=owner;
     v->source=source;
     return v.release();
 } catch (...) { return nullptr; }
 
 extern "C" int vesper_view_place(Viewer* v,UINT w,UINT h,int x,int y,int width,int height,int rate) noexcept try {
-    if (v->failed || width<=0 || height<=0) return 0;
+    if (width<=0 || height<=0) return 0;
+    // Capture moved between the game and the desktop. Ask for a new viewer.
+    const auto link=v->map.link;
+    if (link->width!=v->width || link->height!=v->height || link->desktop!=v->desktop) return -1;
+    if (v->failed) return 0;
     if (!v->window && !v->start(w,h)) return 0;
     if (v->rate!=rate) {
         if (!SetTimer(v->window,1,rate==15?32:15,nullptr)) return 0;
@@ -151,7 +158,7 @@ extern "C" int vesper_view_place(Viewer* v,UINT w,UINT h,int x,int y,int width,i
     const RECT bounds{x,y,x+width,y+height};
     if (EqualRect(&bounds,&v->placed)) return 1;
     v->placed=bounds;
-    return SetWindowPos(v->window,HWND_TOP,x,y,width,height,SWP_NOACTIVATE);
+    return SetWindowPos(v->window,HWND_TOP,x,y,width,height,SWP_NOACTIVATE) ? 1 : 0;
 } catch (...) { return 0; }
 
 extern "C" void vesper_view_close(Viewer* v) { delete v; }
@@ -159,6 +166,6 @@ extern "C" void vesper_view_close(Viewer* v) { delete v; }
 extern "C" int vesper_live_place(Viewer* v,UINT w,UINT h,int x,int y,int width,int height,
     int mode,const float* rect,const BYTE* data,UINT cw,UINT ch,UINT64 generation,int mirror,int rate) noexcept try {
     if (!v->live) v->live=std::make_unique<LiveSurface>();
-    if (!vesper_view_place(v,w,h,x,y,width,height,rate)) return 0;
+    if (const int placed=vesper_view_place(v,w,h,x,y,width,height,rate); placed!=1) return placed;
     return v->live->update(v->device.Get(),v->ctx.Get(),mode,rect,data,cw,ch,generation,mirror!=0);
 } catch (...) { return 0; }

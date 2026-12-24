@@ -12,6 +12,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+const SCAN: Duration = Duration::from_secs(2);
+
 // Interpolate between existing readings. No extra audio polls or idle repaints.
 fn smooth_meter(ui: &Ui, id: Id, target: f32, animate: bool) -> f32 {
     let now = ui.input(|i| i.time);
@@ -48,16 +50,31 @@ struct Window {
     born: u64,
     label: String,
     title: String,
+    minimized: bool,
+}
+pub(super) struct Found {
+    window: Window,
+    pub path: String,
+}
+impl Found {
+    pub fn handle(&self) -> usize {
+        self.window.handle
+    }
+    pub fn minimized(&self) -> bool {
+        self.window.minimized
+    }
+    fn exe(&self) -> &str {
+        self.path.rsplit('\\').next().unwrap_or_default()
+    }
 }
 
-fn identify(hwnd: HWND) -> Option<Window> {
-    inspect_window(hwnd).map(|(window, _)| window)
-}
-fn inspect_window(hwnd: HWND) -> Option<(Window, bool)> {
+/// Exclusive fullscreen games minimise when they lose focus. Only automatic
+/// capture can do anything useful with a minimised window.
+pub(super) fn inspect_window(hwnd: HWND, hidden: bool) -> Option<Found> {
     unsafe {
         let mut pid = 0;
         if IsWindowVisible(hwnd) == 0
-            || IsIconic(hwnd) != 0
+            || (!hidden && IsIconic(hwnd) != 0)
             || hwnd == GetShellWindow()
             || GetWindowThreadProcessId(hwnd, &mut pid) == 0
             || pid == std::process::id()
@@ -109,33 +126,33 @@ fn inspect_window(hwnd: HWND) -> Option<(Window, bool)> {
             exe,
             title.replace(['\n', '\r'], " ")
         );
-        Some((
-            Window {
+        Some(Found {
+            window: Window {
                 handle: hwnd as usize,
                 pid,
                 born,
                 label,
                 title: title.replace(['\n', '\r'], " "),
+                minimized: IsIconic(hwnd) != 0,
             },
-            exe.eq_ignore_ascii_case("RocketLeague.exe"),
-        ))
+            path,
+        })
     }
 }
 
-fn windows() -> Vec<Window> {
+pub(super) fn windows(hidden: bool) -> Vec<Found> {
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
-        if let Some(w) = identify(hwnd) {
-            unsafe {
-                (*(data as *mut Vec<Window>)).push(w);
-            }
+        unsafe {
+            let (hidden, list) = &mut *(data as *mut (bool, Vec<Found>));
+            list.extend(inspect_window(hwnd, *hidden));
         }
         1
     }
-    let mut result: Vec<Window> = vec![];
+    let mut result: (bool, Vec<Found>) = (hidden, vec![]);
     unsafe {
-        EnumWindows(Some(visit), (&mut result as *mut Vec<Window>) as LPARAM);
+        EnumWindows(Some(visit), (&raw mut result) as LPARAM);
     }
-    result
+    result.1
 }
 
 pub(super) fn root() -> PathBuf {
@@ -234,6 +251,17 @@ impl Priority {
 pub(super) struct Recorder {
     pub profile: Profile,
     pub priority: Priority,
+    pub automation: detect::Automation,
+    /// The person chose this window, so detection leaves it alone.
+    picked: bool,
+    /// The running session shows the desktop because the game lost focus.
+    desktop: bool,
+    /// This session was started with automatic switching.
+    follows: bool,
+    #[serde(skip)]
+    scanned: Option<Instant>,
+    #[serde(skip)]
+    known: detect::Known,
     game_first: bool,
     #[serde(skip)]
     preview: Option<preview::Preview>,
@@ -389,8 +417,60 @@ impl Recorder {
         root().join("runs").join(format!("window-{}", self.id))
     }
     pub fn refresh(&mut self) {
-        self.targets = windows();
+        self.targets = windows(self.automation.follow)
+            .into_iter()
+            .map(|f| f.window)
+            .collect();
         self.page = 0;
+    }
+    /// Select a running game unless the person already picked a window.
+    fn detect(&mut self) {
+        self.scanned = Some(Instant::now());
+        if self.active || self.open || !self.automation.detect {
+            return;
+        }
+        if self.identity.is_none() {
+            self.picked = false;
+        }
+        if self.picked {
+            return;
+        }
+        let held = self.identity.map(|(hwnd, _, _)| hwnd);
+        let Some(game) = self.known.best(windows(self.automation.follow), held) else {
+            return;
+        };
+        let w = game.window;
+        let identity = Some((w.handle, w.pid, w.born));
+        if self.identity != identity {
+            self.identity = identity;
+            self.status = "Game detected · Ready to start".into();
+        }
+        self.chosen = Some(w);
+    }
+    fn pick(&mut self, w: Window) {
+        if let Some(found) = inspect_window(w.handle as HWND, true)
+            && !self.known.remember(&found.path)
+        {
+            self.feedback = Some((Instant::now(), "Could not remember this game".into()));
+        }
+        self.identity = Some((w.handle, w.pid, w.born));
+        self.chosen = Some(w);
+        self.picked = true;
+        self.open = false;
+        self.status = "Window selected".into();
+    }
+    /// A window is selected and nothing is being edited or captured.
+    pub fn ready(&self) -> bool {
+        !self.active && !self.open && self.chosen.is_some() && self.profile.valid()
+    }
+    pub fn begin(&mut self, record_only: bool) {
+        if let Err(error) = self.start(record_only) {
+            self.status = if error.kind() == io::ErrorKind::Other {
+                error.to_string()
+            } else {
+                "Cannot start. Check capture tools.".into()
+            };
+        }
     }
     fn start(&mut self, record_only: bool) -> io::Result<()> {
         if self.active {
@@ -403,9 +483,10 @@ impl Recorder {
         if !self.profile.valid() {
             return Err(io::Error::other("Invalid replay profile"));
         }
-        let (_, rocket_league) = inspect_window(target.handle as HWND)
-            .filter(|(w, _)| w.pid == target.pid && w.born == target.born)
+        let found = inspect_window(target.handle as HWND, self.automation.follow)
+            .filter(|f| f.window.pid == target.pid && f.window.born == target.born)
             .ok_or_else(|| io::Error::other("Window changed"))?;
+        let rocket_league = found.exe().eq_ignore_ascii_case("RocketLeague.exe");
         self.game_first = match self.priority {
             Priority::Game => true,
             Priority::Standard => false,
@@ -419,6 +500,10 @@ impl Recorder {
         let mut command = Command::new(python);
         self.mix.configure(&mut command);
         command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
+        command.env(
+            "VESPER_AUTO_SWITCH",
+            if self.automation.follow { "1" } else { "0" },
+        );
         command.env("VESPER_FRAMING", self.layouts.current().profile());
         command.env(
             "VESPER_START",
@@ -472,6 +557,8 @@ impl Recorder {
         self.output = self.destination.clone();
         self.worker = child.id();
         self.preview_pid = 0;
+        self.follows = self.automation.follow;
+        self.desktop = false;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -669,12 +756,26 @@ impl Recorder {
     }
     fn refresh_state(&mut self, meters: bool) {
         if let Some((hwnd, pid, born)) = self.identity {
-            self.chosen = identify(hwnd as HWND).filter(|w| w.pid == pid && w.born == born);
+            let hidden = if self.active {
+                self.follows
+            } else {
+                self.automation.follow
+            };
+            self.chosen = inspect_window(hwnd as HWND, hidden)
+                .map(|f| f.window)
+                .filter(|w| w.pid == pid && w.born == born);
             if self.chosen.is_none() {
                 self.hide_preview();
                 if !self.active {
                     self.identity = None;
-                    self.status = "Window unavailable. Select a game.".into();
+                    if self.automation.detect {
+                        // Keep the result of the last session on screen.
+                        if !self.status.starts_with("Session ended") {
+                            self.status = "Waiting for a game".into();
+                        }
+                    } else {
+                        self.status = "Window unavailable. Select a game.".into();
+                    }
                 }
             }
         }
@@ -734,6 +835,13 @@ impl Recorder {
                     }
                 }
                 s if s.starts_with("preview ") => self.preview_pid = s[8..].parse().unwrap_or(0),
+                "view-game" => self.desktop = false,
+                "view-desktop" => self.desktop = true,
+                s if s.starts_with("window ") => {
+                    if let (Some(id), Ok(hwnd)) = (&mut self.identity, s[7..].parse()) {
+                        id.0 = hwnd;
+                    }
+                }
                 "recovering" => {
                     self.armed = false;
                     self.levels = [-2; 3];
@@ -741,7 +849,9 @@ impl Recorder {
                 }
                 "armed" => {
                     self.armed = true;
-                    self.status = if self.game_first {
+                    self.status = if self.follows {
+                        "Buffering · Follows your focus"
+                    } else if self.game_first {
                         "Buffering · Game first"
                     } else {
                         "Buffering selected window"
@@ -862,6 +972,12 @@ impl Recorder {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
+        }
+        if self.automation.detect && !self.active {
+            if self.scanned.is_none_or(|t| t.elapsed() >= SCAN) {
+                self.detect();
+            }
+            ctx.request_repaint_after(SCAN);
         }
         if self.active || self.identity.is_some() {
             let meters = capture_visible
@@ -1010,7 +1126,14 @@ impl Recorder {
                         MUTED,
                     );
                 }
-                for (i, w) in self.targets.iter().skip(self.page * 7).take(7).enumerate() {
+                for (i, w) in self
+                    .targets
+                    .clone()
+                    .iter()
+                    .skip(self.page * 7)
+                    .take(7)
+                    .enumerate()
+                {
                     let r = rect(52., 222. + i as f32 * 65., 814. + dx, 52.);
                     let selected = self.chosen.as_ref() == Some(w);
                     let label = short(&w.label, 44);
@@ -1024,12 +1147,42 @@ impl Recorder {
                         },
                         selected,
                     ) {
-                        self.chosen = Some(w.clone());
-                        self.identity = Some((w.handle, w.pid, w.born));
-                        self.open = false;
-                        self.status = "Window selected".into();
+                        self.pick(w.clone());
                         break;
                     }
+                }
+                let old = self.automation;
+                if button(
+                    ui,
+                    rect(200. + dx * 0.5, 706. + dy, 250., 43.),
+                    if old.detect {
+                        "Find games   ·   On"
+                    } else {
+                        "Find games   ·   Off"
+                    },
+                    old.detect,
+                ) {
+                    self.automation.detect = !old.detect;
+                    // Turning this on hands the choice back to Vesper.
+                    self.picked = false;
+                    self.scanned = None;
+                }
+                if button(
+                    ui,
+                    rect(462. + dx * 0.5, 706. + dy, 250., 43.),
+                    if old.follow {
+                        "Desktop on alt-tab   ·   On"
+                    } else {
+                        "Desktop on alt-tab   ·   Off"
+                    },
+                    old.follow,
+                ) {
+                    self.automation.follow = !old.follow;
+                    self.refresh();
+                }
+                if self.automation != old && !self.automation.store() {
+                    self.feedback =
+                        Some((Instant::now(), "Could not save capture preferences".into()));
                 }
                 if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
                     self.page -= 1;
@@ -1041,7 +1194,11 @@ impl Recorder {
                 }
             } else {
                 let image_editor = self.framing_draft.as_ref().is_some_and(|d| d.editing_image);
-                let title = short(self.title(), 25);
+                let title = if self.active && self.desktop {
+                    short(&format!("Desktop · {}", self.title()), 25)
+                } else {
+                    short(self.title(), 25)
+                };
                 if self.active {
                     let show_backend = self.armed
                         && self.profile.preview
@@ -1094,7 +1251,9 @@ impl Recorder {
                         },
                         46.,
                     ),
-                    if title.is_empty() {
+                    if title.is_empty() && self.automation.detect {
+                        "Waiting for a game     ›".into()
+                    } else if title.is_empty() {
                         "Select game window     ›".into()
                     } else {
                         format!("{title}     ›")
@@ -1151,6 +1310,8 @@ impl Recorder {
                     "Preview off"
                 } else if self.covered {
                     "Preview paused while covered"
+                } else if self.chosen.as_ref().is_some_and(|w| w.minimized) && !self.armed {
+                    "The game is minimised · Preview returns with it"
                 } else if let Some(w) = &self.chosen {
                     if blocked
                         || self.controls
@@ -1174,7 +1335,11 @@ impl Recorder {
                         "Preview unavailable · Check that the window is visible"
                     }
                 } else {
-                    "Select a game window above to preview it"
+                    if self.automation.detect {
+                        "Open a game and it appears here"
+                    } else {
+                        "Select a game window above to preview it"
+                    }
                 };
                 if !hint.is_empty() || blocked || self.controls || self.editor.open || self.open {
                     self.hide_preview();
@@ -1439,14 +1604,8 @@ impl Recorder {
                 ready = true;
                 let replay = button(ui, rect(x, 424., 196., 52.), "Start replay", true);
                 let record = button(ui, rect(x + 206., 424., 196., 52.), "Record only", false);
-                if (replay || record)
-                    && let Err(error) = self.start(record)
-                {
-                    self.status = if error.kind() == io::ErrorKind::Other {
-                        error.to_string()
-                    } else {
-                        "Cannot start. Check capture tools.".into()
-                    };
+                if replay || record {
+                    self.begin(record);
                 }
             }
             if self.armed {
@@ -1538,7 +1697,11 @@ impl Recorder {
                     ui,
                     x,
                     593.,
-                    "NVENC H.264   ·   Keep the game visible",
+                    if self.automation.follow {
+                        "Alt-tab records your desktop until you return"
+                    } else {
+                        "NVENC H.264   ·   Keep the game visible"
+                    },
                     17.,
                     MUTED,
                 );
@@ -1563,7 +1726,11 @@ impl Recorder {
                     if self.active {
                         format!("{}   ·   Save replay", self.hotkey.label())
                     } else {
-                        "Keep the game visible while recording".into()
+                        if self.automation.follow {
+                            "Alt-tab records your desktop until you return".into()
+                        } else {
+                            "Keep the game visible while recording".into()
+                        }
                     },
                     17.,
                     MUTED,
@@ -1770,6 +1937,7 @@ mod tests {
             born: 1,
             label: "private title".into(),
             title: "private title".into(),
+            minimized: false,
         });
         assert_eq!(recorder.title(), "private title");
         recorder.apply("armed\nrequest accepted\nready replay-130.mp4\n");
@@ -1840,7 +2008,10 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(700));
         let mut r = Recorder {
-            chosen: windows().into_iter().find(|w| w.pid == counter.id()),
+            chosen: windows(false)
+                .into_iter()
+                .map(|f| f.window)
+                .find(|w| w.pid == counter.id()),
             hotkey: hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap(),
             destination: Some(
                 root()
@@ -1890,6 +2061,142 @@ mod tests {
         assert_eq!(report["clips"][0]["grid_errors"], 0);
         assert_eq!(report["clips"][0]["tracks"], serde_json::json!(["Game"]));
         assert_eq!(fs::read_dir(r.destination.unwrap()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn view_events_follow_the_game_and_its_new_window() {
+        let mut r = Recorder {
+            active: true,
+            follows: true,
+            identity: Some((5, 6, 7)),
+            ..Default::default()
+        };
+        r.apply("live 0 \narmed\n\nview-desktop\npart-off\nreplay-on\npreview 7\nview-desktop\n\n");
+        assert!(r.armed && r.desktop && r.status.starts_with("Buffering"));
+        // The tray keeps the view and the mode.
+        let mut r: Recorder = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(r.desktop && r.follows);
+        r.apply(
+            "live 0 \narmed\n\nwindow 88\npart-off\nreplay-on\npreview 7\nview-game\nwindow 88\n",
+        );
+        assert!(!r.desktop);
+        assert_eq!(r.identity, Some((88, 6, 7)));
+    }
+
+    #[test]
+    #[ignore = "Takes focus on the Windows desktop. Requires NVENC and native lab binaries"]
+    fn detected_game_switches_the_live_preview() {
+        // A copy inside a store folder is what detection looks for.
+        let folder = root().join(format!("target/detect-{}/steamapps/common/game", nonce()));
+        fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("game.exe");
+        fs::copy(root().join("target/release/counter.exe"), &exe).unwrap();
+        let mut counter = Command::new(&exe)
+            .args(["120", "18"])
+            .arg(folder.join("trace.csv"))
+            .arg("--levels")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(900));
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Vesper switch test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                60,
+                60,
+                1000,
+                640,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        let focus = |hwnd: HWND| unsafe {
+            let mine = GetCurrentThreadId();
+            let front = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+            AttachThreadInput(mine, front, 1);
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(mine, front, 0);
+        };
+        let ctx = Context::default();
+        let mut r = Recorder {
+            automation: detect::Automation {
+                detect: true,
+                follow: true,
+            },
+            hotkey: hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap(),
+            routes: Routes([false; 3]),
+            ..Default::default()
+        };
+        r.tick(&ctx, true, owner as usize);
+        let found = r.chosen.as_ref().map(|w| w.pid);
+        let handle = r.chosen.as_ref().map_or(0, |w| w.handle);
+        focus(owner);
+        let started = r.start(false);
+        let run = |r: &mut Recorder, millis: u64| {
+            let until = Instant::now() + Duration::from_millis(millis);
+            while Instant::now() < until {
+                r.poll();
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        if r.armed {
+                            preview::Preview::show(
+                                &mut r.preview,
+                                owner as usize,
+                                handle,
+                                Some((r.id, r.preview_pid, false)),
+                                ui,
+                                rect(20., 20., 640., 360.),
+                                framing::Frame::default(),
+                            );
+                        }
+                    });
+                });
+                // The viewer draws from its own window timer.
+                unsafe {
+                    let mut msg = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            r.preview.as_ref().and_then(preview::Preview::shape)
+        };
+        // Longer than the viewer's 1.8 second limit for missing frames.
+        let before = run(&mut r, 5500);
+        focus(handle as HWND);
+        let playing = run(&mut r, 2500);
+        let in_game = r.desktop;
+        focus(owner);
+        let after = run(&mut r, 2500);
+        let title = r.title().to_owned();
+        r.command(true);
+        while r.active {
+            std::thread::sleep(Duration::from_millis(100));
+            r.poll();
+        }
+        r.hide_preview();
+        unsafe {
+            DestroyWindow(owner);
+        }
+        let _ = counter.kill();
+        let _ = counter.wait();
+        let _ = fs::remove_dir_all(folder.ancestors().nth(3).unwrap());
+        started.unwrap();
+        println!("{before:?} {playing:?} {after:?}, {}", r.status);
+        assert_eq!(found, Some(counter.id()));
+        assert_eq!(title, "Vesper motion counter");
+        assert!(before.is_some_and(|(_, desktop)| desktop));
+        assert!(playing.is_some_and(|(size, desktop)| !desktop && size.x < 2560.));
+        assert!(!in_game);
+        assert_eq!(before, after);
+        assert_eq!(r.status, "Session ended");
     }
 
     #[test]

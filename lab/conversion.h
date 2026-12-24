@@ -24,7 +24,14 @@ class Conversion {
     PreviewSender* preview{};
     PreviewSender* live{};
     std::unique_ptr<ClipImage> image;
+    RECT crop{};
 public:
+    // Point both viewers at this source once its first frame is encoded.
+    void present(bool desktop) {
+        const LONG w=box.right, h=box.bottom;
+        if (preview) preview->reshape(w,h,crop,desktop);
+        if (live) live->reshape(w,h,{0,0,w,h},desktop);
+    }
     void subscribeLive(PreviewSender& sender) { live=&sender; }
     void subscribe(PreviewSender& sender) { preview=&sender; }
     bool rgbInputToEncoder() const { return rgbOutput; }
@@ -38,15 +45,17 @@ public:
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
                unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false,
                unsigned hz = 120, std::array<int,4> layout = {0,100,50,50},
-               const std::filesystem::path& logo = {}) {
+               const std::filesystem::path& logo = {}, const Conversion* shared = nullptr,
+               bool adaptive = false) {
         const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3]);
+        crop = frame.source;
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
         device->GetImmediateContext(context.put());
         rgbOutput = mode == 1;
         if (mode == 8 || mode == 16) {
-            if ((width|height)&1) throw std::runtime_error("Compute probe needs even dimensions");
-            scale = std::make_unique<FusedScale>(device.get(),mode,frame,width,height);
+            if (!adaptive && ((width|height)&1)) throw std::runtime_error("Compute probe needs even dimensions");
+            scale = std::make_unique<FusedScale>(device.get(),mode,frame,width+(width&1),height);
         }
         if (timedSeconds) timings = std::make_unique<GpuTimes>(device.get(),timedSeconds);
         video = context.as<ID3D11VideoContext1>();
@@ -96,7 +105,9 @@ public:
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
         out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
         for (unsigned i=0; i<slots; ++i) {
-            check_hresult(device->CreateTexture2D(&texture, nullptr, output.at(i).put()));
+            // Every source of one session writes to the textures the encoder registered.
+            if (shared) output.at(i) = shared->output.at(i);
+            else check_hresult(device->CreateTexture2D(&texture, nullptr, output.at(i).put()));
             if (scale) scale->output(device.get(),i,output[i].get());
             else check_hresult(vd->CreateVideoProcessorOutputView(output[i].get(), formats.get(), &out, dst[i].put()));
         }

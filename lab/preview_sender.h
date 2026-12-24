@@ -44,6 +44,17 @@ public:
             return true;
         } catch (...) { return false; }
     }
+    // The viewer notices the new shape and reopens with a matching texture.
+    void reshape(LONG w,LONG h,RECT crop,bool desktop) noexcept {
+        const auto link=map.link;
+        if (link->width==w && link->height==h && link->desktop==LONG(desktop)) return;
+        detach();
+        box={UINT(crop.left),UINT(crop.top),0,UINT(crop.right),UINT(crop.bottom),1};
+        link->width=w;
+        link->height=h;
+        link->desktop=desktop;
+        next=0;
+    }
     void send(ID3D11DeviceContext* ctx, ID3D11Texture2D* source) noexcept {
         const auto link=map.link;
         const auto token=InterlockedCompareExchange64(&link->token,0,0);

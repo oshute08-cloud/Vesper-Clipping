@@ -32,6 +32,13 @@ impl Default for Frame {
     }
 }
 impl Frame {
+    /// The whole screen, used while a session shows the desktop.
+    pub fn fit() -> Self {
+        Self {
+            mode: 1,
+            ..Self::default()
+        }
+    }
     pub fn profile(self) -> String {
         format!("{},{},{},{}", self.mode, self.zoom, self.x, self.y)
     }

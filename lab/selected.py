@@ -1,4 +1,5 @@
-"""Desktop replay bridge. One explicit window, no display fallback."""
+"""Desktop replay bridge. One explicit window. Its monitor is used only with
+VESPER_AUTO_SWITCH, while that window is not in focus."""
 import argparse
 import csv
 import ctypes as ct
@@ -45,7 +46,7 @@ INTERRUPTIONS = {
 }
 
 
-def wait_for_window(folder, owner, hwnd, pid, delay):
+def wait_for_window(folder, owner, hwnd, pid, delay, hidden=False):
     # A stopped tray must never restart recording. The native worker also
     # validates the process creation time before opening WGC on each attempt.
     kernel, user = ct.windll.kernel32, ct.windll.user32
@@ -64,7 +65,7 @@ def wait_for_window(folder, owner, hwnd, pid, delay):
             if current.value != pid:
                 raise RuntimeError('Selected window closed')
             visible, minimized = user.IsWindowVisible(window), user.IsIconic(window)
-            if time.monotonic() >= until and visible and not minimized:
+            if time.monotonic() >= until and (hidden or visible and not minimized):
                 return True
             time.sleep(.2)
         return False
@@ -82,6 +83,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     if owner:
         pin_microphone(BIN / 'audio.exe')
     interruption = None
+    switching = bool(owner) and os.environ.get('VESPER_AUTO_SWITCH') == '1'
+    view = window = ''
     attempts = consecutive = 0
     status = StatusFile(folder)
     lock = threading.Lock()
@@ -94,7 +97,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     replay = 'replay-off' if owner and os.environ.get('VESPER_START') == 'record' else 'replay-on'
 
     def event(message):
-        nonlocal latest, saved, reason, phase, recording, replay
+        nonlocal latest, saved, reason, phase, recording, replay, view, window
         with lock:
             if not owner:
                 with (folder / 'events').open('a', encoding='ascii') as out:
@@ -124,22 +127,31 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 latest = message[6:]
             if message in ('hotkey', 'source', 'gap'):
                 reason = message
+            if message in ('view-game', 'view-desktop'):
+                view = message
+            if message.startswith('window '):
+                window = message
             if message in ('armed', 'stopping', 'recovering'):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n{view}\n{window}\n'
             status.flush(state)
 
     def listen(child):
-        nonlocal interruption
+        nonlocal interruption, hwnd
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
             if msg.startswith('PART_') or (msg.startswith('F8 #') and ' accepted ' in msg):
                 audio.hold()
             if msg in ('PART_ON', 'PART_PAUSED', 'PART_TIMED', 'PART_OFF', 'PART_FAILED',
-                       'REPLAY_ON', 'REPLAY_OFF'):
+                       'REPLAY_ON', 'REPLAY_OFF', 'VIEW_GAME', 'VIEW_DESKTOP'):
                 event(msg.lower().replace('_', '-'))
+            elif re.fullmatch(r'WINDOW [1-9][0-9]*', msg):
+                # The same game process replaced its window.
+                hwnd = int(msg[7:])
+                command[1] = str(hwnd)
+                event(f'window {hwnd}')
             elif msg == 'ARMED':
                 event('armed')
             elif msg == 'STOPPING':
@@ -272,7 +284,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 pass
             event('recovering')
             try:
-                resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1))
+                resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1), switching)
             except RuntimeError:
                 event('source')
                 raise

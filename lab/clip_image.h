@@ -57,9 +57,9 @@ Texture2D<float4> logo : register(t0);
 SamplerState linearClamp : register(s0);
 float4 ps(V v) : SV_Target { return logo.Sample(linearClamp,v.uv); }
 )";
-        winrt::com_ptr<ID3DBlob> vs,ps;
-        check_hresult(D3DCompile(program,sizeof(program)-1,nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,vs.put(),nullptr));
-        check_hresult(D3DCompile(program,sizeof(program)-1,nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,ps.put(),nullptr));
+        static winrt::com_ptr<ID3DBlob> vs,ps;
+        if (!vs) check_hresult(D3DCompile(program,sizeof(program)-1,nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,vs.put(),nullptr));
+        if (!ps) check_hresult(D3DCompile(program,sizeof(program)-1,nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,ps.put(),nullptr));
         check_hresult(gpu->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,vertex.put()));
         check_hresult(gpu->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,pixel.put()));
         D3D11_SAMPLER_DESC sample{};

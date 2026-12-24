@@ -25,7 +25,7 @@ try {
             throw "Review render failed at $density%"
         }
         if ($Clip) {
-            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Studio','Studio-fade','Studio-trim') {
+            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Capture-picker','Studio','Studio-fade','Studio-trim') {
                 if (!(Get-Item -LiteralPath (Join-Path $output.FullName "$name.png")).Length) { throw "Empty $name render" }
             }
             # Playback skipped the cut, stopped on the last kept frame and exported.

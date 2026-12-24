@@ -6,6 +6,8 @@ mod cinema;
 mod clip_image;
 mod density;
 #[cfg(windows)]
+mod detect;
+#[cfg(windows)]
 mod edit;
 #[cfg(windows)]
 mod export;
@@ -896,6 +898,14 @@ impl App {
                         Some(self.shortcut().label()),
                     ) {
                         self.save();
+                    }
+                } else if self.recorder.ready() {
+                    if button(ui, primary, "Start replay", true) {
+                        self.recorder.begin(false);
+                        // Errors are shown beside the capture controls.
+                        if !self.recorder.active {
+                            self.go(2);
+                        }
                     }
                 } else if button(ui, primary, "Select game window", true) {
                     self.source();
@@ -2575,6 +2585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.recorder.hotkey = hotkey::Hotkey::load();
                     app.recorder.profile = recorder::Profile::load();
                     app.recorder.priority = recorder::Priority::load();
+                    app.recorder.automation = detect::Automation::load();
                     app.recorder.mix = mixer::Mix::load();
                     app.recorder.layouts = framing::Layouts::load();
                 }

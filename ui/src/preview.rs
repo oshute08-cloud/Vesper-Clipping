@@ -73,6 +73,7 @@ unsafe extern "C" {
         prefix: *const u16,
         width: *mut i32,
         height: *mut i32,
+        desktop: *mut i32,
     ) -> *mut c_void;
     fn vesper_view_place(
         view: *mut c_void,
@@ -108,7 +109,10 @@ extern "C" fn vesper_preview_covered(owner: usize, source: usize) -> i32 {
     i32::from(covered(owner, source))
 }
 
-struct Viewer(*mut c_void, Vec2);
+/// The last field is set while the stream shows the desktop.
+struct Viewer(*mut c_void, Vec2, bool);
+/// The stream changed shape and needs a new viewer.
+const RESHAPED: i32 = -1;
 impl Drop for Viewer {
     fn drop(&mut self) {
         unsafe { vesper_view_close(self.0) }
@@ -120,12 +124,13 @@ impl Viewer {
         let name: Vec<u16> = format!("Local\\Vesper-window-{session}{suffix}-{pid}\0")
             .encode_utf16()
             .collect();
-        let (mut w, mut h) = (0, 0);
-        let ptr = unsafe { vesper_view_open(owner, source, name.as_ptr(), &mut w, &mut h) };
+        let (mut w, mut h, mut desktop) = (0, 0, 0);
+        let ptr =
+            unsafe { vesper_view_open(owner, source, name.as_ptr(), &mut w, &mut h, &mut desktop) };
         if ptr.is_null() {
             return None;
         }
-        Some(Self(ptr, vec2(w as f32, h as f32)))
+        Some(Self(ptr, vec2(w as f32, h as f32), desktop != 0))
     }
 }
 
@@ -190,7 +195,7 @@ impl LiveView {
             }
             _ => (std::ptr::null(), 0, 0, 0),
         };
-        let ok = unsafe {
+        let placed = unsafe {
             vesper_live_place(
                 v.0,
                 v.1.x as u32,
@@ -211,12 +216,15 @@ impl LiveView {
                 } else {
                     30
                 },
-            ) != 0
+            )
         };
-        if !ok {
+        if placed != 1 {
             *slot = None;
         }
-        ok
+        if placed == RESHAPED {
+            ui.ctx().request_repaint();
+        }
+        placed != 0
     }
 }
 
@@ -250,6 +258,11 @@ impl Drop for Preview {
 impl Preview {
     pub fn shared(&self) -> bool {
         self.viewer.is_some()
+    }
+    /// Source size, and whether the stream shows the desktop.
+    #[cfg(test)]
+    pub fn shape(&self) -> Option<(Vec2, bool)> {
+        self.viewer.as_ref().map(|v| (v.1, v.2))
     }
 
     pub fn transition(&mut self, ctx: &Context) {
@@ -330,6 +343,11 @@ impl Preview {
                 * area;
             let scale = ui.ctx().pixels_per_point();
             if let Some(viewer) = &preview.viewer {
+                let frame = if viewer.2 {
+                    framing::Frame::fit()
+                } else {
+                    frame
+                };
                 let Some((crop, r)) = frame.map(viewer.1, area) else {
                     *slot = None;
                     return false;
@@ -345,7 +363,7 @@ impl Preview {
                     (false, true) => 15,
                     _ => 30,
                 };
-                if vesper_view_place(
+                match vesper_view_place(
                     viewer.0,
                     (crop.right - crop.left) as u32,
                     (crop.bottom - crop.top) as u32,
@@ -354,9 +372,14 @@ impl Preview {
                     right - x,
                     bottom - y,
                     rate,
-                ) != 0
-                {
-                    return true;
+                ) {
+                    0 => {}
+                    RESHAPED => {
+                        *slot = None;
+                        ui.ctx().request_repaint();
+                        return true;
+                    }
+                    _ => return true,
                 }
                 preview.viewer = None;
             }

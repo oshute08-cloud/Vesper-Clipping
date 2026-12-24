@@ -1,6 +1,7 @@
 #pragma once
 #include <d3dcompiler.h>
 #include "framing.h"
+#include <map>
 
 // P15/P16. This variant has exactly one writer for each luma sample and
 // UV pair. Each SRV contains only the visible, even-width crop.
@@ -14,7 +15,9 @@ class FusedScale {
 public:
     FusedScale(ID3D11Device* device, unsigned width, const Framing& frame,
                unsigned inputWidth,unsigned inputHeight) : groupWidth(width) {
-        if (!frame.identity) {
+        // An odd source has one padded column, so it always needs the mapping.
+        const bool framed=!frame.identity || unsigned(frame.source.right-frame.source.left)!=inputWidth;
+        if (framed) {
             const RECT& s=frame.source;
             const RECT& t=frame.target;
             const float values[]={
@@ -61,9 +64,12 @@ void main(uint3 thread : SV_DispatchThreadID) {
 }
 )";
         const D3D_SHADER_MACRO defines[] = {{"GROUP_WIDTH",width==8?"8":"16"},
-            {frame.identity?nullptr:"FRAMED","1"},{nullptr,nullptr}};
-        winrt::com_ptr<ID3DBlob> code, errors;
-        auto hr = D3DCompile(program,sizeof(program)-1,"vesper",defines,nullptr,"main","cs_5_0",
+            {framed?"FRAMED":nullptr,"1"},{nullptr,nullptr}};
+        // Switching sources rebuilds this object. Compile each variant once.
+        static std::map<std::pair<unsigned,bool>,winrt::com_ptr<ID3DBlob>> compiled;
+        auto& code = compiled[{width,framed}];
+        winrt::com_ptr<ID3DBlob> errors;
+        auto hr = code ? S_OK : D3DCompile(program,sizeof(program)-1,"vesper",defines,nullptr,"main","cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
         if (FAILED(hr) && errors)
             throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));

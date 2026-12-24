@@ -28,11 +28,12 @@ static Tick now() {
 #include "stripes.h"
 #include "nvenc.h"
 #include "replay_keys.h"
-#include "deadlines.h"
 struct Signal {
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::atomic<Tick> latest{0};
 };
+#include "deadlines.h"
+#include "source_switch.h"
 struct Sample { Tick source, signal, acquired, released; };
 
 // Sample outside the deadline loop. DXGI reports this process's current
@@ -56,7 +57,7 @@ struct Footprint {
     }
 };
 
-static void verify(HWND window, DWORD pid, bool selected) {
+static void verify(HWND window, DWORD pid, bool selected, bool anywhere=false) {
     DWORD owner{};
     wchar_t name[64]{};
     if (!pid || !GetWindowThreadProcessId(window, &owner) || owner != pid ||
@@ -64,8 +65,9 @@ static void verify(HWND window, DWORD pid, bool selected) {
         throw std::runtime_error("Window identity lost");
     if (selected) {
         if (window == GetShellWindow() || window == GetDesktopWindow() ||
-            GetAncestor(window,GA_ROOT) != window || !IsWindowVisible(window) ||
-            IsIconic(window) || !wcscmp(name,L"WorkerW") || !wcscmp(name,L"Progman") ||
+            GetAncestor(window,GA_ROOT) != window ||
+            // A switching session shows the desktop while the game is hidden.
+            (!anywhere && (!IsWindowVisible(window) || IsIconic(window))) || !wcscmp(name,L"WorkerW") || !wcscmp(name,L"Progman") ||
             !wcscmp(name,L"Shell_TrayWnd") || !wcscmp(name,L"Shell_SecondaryTrayWnd"))
             throw std::runtime_error("Selected window unavailable");
     } else if (wcscmp(name,L"VesperMotionSource"))
@@ -105,7 +107,10 @@ int wmain(int argc, wchar_t** argv) try {
     const int seconds = _wtoi(argv[3]), count = _wtoi(argv[4]), interval = _wtoi(argv[5]);
     if ((continuous ? wcscmp(argv[3],L"0") != 0 : seconds < 1 || seconds > 120) || (count != 2 && count != 3) ||
         (interval != 0 && interval != 10000 && interval != 20000 && interval != 30000 && interval != 41667 && interval != 83333)) return 1;
-    verify(window, pid, selected);
+    wchar_t follow[2]{};
+    const bool switching=continuous && GetEnvironmentVariableW(L"VESPER_AUTO_SWITCH",follow,2)==1 &&
+                         follow[0]==L'1';
+    verify(window, pid, selected, switching);
     winrt::handle owner;
     if (continuous) {
         owner.attach(OpenProcess(SYNCHRONIZE,FALSE,wcstoul(argv[14],nullptr,10)));
@@ -145,11 +150,14 @@ int wmain(int argc, wchar_t** argv) try {
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device.get(), inspectable.put()));
     auto interop = winrt::get_activation_factory<cap::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     cap::GraphicsCaptureItem item{nullptr};
-    verify(window, pid, selected);
-    winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<cap::GraphicsCaptureItem>(),
-                                                 winrt::put_abi(item)));
-    const auto size = item.Size();
-    if (selected && (size.Width < 320 || size.Height < 180))
+    winrt::Windows::Graphics::SizeInt32 size{};
+    if (!switching) {
+        verify(window, pid, selected);
+        winrt::check_hresult(interop->CreateForWindow(window, winrt::guid_of<cap::GraphicsCaptureItem>(),
+                                                     winrt::put_abi(item)));
+        size = item.Size();
+    }
+    if (selected && !switching && (size.Width < 320 || size.Height < 180))
         throw std::runtime_error("Selected window too small");
     const Footprint baseline(adapter.get());
     std::array<int,4> layout{0,100,50,50};
@@ -166,8 +174,28 @@ int wmain(int argc, wchar_t** argv) try {
     if (continuous && GetEnvironmentVariableW(L"VESPER_CLIP_IMAGE",enabled,2)==1 && enabled[0]==L'1')
         logo=dir/L"overlay.rgba";
     PreviewSender preview, liveView;
-    std::unique_ptr<Conversion> conversion;
-    if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const Tick f = freq.QuadPart;
+    auto signal = std::make_shared<Signal>();
+    if (!signal->event) winrt::throw_last_error();
+    std::shared_ptr<Conversion> conversion;
+    std::unique_ptr<SourceSwitch> sources;
+    bool previewReady=false, liveReady=false;
+    if (switching) {
+        sources = std::make_unique<SourceSwitch>(window,pid,f,interval,hz,gameFirst,
+            inspectable.as<dx::Direct3D11::IDirect3DDevice>(),signal,
+            [&](int w,int h,bool desktop) {
+                // Show the whole screen. A game crop makes no sense there.
+                auto made=std::make_shared<Conversion>(d3d,w,h,true,slots,mode,0u,true,hz,
+                    desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true);
+                if (previewReady) made->subscribe(preview);
+                if (liveReady) made->subscribeLive(liveView);
+                return made;
+            });
+        conversion = sources->first();
+        size = sources->size();
+    } else if (argc >= 8) conversion = std::make_shared<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo);
     winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer, replayRequest;
     if (continuous) {
@@ -197,10 +225,12 @@ int wmain(int argc, wchar_t** argv) try {
             ResetEvent(recordRequest.get());
         }
         const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3]);
-        if (preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source))
-            conversion->subscribe(preview);
-        if (liveView.init(prefix+L"-live",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height}))
-            conversion->subscribeLive(liveView);
+        previewReady=preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source);
+        if (previewReady) conversion->subscribe(preview);
+        liveReady=liveView.init(prefix+L"-live",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height});
+        if (liveReady) conversion->subscribeLive(liveView);
+        // The desktop framing differs from the game layout used above.
+        if (switching) conversion->present(sources->desktop());
     }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
@@ -212,15 +242,19 @@ int wmain(int argc, wchar_t** argv) try {
     std::unique_ptr<StripeReader> stripes;
     if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
     Tick last_bucket = -1;
-    auto pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        count, size);
-    auto session = pool.CreateCaptureSession(item);
-    session.IsCursorCaptureEnabled(false);
+    cap::Direct3D11CaptureFramePool pool{nullptr};
+    cap::GraphicsCaptureSession session{nullptr};
+    if (!switching) {
+        pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            count, size);
+        session = pool.CreateCaptureSession(item);
+        session.IsCursorCaptureEnabled(false);
+    }
     // Allow some oversampling for irregular arrivals without paying for
     // every presentation of a high-refresh game. Keep the encode clock intact.
     int requested=gameFirst ? std::max(interval,6666666/hz) : interval;
-    if (interval) {
+    if (interval && session) {
         if (!session.try_as<cap::IGraphicsCaptureSession5>())
             throw std::runtime_error("MinUpdateInterval unavailable");
         try {
@@ -231,33 +265,30 @@ int wmain(int argc, wchar_t** argv) try {
             session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{requested});
         }
     }
-    const auto applied = session.try_as<cap::IGraphicsCaptureSession5>() ?
+    const auto applied = session && session.try_as<cap::IGraphicsCaptureSession5>() ?
         session.MinUpdateInterval().count() : -1LL;
-    auto signal = std::make_shared<Signal>();
-    if (!signal->event) winrt::throw_last_error();
-    auto subscription = pool.FrameArrived(winrt::auto_revoke, [signal](auto const&, auto const&) {
+    cap::Direct3D11CaptureFramePool::FrameArrived_revoker subscription;
+    if (pool) subscription = pool.FrameArrived(winrt::auto_revoke, [signal](auto const&, auto const&) {
         signal->latest.store(now());
         SetEvent(signal->event.get());
     });
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    const Tick f = freq.QuadPart;
     std::vector<Sample> samples;
     const size_t capacity = continuous ? 0 : (seconds + 2) * 1000;
     size_t seen = 0;
     samples.reserve(capacity);
-    verify(window, pid, selected);
+    verify(window, pid, selected, switching);
     std::unique_ptr<replay::SaveKeys> keys;
     if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0,continuous);
-    session.StartCapture();
+    if (session) session.StartCapture();
     const Tick start = now();
     if (continuous) sink->recording(recordRequest.get(),pauseRequest.get(),splitRequest.get(),fileTimer.get(),replayRequest.get(),start+f,f);
     Tick end = continuous ? INT64_MAX : start + (seconds + int(paced || every))*f;
     std::unique_ptr<DeadlinePicker> picker;
     const bool usesTimer = paced && !arrivals;
-    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected,hz);
+    if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected,hz,switching);
+    if (sources) sources->start(*picker);
     HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
                     encoder ? encoder->event() : nullptr,owner.get(),stopRequest.get(),saveRequest.get()};
     const DWORD eventCount = continuous ? 7 : 4;
@@ -268,6 +299,7 @@ int wmain(int argc, wchar_t** argv) try {
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     while (now() < end && (!picker || !picker->done())) {
         if (continuous) sink->reportRecording();
+        if (sources && !stopping && !sources->poll(now())) { stopping=true; keys->release(); }
         const DWORD result = keys
             ? MsgWaitForMultipleObjectsEx(eventCount,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
@@ -309,11 +341,12 @@ int wmain(int argc, wchar_t** argv) try {
         }
         if (usesTimer && result == WAIT_OBJECT_0+1) {
             ++timerWakes;
-            picker->wake(*conversion, stripes.get(), encoder.get());
+            picker->wake(sources ? sources->current() : *conversion, stripes.get(), encoder.get());
             continue;
         }
         if (result != WAIT_OBJECT_0+(usesTimer ? 2 : 1)) throw std::runtime_error("Counter stopped or wait failed");
         ++frameWakes;
+        if (sources) { sources->drain(*picker,seen); continue; }
         // An arrival can wake a past deadline, but the new frame cannot
         // be eligible for it. Use the same two-slot selection policy.
         if (arrivals) picker->wake(*conversion, nullptr, nullptr);
@@ -355,10 +388,16 @@ int wmain(int argc, wchar_t** argv) try {
     if (encoder) encoder->finish(dir);
     if (sink) sink->finish();
     if (geometry) stripes->stageGeometry(d3d, conversion->convertedTexture());
-    const unsigned converted = conversion ? conversion->finish() : 0;
+    unsigned converted = 0;
+    if (sources) {
+        if (auto last=picker->release()) conversion=std::move(last);
+        conversion->finish();
+        converted = picker->submitted();
+        sources->close();
+    } else if (conversion) converted = conversion->finish();
     if (geometry && converted == 0) throw std::runtime_error("No converted geometry sample");
-    session.Close();
-    pool.Close();
+    if (session) session.Close();
+    if (pool) pool.Close();
     if (encoder && encoder->close()) throw std::runtime_error("NVENC teardown failed");
     if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
     if (!continuous) {
@@ -375,9 +414,11 @@ int wmain(int argc, wchar_t** argv) try {
     if (continuous) printf("\"game_first\":%s,\"gpu_priority_lowered\":%s,\"input_frames\":%zu,",
                            gameFirst?"true":"false",gpuLowered?"true":"false",seen);
     printf("\"timer_wakes\":%u,\"frame_wakes\":%u,\"wait_timeouts\":%u,",timerWakes,frameWakes,timeouts);
+    if (sources) sources->report();
     if (conversion) conversion->report();
     if (encoder) encoder->report();
     encoder.reset();
+    sources.reset();
     conversion.reset();
     const Footprint released(adapter.get());
     baseline.report("before_pool");

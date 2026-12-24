@@ -8,6 +8,7 @@ struct alignas(8) PreviewLink {
     volatile LONG64 token, heartbeat;
     volatile LONG rate;
     LONG width, height;
+    LONG desktop; // Uses the whole screen instead of the clip framing.
 };
 struct PreviewMap {
     HANDLE file{};

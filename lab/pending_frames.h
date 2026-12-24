@@ -9,6 +9,10 @@ namespace replay {
 constexpr bool canCatchUp(int64_t lag, int64_t hz) {
     return lag >= 0 && lag*4 <= hz;
 }
+// Opening another source can take longer than an ordinary scheduler delay.
+constexpr bool canCatchUpSwitch(int64_t lag, int64_t hz) {
+    return lag >= 0 && lag <= hz;
+}
 struct Pending {
     int64_t stamp, acquired;
     size_t sample;

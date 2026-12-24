@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <memory>
 #include <optional>
 #include "pending_frames.h"
 
@@ -23,6 +24,13 @@ class DeadlinePicker {
     std::vector<Choice> choices;
     winrt::handle timer;
     unsigned copies = 0, replaced = 0, tooFar = 0;
+    // A switching session can sit on a still desktop, where Windows sends no
+    // frames. Keep the newest image for as long as nothing changes.
+    const bool patient;
+    Tick newest = -1;
+    unsigned submits = 0;
+    bool incomingDesktop = false;
+    std::shared_ptr<Conversion> shown, incoming;
 
     Tick deadline(Tick k) const { return origin + k*frequency/rate; }
     Tick stampLimit(Tick due) const {
@@ -36,9 +44,10 @@ class DeadlinePicker {
             winrt::throw_last_error();
     }
 public:
-    DeadlinePicker(Tick first, Tick f, int seconds, bool timed, bool allowRepeat=false, int hz=120)
+    DeadlinePicker(Tick first, Tick f, int seconds, bool timed, bool allowRepeat=false, int hz=120,
+                   bool switching=false)
         : origin(first), frequency(f), slots(seconds ? seconds*hz : INT32_MAX), rate(hz),
-          repeat(allowRepeat), trace(seconds!=0) {
+          repeat(allowRepeat), trace(seconds!=0), patient(switching) {
         if (timed) {
             timer.attach(CreateWaitableTimerExW(nullptr, nullptr,
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
@@ -50,16 +59,30 @@ public:
     HANDLE event() const { return timer.get(); }
     bool done() const { return next == slots; }
     Tick limit() const { return slots; }
+    unsigned submitted() const { return submits; }
+    // Take over after the next fresh frame. Until then deadlines repeat the
+    // image still held by the outgoing source.
+    void use(std::shared_ptr<Conversion> source, bool desktop) {
+        for (auto& c : candidates) c.reset();
+        incoming = std::move(source);
+        incomingDesktop = desktop;
+    }
+    std::shared_ptr<Conversion> release() {
+        incoming = nullptr;
+        return std::exchange(shown,nullptr);
+    }
 
     void receive(Conversion& gpu, cap::Direct3D11CaptureFrame const& frame,
                  size_t sample, Tick stamp, Tick acquired) {
         // Lab mode uses two fixed slots. Selected windows can queue a spare.
+        if (patient) newest = stamp = std::max(stamp,newest+1);
         if (stamp <= lastStamp || done()) return;
         Tick k = next;
         if (stamp > stampLimit(deadline(k)) || acquired > deadline(k)) ++k;
         if (k >= slots || stamp > stampLimit(deadline(k)) || acquired > deadline(k)) {
             ++tooFar;
-            return;
+            // The last frame before a screen goes still must not be lost.
+            if (!patient) return;
         }
         auto index = static_cast<unsigned>(k % 2);
         if (repeat) index = replay::destination(candidates, previous, k>next,
@@ -83,7 +106,8 @@ public:
         Tick current = ((t-origin+1)*rate-1)/frequency;
         // After brief scheduler delays submit the outstanding slots in order.
         // Each slot still uses its own eligibility cutoff. Never compress time.
-        if (!trace && current>next && replay::canCatchUp(current-next,rate)) {
+        if (!trace && current>next && (patient ? replay::canCatchUpSwitch(current-next,rate)
+                                               : replay::canCatchUp(current-next,rate))) {
             current=next;
         }
         if (repeat && current != next) throw std::runtime_error("Capture deadline missed");
@@ -113,15 +137,21 @@ public:
         // In selected-window mode retain the last GPU input for slower games.
         // A pending future candidate overwrites its texture, so never reuse it.
         if (repeat && best < 0 && previous >= 0 && !candidates[previous] &&
-            stampLimit(due)-lastStamp < (trace ? 5000000 : 10000000) && encoder && (!trace || encoder->available())) {
-            gpu.submit(static_cast<unsigned>(previous),encoder->index());
+            (patient || stampLimit(due)-lastStamp < (trace ? 5000000 : 10000000)) && encoder && (!trace || encoder->available())) {
+            (shown ? *shown : gpu).submit(static_cast<unsigned>(previous),encoder->index());
+            ++submits;
             encoder->encode(current);
             ++repeats;
             row = -2;
         }
         if (best >= 0 && (!encoder || !trace || encoder->available())) {
             previous = best;
+            if (incoming) {
+                shown = std::move(incoming);
+                shown->present(incomingDesktop);
+            }
             gpu.submit(static_cast<unsigned>(best),encoder ? encoder->index() : 0);
+            ++submits;
             if (encoder) encoder->encode(current);
             if (stripes) stripes->enqueue(gpu.convertedTexture(), current);
             row = static_cast<long long>(candidates[best]->sample);
@@ -130,7 +160,7 @@ public:
         if (repeat && row == -1) throw std::runtime_error(trace ? "Source stalled or encoder busy" : "Source frame timeout");
         // Prioritise encoder submission. Both the fresh and repeated frame
         // paths retain the selected input until the next acquisition.
-        if (!trace && repeat && previous>=0) gpu.publishPreview(static_cast<unsigned>(previous));
+        if (!trace && repeat && previous>=0) (shown ? *shown : gpu).publishPreview(static_cast<unsigned>(previous));
         if (trace) choices.push_back({current, due, t, now(), row});
         for (auto& c : candidates)
             if (c && c->stamp <= lastStamp) c.reset();
