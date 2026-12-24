@@ -447,7 +447,7 @@ impl Recorder {
             .env("VESPER_AUDIO", self.audio_label().replace(" + ", ","))
             .env("VESPER_CLIP_KEY", self.hotkey.0.to_string())
             .current_dir(&base)
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(DETACHED_PROCESS)
             .args([
                 "-B",
                 "lab/selected.py",
@@ -1508,7 +1508,7 @@ impl Recorder {
                     format!("{}   ·   10s parts", self.timer_label())
                 } else {
                     format!(
-                        "≈ {:.1} GB/hour   ·   Starts at next keyframe",
+                        "≤ {:.1} GB/hour   ·   Starts at next keyframe",
                         f32::from(self.profile.mbps) * 0.45
                     )
                 };
@@ -1527,7 +1527,7 @@ impl Recorder {
                     x,
                     562.,
                     format!(
-                        "Replay ≈ {} MB   ·   Disk ≈ {:.1} GB/hour",
+                        "Replay ≤ {} MB   ·   Disk ≤ {:.1} GB/hour",
                         u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8,
                         f32::from(self.profile.mbps) * 0.45
                     ),
@@ -1549,7 +1549,7 @@ impl Recorder {
                     x + 402.,
                     512.,
                     format!(
-                        "≈ {} MB",
+                        "≤ {} MB",
                         u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
                     ),
                     19.,

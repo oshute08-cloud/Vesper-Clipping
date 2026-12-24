@@ -23,6 +23,46 @@ class AudioTests(unittest.TestCase):
         t.append(1_200_000_000, 1, 1, b'ijkl'*480)
         self.assertEqual(len(t.packets),1)
 
+    def test_only_silence_and_dither_are_shared(self):
+        from types import SimpleNamespace
+        def packet(second, pcm, peak):
+            return struct.pack('<QQIIQQq', 10000000*second, 0, len(pcm)//4, 0, peak, len(pcm)//4, 0)+pcm
+        quiet, dither, loud = bytes(1920), b'\1\0\xff\xff'*480, b'\2\0\0\0'*480
+        t = sound.Track('Game')
+        opened = struct.pack('<QQIIQQq', 0, 0, 0, 0, 1, 0, 0)
+        t.read(SimpleNamespace(stdout=io.BytesIO(b'PCM3'+opened+packet(1, quiet, 0)+packet(2, dither, 1)
+                                                 +packet(3, loud, 2)+packet(4, bytes(1924), 0))))
+        kept = [data for _, _, data in t.packets]
+        self.assertIs(kept[0], kept[1])
+        self.assertEqual(kept, [quiet, quiet, loud, bytes(1924)])
+        self.assertEqual(t.cut(3*48000, 480), (loud, 0))
+
+    def test_retention_extends_only_while_a_save_can_wait(self):
+        from unittest.mock import patch
+        audio = sound.Audio(15)
+        track = sound.Track('Game', audio.steady, audio.longest)
+        audio.tracks.append(track)
+        def feed(first, last):
+            for i in range(first*100, last*100):
+                track.append(100000*i+10000000, 0, 0, b'abcd'*480)
+        def held():
+            return (track.end-track.packets[0][0])/48000
+        feed(0, 60)
+        self.assertAlmostEqual(held(), 19, delta=.1)
+        with patch.object(sound, 'SAVE_DELAY', .3):
+            audio.hold()
+            feed(60, 120)
+            self.assertAlmostEqual(held(), 55, delta=.1)
+            audio.timer.join(5)
+        feed(120, 121)
+        self.assertAlmostEqual(held(), 19, delta=.1)
+        # A complete history is available without a hold, including alignment.
+        self.assertEqual(track.cut(track.end-16*48000, 16*48000)[1], 0)
+        audio.hold()
+        audio.close()
+        audio.hold()
+        self.assertFalse(audio.timer.is_alive() and not audio.timer.finished.is_set())
+
     def test_native_peak_and_legacy_reader(self):
         from types import SimpleNamespace
         pcm = struct.pack('<hh', -32768, 5)

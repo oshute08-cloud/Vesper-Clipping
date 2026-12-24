@@ -31,6 +31,28 @@ Session window-1798062730610385800 overlapped a Rocket League session. At 2560 �
 
 Compare replay off, Standard and Game first at the same Rocket League frame cap, map and graphics settings. Check game frame-time percentiles separately from recorder repeats, and use the game's network indicators for packet loss. Include steady play and a hotkey save as separate intervals.
 
+## Memory · 24 December 2026
+
+`lab/memory_probe.py` plays a local clip in a window, records it through the desktop bridge and samples private working set across the recorder processes. The motion counter compresses too well for this test. These are single runs on one source clip at 1080p120, 40 Mbps with game audio. The app window is not included.
+
+| Private working set (MB) | Before | After |
+| --- | ---: | ---: |
+| 60 s replay, buffer full | 388.0 | 362.7 |
+| 60 s replay, peak during two overlapping saves | 505.5 | 449.2 |
+| 60 s replay, after saves | 402.1 | 378.8 |
+| 15 s replay of a quiet scene, encoder change alone | 134.5 | 112.8 |
+
+- **Quality target.** Replay uses VBR with target quality 20. The selected bitrate is now a ceiling. The quiet scene averaged 27–28 Mbps instead of 38.7. Busy scenes still reach the ceiling and keep their full size.
+- **Audio.** Each route keeps the history plus 4 s, down from 40 s extra. A save or recording part restores the longer window for 40 s so that a queued save keeps its sound. Packets with a peak of at most one 16-bit step share one silent block.
+- **Pages.** Spare replay pages above one GOP return to Windows after a save or burst. Page lists move to the next group, which restores zero steady allocations in `arena_bench`.
+- **Processes.** Helpers run detached, without a console host. Boundary checks decode on one thread.
+
+The rate study used P1 H.264 through FFmpeg on six 5 s gameplay excerpts recorded at 138–265 Mbps. On the quiet excerpt, quality 20 used 29.07 Mbps against 40.28 for CBR, with VMAF 96.59 against 96.44 and SSIM 0.9973 against 0.9969. On the other five, mean VMAF differed by at most 0.10. The lowest 1% of frames ranged from 1.10 lower to 2.07 higher. HEVC at 28 Mbps, AV1 at 26 Mbps and H.264 P3–P5 at 34–36 Mbps all scored below 40 Mbps P1 in three busy excerpts, so none reduces memory at equal quality there.
+
+Preventing D3D11 driver threading saved under 1 MB and was not kept. Compressed video is about 300 MB per busy minute at 40 Mbps. Below that needs a shorter history or a lower bitrate. Game frame times were not measured.
+
+Run `python -B lab/memory_probe.py <clip.mp4>` for the full test, or add `--profile 120,40,15 --quick` for startup cost.
+
 ## Repeat
 
 1. Open the main release, keep Capture visible and disable preview. Use the default profile and game audio only.

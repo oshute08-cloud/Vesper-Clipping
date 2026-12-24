@@ -96,8 +96,15 @@ class NvEncoder {
         config.frameIntervalP = 1;
         config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         auto& rc = config.rcParams;
-        rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         rc.averageBitRate = rc.maxBitRate = mbps*1000000;
+        if (sink) {
+            // The chosen bitrate is a ceiling. Quiet scenes stop at a quality
+            // target instead of filling replay memory with invisible detail.
+            rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+            rc.averageBitRate = 0;
+            rc.targetQuality = 20;
+            rc.targetQualityLSB = 0;
+        } else rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = rc.enableTemporalAQ = rc.enableAQ = 0;
         rc.lookaheadDepth = 0;

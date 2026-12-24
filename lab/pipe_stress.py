@@ -15,7 +15,7 @@ def trial(fixture, batch, fault=False, save=True):
     events = []
     original = replay.mux
 
-    def writer(source, size, path, frames, length):
+    def writer(source, size, path, frames, length, **_):
         if fault and not events:
             # Exercise failed writes after consuming a prefix from a real lease.
             source.read(262144)

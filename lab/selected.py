@@ -135,6 +135,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         nonlocal interruption
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
+            if msg.startswith('PART_') or (msg.startswith('F8 #') and ' accepted ' in msg):
+                audio.hold()
             if msg in ('PART_ON', 'PART_PAUSED', 'PART_TIMED', 'PART_OFF', 'PART_FAILED',
                        'REPLAY_ON', 'REPLAY_OFF'):
                 event(msg.lower().replace('_', '-'))

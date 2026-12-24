@@ -31,6 +31,7 @@ class Pipe {
     static constexpr unsigned recordingSeconds=11;
     const unsigned replaySeconds;
     bool replaying=true;
+    size_t spare{};
     Slot replayStart{}, floors[2]{};
     const char* replayNotice{};
     static bool on(HANDLE event) { return WaitForSingleObject(event,0)==WAIT_OBJECT_0; }
@@ -203,7 +204,8 @@ public:
             switchReplay(slot);
         }
         history.append(gen,slot,data,n);
-        if (!replaying) history.trim(8);
+        if (slot%rate==0) spare=history.working();
+        history.trim(8,spare);
         last=slot;
         lastReady=ready;
         if (marks.empty() || marks.front() != slot) return;

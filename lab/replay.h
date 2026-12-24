@@ -85,8 +85,7 @@ class History {
     };
     const size_t pageSize, limit, reserve;
     std::vector<std::shared_ptr<Page>> retired;
-    // Up to two minutes and one extra closed GOP. Reuse each group's page
-    // vector when it wraps, including the capacity acquired during warm-up.
+    // Up to two minutes and one extra closed GOP.
     std::array<Group,121> groups{};
     size_t head{}, visible{};
     Group& group(size_t i) { return groups[(head+i)%groups.size()]; }
@@ -117,6 +116,10 @@ class History {
         g.pages.clear();
         g.bytes=0;
         g.sealed=false;
+        // Hand the grown page list to the next group. A slot which has never
+        // been used would otherwise grow one on the capture thread.
+        auto& fresh=group(visible%groups.size());
+        if (fresh.pages.capacity()<g.pages.capacity()) fresh.pages.swap(g.pages);
         head=(head+1)%groups.size();
         --visible;
     }
@@ -172,8 +175,16 @@ public:
     }
     // Shorten or restore the retained range. Groups retire on later appends.
     void retain(unsigned length) { seconds=length; }
+    // Enough for the next GOP to reuse what the last one released. Anything
+    // above that is left over from a save, a burst or a longer history.
+    size_t working() const {
+        size_t most=0;
+        for (size_t i=0;i<visible;++i)
+            most=std::max(most,groups[(head+i)%groups.size()].pages.size());
+        return most+8;
+    }
     // Return spare pages to Windows a few at a time, keeping some for reuse.
-    void trim(size_t count, size_t spare=64) {
+    void trim(size_t count, size_t spare) {
         for (size_t i=retired.size(); i && count && retired.size()>spare; --i) {
             if (retired[i-1].use_count()!=1) continue;
             if (i!=retired.size()) std::swap(retired[i-1],retired.back());

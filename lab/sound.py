@@ -11,13 +11,20 @@ import uuid
 
 RATE = 48000
 ROUTES = ('Game', 'Mic', 'Discord')
+# No console host process for each hidden helper.
+DETACHED = getattr(sp, 'DETACHED_PROCESS', 0)
+# A save can wait behind another one. Keep the older audio only while it may.
+SAVE_DELAY = 40
+# Covers keyframe alignment, the trailing audio event and save admission.
+MARGIN = 4
 
 
 class Track:
-    def __init__(self, name, retention=100):
+    def __init__(self, name, retention=100, longest=None):
         self.retention = retention
         self.name = name
-        self.packets = deque(maxlen=retention*200)
+        self.packets = deque(maxlen=(longest or retention)*200)
+        self.silence = {}
         self.lock = threading.Lock()
         self.end = self.missing = self.discontinuities = 0
         self.live = False
@@ -25,6 +32,13 @@ class Track:
         self.reconnects = self.adjusted = self.ppm = 0
         self.peak = 0
         self.buffered = 0
+
+    def quiet(self, size):
+        # Reference one copy of silence per packet length. Clock correction
+        # varies the length by a few samples only.
+        if len(self.silence) < 64:
+            return self.silence.setdefault(size, bytes(size))
+        return self.silence.get(size) or bytes(size)
 
     def append(self, stamp, position, flags, data, peak=None):
         # Audio timestamps use QPC in 100 ns units. Ignore packets the
@@ -95,6 +109,9 @@ class Track:
                     pcm = source.read(frames*4)
                     if len(pcm) != frames*4:
                         break
+                    # The mixer dithers a muted stream by one step (-90 dB).
+                    if peak and peak[0] <= 1:
+                        pcm = self.quiet(len(pcm))
                     self.append(stamp, position, flags, pcm, *peak)
             finally:
                 self.live = self.retrying = False
@@ -122,7 +139,7 @@ def pin_microphone(binary):
     if 'Mic' not in os.environ.get('VESPER_AUDIO', '').split(',') or os.environ.get('VESPER_MIC_ID'):
         return
     try:
-        result = sp.check_output([binary, '--default'], creationflags=sp.CREATE_NO_WINDOW,
+        result = sp.check_output([binary, '--default'], creationflags=DETACHED,
                                  timeout=3, stderr=sp.DEVNULL)
         os.environ['VESPER_MIC_ID'] = result.decode('utf-16-le').split('\0')[0]
     except (OSError, sp.SubprocessError, UnicodeError):
@@ -131,21 +148,45 @@ def pin_microphone(binary):
 
 class Audio:
     def __init__(self, history=60):
-        self.retention = history+40
+        self.steady = history+MARGIN
+        self.longest = history+SAVE_DELAY
         self.tracks = []
         self.workers = []
+        self.lock = threading.Lock()
+        self.timer = None
+        self.closed = False
+
+    def hold(self):
+        """Keep audio for a queued save. Every new save or part extends this."""
+        with self.lock:
+            if self.closed:
+                return
+            if self.timer:
+                self.timer.cancel()
+            for track in self.tracks:
+                track.retention = self.longest
+            self.timer = threading.Timer(SAVE_DELAY, self.relax)
+            self.timer.daemon = True
+            self.timer.start()
+
+    def relax(self):
+        # Ignore a timer which fired while a newer hold was replacing it.
+        with self.lock:
+            if threading.current_thread() is self.timer:
+                for track in self.tracks:
+                    track.retention = self.steady
 
     def start(self, binary, pid, born, owner):
         for name in ROUTES:
             if name not in os.environ.get('VESPER_AUDIO', '').split(','):
                 continue
-            track = Track(name, self.retention)
+            track = Track(name, self.steady, self.longest)
             self.tracks.append(track)
             if name == 'Mic' and not os.environ.get('VESPER_MIC_ID'):
                 continue
             try:
                 child = sp.Popen([binary, name, str(pid), str(born), str(owner), str(os.getpid())],
-                                 creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.DEVNULL)
+                                 creationflags=DETACHED, stdout=sp.PIPE, stdin=sp.DEVNULL)
             except OSError:
                 continue
             worker = threading.Thread(target=track.read, args=(child,), daemon=True)
@@ -153,6 +194,10 @@ class Audio:
             worker.start()
 
     def close(self):
+        with self.lock:
+            self.closed = True
+            if self.timer:
+                self.timer.cancel()
         for child, worker in self.workers:
             try:
                 child.wait(timeout=1)

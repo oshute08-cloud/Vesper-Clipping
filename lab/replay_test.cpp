@@ -3,6 +3,7 @@
 #include <cassert>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -117,6 +118,35 @@ void switchable() {
     assert(h.snapshot(-1,9600).first==10800);
 }
 
+// A slow save pins evicted pages. Release them afterwards, and never cycle
+// allocations while the bitrate is steady.
+void settles() {
+    History h(32,1000000,32);
+    size_t spare=0;
+    auto feed = [&](Slot from, Slot to) {
+        for (Slot i=from; i<to; ++i) {
+            const auto data=packet(i,0);
+            h.append(0,i,data.data(),data.size());
+            if (i%120==0) spare=h.working();
+            h.trim(8,spare);
+        }
+    };
+    feed(0,9600);
+    const size_t steady=h.allocated();
+    auto pin=std::optional(h.snapshot());
+    Bytes expected=flatten(*pin);
+    feed(9600,12000);
+    assert(h.allocated()>steady*5/4 && flatten(*pin)==expected);
+    pin.reset();
+    feed(12000,12600);
+    assert(h.allocated()<=steady+16*32);
+    const size_t settled=h.allocated();
+    for (Slot i=12600;i<14400;++i) {
+        feed(i,i+1);
+        assert(h.allocated()+8*32>=settled && h.allocated()<=settled+8*32);
+    }
+}
+
 // Optional input from the original 7200-frame M1 NVENC probe.
 void fixture(const char* folder) {
     std::ifstream stream(std::string(folder)+"/native.h264",std::ios::binary);
@@ -198,6 +228,7 @@ int main(int argc, char** argv) {
     assert(std::string(admission(32,600,31,2))=="busy");
     exercise();
     switchable();
+    settles();
     if (argc==2) fixture(argv[1]);
     std::cout<<"Replay history checks passed\n";
 }

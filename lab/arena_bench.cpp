@@ -36,7 +36,7 @@ static void run(size_t page, unsigned rate) {
     std::vector<double> us;
     us.reserve(1200);
     std::optional<Clip> first, second;
-    size_t slack=0, pinned=0;
+    size_t slack=0, pinned=0, spare=0;
     allocations=0;
     for (Slot i=0; i<96*120; ++i) {
         const auto k = static_cast<size_t>(i%120);
@@ -44,6 +44,8 @@ static void run(size_t page, unsigned rate) {
         measuring=i>=75*120 && i<85*120;
         const auto before=Clock::now();
         h.append(0,i,k?delta.data():idr.data(),n);
+        if (!k) spare=h.working();
+        h.trim(8,spare);
         const auto after=Clock::now();
         if (measuring) us.push_back(std::chrono::duration<double,std::micro>(after-before).count());
         measuring=false;

@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'target' / 'release'
 FF = ROOT / '.tools' / 'ffmpeg.exe'
 PROBE = FF.with_name('ffprobe.exe')
-HIDDEN = getattr(sp, 'CREATE_NO_WINDOW', 0)
+# Detached helpers need no console host. Each one costs a few megabytes.
+HIDDEN = getattr(sp, 'DETACHED_PROCESS', 0)
 
 
 def writer_flags():
@@ -63,7 +64,7 @@ def validate(path, frames, fps=120):
     for index in {0, frames-1}:
         # Seek just before the requested PTS to avoid rounding past the end.
         pixel = sp.check_output([
-            FF, '-v', 'error', '-xerror', '-nostdin', '-ss', str(max(0, index-.25)/fps),
+            FF, '-v', 'error', '-xerror', '-nostdin', '-threads', '1', '-ss', str(max(0, index-.25)/fps),
             '-protocol_whitelist', 'file', '-f', 'mov', '-i', path, '-frames:v', '1', '-vf', 'crop=2:2:0:0,format=gray',
             '-f', 'rawvideo', 'pipe:1'], timeout=15, creationflags=writer_flags())
         if len(pixel) != 4:
@@ -236,6 +237,8 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
                 or not 0 < size <= 480000000 or freq <= 0 or not origin <= mark <= ready
                 or (mark-origin)*fps > last*freq or (mark-origin)*fps <= (last-1)*freq):
             raise ValueError('Invalid live replay timing or extent')
+        if part and audio:
+            audio.hold()
         payload = Payload(source, size)
         # Keep UI events ASCII-only. The destination folder can contain Unicode.
         filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
