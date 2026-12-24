@@ -171,6 +171,12 @@ pub(super) struct Recorder {
     #[serde(skip)]
     preview: Option<preview::Preview>,
     #[serde(skip)]
+    pub preview_full: bool,
+    #[serde(skip)]
+    was_full: bool,
+    #[serde(skip)]
+    moved: Option<Instant>,
+    #[serde(skip)]
     covered: bool,
     routes: Routes,
     pub mix: mixer::Mix,
@@ -611,6 +617,75 @@ impl Recorder {
             ctx.request_repaint_after(interval.saturating_sub(self.last_read.unwrap().elapsed()));
         }
     }
+    fn zoom_preview(&mut self, ctx: &Context) {
+        if !self.preview_full {
+            self.was_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        }
+        self.preview_full = !self.preview_full;
+        self.moved = Some(Instant::now());
+        if let Some(preview) = &mut self.preview {
+            preview.transition(ctx);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+            self.preview_full || self.was_full,
+        ));
+        ctx.request_repaint();
+    }
+    pub fn immersive(&mut self, ctx: &Context, owner: usize) {
+        if self.chosen.is_none()
+            || ctx.input(|i| {
+                i.key_pressed(Key::Escape) || i.key_pressed(Key::F) || i.key_pressed(Key::F11)
+            })
+        {
+            self.zoom_preview(ctx);
+            return;
+        }
+        if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()) {
+            self.moved = Some(Instant::now());
+        }
+        let reveal = self
+            .moved
+            .is_none_or(|t| t.elapsed() < Duration::from_secs(2));
+        if reveal {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        let amount = if ctx.style().animation_time > 0. {
+            ctx.animate_bool_with_time(Id::new("preview-tools"), reveal, 0.22)
+        } else {
+            f32::from(reveal)
+        };
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                let mut area = ui.max_rect();
+                let exit = rect(area.center().x - 105., area.bottom() - 58., 210., 44.);
+                area.max.y -= 72. * amount;
+                let w = self.chosen.as_ref().unwrap();
+                if !preview::Preview::show(
+                    &mut self.preview,
+                    owner,
+                    w.handle,
+                    ui,
+                    area,
+                    self.framing_draft.unwrap_or(self.layouts).current(),
+                ) {
+                    self.zoom_preview(ctx);
+                    return;
+                }
+                if amount > 0. {
+                    ui.multiply_opacity(amount);
+                } else {
+                    ctx.set_cursor_icon(CursorIcon::None);
+                }
+                if (amount > 0. && button(ui, exit, "Exit fullscreen", false))
+                    || ui
+                        .interact(area, Id::new("exit-preview"), Sense::click())
+                        .double_clicked()
+                {
+                    self.zoom_preview(ctx);
+                }
+            });
+    }
     pub fn hide_preview(&mut self) {
         self.preview = None;
     }
@@ -618,398 +693,451 @@ impl Recorder {
     pub fn show(&mut self, ui: &mut Ui, lib: &mut library::Library, blocked: bool) {
         let (dx, dy) = extra(ui);
         let x = 944. + dx;
-        panel(ui, rect(24., 86., 872. + dx, 694. + dy));
-        if self.open && !self.active {
-            self.hide_preview();
-            text(ui, 54., 134., "Choose a game window", 27., WHITE);
-            if button(ui, rect(538. + dx, 112., 152., 42.), "Back", false) {
-                self.open = false;
-            }
-            if button(ui, rect(710. + dx, 112., 152., 42.), "Refresh", false) {
-                self.refresh();
-            }
-            text(
+        {
+            let mut audio = widgets::section(ui, 4);
+            let mut zone = widgets::section(ui, 0);
+            let ui = &mut zone;
+            panel(
                 ui,
-                54.,
-                182.,
-                "Select a visible window, then start replay when ready.",
-                19.,
-                MUTED,
+                rect(
+                    24.,
+                    86.,
+                    872. + dx,
+                    if self.open { 694. + dy } else { 495. + dy },
+                ),
             );
-            if self.targets.is_empty() {
+            if self.open && !self.active {
+                self.hide_preview();
+                text(ui, 54., 134., "Choose a game window", 27., WHITE);
+                if button(ui, rect(538. + dx, 112., 152., 42.), "Back", false) {
+                    self.open = false;
+                }
+                if button(ui, rect(710. + dx, 112., 152., 42.), "Refresh", false) {
+                    self.refresh();
+                }
                 text(
                     ui,
                     54.,
-                    260.,
-                    "Open your game, then refresh this list.",
-                    21.,
+                    182.,
+                    "Select a visible window, then start replay when ready.",
+                    19.,
                     MUTED,
                 );
-            }
-            for (i, w) in self.targets.iter().skip(self.page * 7).take(7).enumerate() {
-                let r = rect(52., 222. + i as f32 * 65., 814. + dx, 52.);
-                let selected = self.chosen.as_ref() == Some(w);
-                let label = short(&w.label, 44);
-                if button(
-                    ui,
-                    r,
-                    if selected {
-                        format!("✓   {label}")
-                    } else {
-                        label
-                    },
-                    selected,
-                ) {
-                    self.chosen = Some(w.clone());
-                    self.identity = Some((w.handle, w.pid, w.born));
-                    self.open = false;
-                    self.status = "Window selected".into();
-                    break;
-                }
-            }
-            if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
-                self.page -= 1;
-            }
-            if (self.page + 1) * 7 < self.targets.len()
-                && button(ui, rect(725. + dx, 706. + dy, 135., 43.), "Next", false)
-            {
-                self.page += 1;
-            }
-        } else {
-            let title = short(self.title(), 30);
-            if self.active {
-                text(
-                    ui,
-                    54.,
-                    132.,
-                    if title.is_empty() {
-                        "Window unavailable"
-                    } else {
-                        &title
-                    },
-                    23.,
-                    WHITE,
-                );
-            } else if button(
-                ui,
-                rect(52., 109., 542. + dx, 46.),
-                if title.is_empty() {
-                    "Select game window     ›".into()
-                } else {
-                    format!("{title}     ›")
-                },
-                false,
-            ) {
-                self.refresh();
-                self.open = true;
-            }
-            let old = self.profile;
-            if button(
-                ui,
-                rect(616. + dx, 109., 250., 46.),
-                if self.profile.preview {
-                    "Disable preview"
-                } else {
-                    "Enable preview"
-                },
-                false,
-            ) {
-                self.profile.preview = !self.profile.preview;
-            }
-            let area = rect(52., 174., 814. + dx, 412. + dy);
-            ui.painter().rect_filled(area, 16, Color32::from_gray(8));
-            let hint = if self.mixer.open && !self.active {
-                self.hide_preview();
-                if !self.mixer.show(ui, area, &mut self.mix, self.routes.0[0]) {
-                    self.feedback =
-                        Some((Instant::now(), "Could not save audio preferences".into()));
-                }
-                ""
-            } else if !self.profile.preview {
-                "Preview off"
-            } else if self.covered {
-                "Preview paused while covered"
-            } else if let Some(w) = &self.chosen {
-                if blocked
-                    || self.controls
-                    || self.editor.open
-                    || self.open
-                    || preview::Preview::show(
-                        &mut self.preview,
-                        lib.owner,
-                        w.handle,
+                if self.targets.is_empty() {
+                    text(
                         ui,
-                        area.shrink(8.),
-                        self.framing_draft.unwrap_or(self.layouts).current(),
-                    )
-                {
-                    ""
-                } else {
-                    "Preview unavailable · Check that the window is visible"
-                }
-            } else {
-                "Select a game window above to preview it"
-            };
-            if !hint.is_empty() || blocked || self.controls || self.editor.open || self.open {
-                self.hide_preview();
-            }
-            ui.painter().text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                hint,
-                FontId::proportional(19.),
-                MUTED,
-            );
-            if self.framing_draft.is_some() {
-                if self
-                    .layouts
-                    .edit(ui, dx, dy, &mut self.framing_draft)
-                    .is_err()
-                {
-                    self.feedback = Some((Instant::now(), "Unable to save framing".into()));
-                }
-            } else {
-                text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
-                if !self.active
-                    && button(
-                        ui,
-                        rect(460. + dx, 599. + dy, 194., 39.),
-                        "Clip framing",
-                        false,
-                    )
-                {
-                    self.mixer.open = false;
-                    self.framing_draft = Some(self.layouts);
-                }
-                if self.active {
-                    right(
-                        ui,
-                        864. + dx,
-                        619. + dy,
-                        "Stop to change sources",
-                        17.,
+                        54.,
+                        260.,
+                        "Open your game, then refresh this list.",
+                        21.,
                         MUTED,
+                    );
+                }
+                for (i, w) in self.targets.iter().skip(self.page * 7).take(7).enumerate() {
+                    let r = rect(52., 222. + i as f32 * 65., 814. + dx, 52.);
+                    let selected = self.chosen.as_ref() == Some(w);
+                    let label = short(&w.label, 44);
+                    if button(
+                        ui,
+                        r,
+                        if selected {
+                            format!("✓   {label}")
+                        } else {
+                            label
+                        },
+                        selected,
+                    ) {
+                        self.chosen = Some(w.clone());
+                        self.identity = Some((w.handle, w.pid, w.born));
+                        self.open = false;
+                        self.status = "Window selected".into();
+                        break;
+                    }
+                }
+                if self.page > 0 && button(ui, rect(52., 706. + dy, 135., 43.), "Previous", false) {
+                    self.page -= 1;
+                }
+                if (self.page + 1) * 7 < self.targets.len()
+                    && button(ui, rect(725. + dx, 706. + dy, 135., 43.), "Next", false)
+                {
+                    self.page += 1;
+                }
+            } else {
+                let title = short(self.title(), 25);
+                if self.active {
+                    text(
+                        ui,
+                        54.,
+                        132.,
+                        if title.is_empty() {
+                            "Window unavailable"
+                        } else {
+                            &title
+                        },
+                        23.,
+                        WHITE,
                     );
                 } else if button(
                     ui,
-                    rect(670. + dx, 599. + dy, 194., 39.),
-                    "Audio mixer",
-                    self.mixer.open,
-                ) {
-                    if self.mixer.open {
-                        self.mixer.open = false;
+                    rect(
+                        52.,
+                        109.,
+                        if self.profile.preview && self.chosen.is_some() && !self.mixer.open {
+                            404. + dx
+                        } else {
+                            542. + dx
+                        },
+                        46.,
+                    ),
+                    if title.is_empty() {
+                        "Select game window     ›".into()
                     } else {
-                        self.hide_preview();
-                        self.mixer.refresh();
-                    }
+                        format!("{title}     ›")
+                    },
+                    false,
+                ) {
+                    self.refresh();
+                    self.open = true;
                 }
-                self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
-                if self.armed
-                    && draw_button(
-                        ui,
-                        rect(54., 712. + dy, 372., 46.),
-                        "Save replay".into(),
-                        true,
-                        Some(self.hotkey.label()),
-                    )
-                {
-                    self.command(false);
-                } else if !self.active
-                    && button(
-                        ui,
-                        rect(54., 712. + dy, 372., 46.),
-                        format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
-                        false,
-                    )
-                {
-                    self.editor.begin();
+                let old = self.profile;
+                let can_expand = self.profile.preview && self.chosen.is_some() && !self.mixer.open;
+                if can_expand && button(ui, rect(468. + dx, 109., 136., 46.), "Fullscreen", false) {
+                    self.zoom_preview(ui.ctx());
                 }
-                if self.saved > 0 {
-                    if button(
-                        ui,
-                        rect(442. + dx, 712. + dy, 200., 46.),
-                        "Play latest clip",
-                        false,
-                    ) {
-                        self.open_file(true);
-                    }
-                    if button(
-                        ui,
-                        rect(654. + dx, 712. + dy, 210., 46.),
-                        "Open clip folder",
-                        false,
-                    ) {
-                        self.open_file(false);
-                    }
+                if button(
+                    ui,
+                    rect(616. + dx, 109., 250., 46.),
+                    if self.profile.preview {
+                        "Disable preview"
+                    } else {
+                        "Enable preview"
+                    },
+                    false,
+                ) {
+                    self.profile.preview = !self.profile.preview;
                 }
-            }
-            self.persist(old);
-        }
-        panel(ui, rect(x - 28., 86., 460., 252.));
-        text(ui, x, 125., "Recording", 25., WHITE);
-        right(
-            ui,
-            x + 402.,
-            125.,
-            "1080p   ·   H.264   ·   MP4",
-            17.,
-            MUTED,
-        );
-        let old = self.profile;
-        let p = &mut self.profile;
-        let mut setting = |y, label: &str, value: String| {
-            if self.active {
-                text(ui, x, y + 19., label, 18., MUTED);
-                right(ui, x + 402., y + 19., value, 19., WHITE);
-                false
-            } else {
-                row(ui, x, y, label, format!("{value}     ›"))
-            }
-        };
-        if setting(164., "Frame rate", format!("{} fps", p.fps)) {
-            p.fps = next(&RATES, p.fps);
-        }
-        if setting(218., "Bitrate", format!("{} Mbps", p.mbps)) {
-            p.mbps = next(&[25, 40, 60], p.mbps);
-        }
-        if setting(272., "Replay length", format!("{} seconds", p.seconds)) {
-            p.seconds = next(&[15, 30, 60, 120], p.seconds);
-        }
-        self.persist(old);
-        panel(ui, rect(x - 28., 354., 460., 274. + dy * 0.6));
-        text(ui, x, 390., "Instant replay", 25., WHITE);
-        right(
-            ui,
-            x + 402.,
-            390.,
-            if self.recording {
-                "Recording"
-            } else if self.armed {
-                "Buffering"
-            } else if self.status.starts_with("Reconnecting") && self.active {
-                "Reconnecting"
-            } else if self.active {
-                "Busy"
-            } else {
-                "Off"
-            },
-            18.,
-            MUTED,
-        );
-        let valid = self.profile.valid();
-        if self.active {
-            if button(ui, rect(x, 424., 402., 52.), "Stop capture", true) {
-                self.command(true);
-            }
-        } else if self.framing_draft.is_some() && !self.open {
-            text(
-                ui,
-                x,
-                449.,
-                "Apply or discard your framing edits",
-                18.,
-                MUTED,
-            );
-        } else if !valid {
-            text(
-                ui,
-                x,
-                449.,
-                "120 seconds requires 25 Mbps",
-                19.,
-                Color32::LIGHT_RED,
-            );
-        } else if self.open {
-            text(ui, x, 449., "Choose a window or go back", 18., MUTED);
-        } else if self.chosen.is_none() {
-            if button(ui, rect(x, 424., 402., 52.), "Select game window", true) {
-                self.open = true;
-                self.refresh();
-            }
-        } else if button(ui, rect(x, 424., 402., 52.), "Start replay", true)
-            && let Err(error) = self.start()
-        {
-            self.status = if error.kind() == io::ErrorKind::Other {
-                error.to_string()
-            } else {
-                "Cannot start. Check capture tools.".into()
-            };
-        }
-        if self.armed {
-            let desired = self.recording_request.map_or(self.recording, |(_, on)| on);
-            if button(
-                ui,
-                rect(x, 492., 402., 46.),
-                if desired {
-                    "Stop recording · Keep replay"
+                let area = rect(52., 164., 814. + dx, 403. + dy);
+                ui.painter().rect_filled(area, 16, Color32::from_gray(8));
+                let hint = if !ui.is_visible() {
+                    self.hide_preview();
+                    ""
+                } else if self.mixer.open && !self.active {
+                    self.hide_preview();
+                    if !self.mixer.show(ui, area, &mut self.mix, self.routes.0[0]) {
+                        self.feedback =
+                            Some((Instant::now(), "Could not save audio preferences".into()));
+                    }
+                    ""
+                } else if !self.profile.preview {
+                    "Preview off"
+                } else if self.covered {
+                    "Preview paused while covered"
+                } else if let Some(w) = &self.chosen {
+                    if blocked
+                        || self.controls
+                        || self.editor.open
+                        || self.open
+                        || preview::Preview::show(
+                            &mut self.preview,
+                            lib.owner,
+                            w.handle,
+                            ui,
+                            area.shrink(8.),
+                            self.framing_draft.unwrap_or(self.layouts).current(),
+                        )
+                    {
+                        ""
+                    } else {
+                        "Preview unavailable · Check that the window is visible"
+                    }
                 } else {
-                    "Record to disk · 10s parts"
-                },
-                desired,
-            ) {
-                self.set_recording(!desired);
+                    "Select a game window above to preview it"
+                };
+                if !hint.is_empty() || blocked || self.controls || self.editor.open || self.open {
+                    self.hide_preview();
+                }
+                ui.painter().text(
+                    area.center(),
+                    Align2::CENTER_CENTER,
+                    hint,
+                    FontId::proportional(19.),
+                    MUTED,
+                );
+                if self.preview.is_some()
+                    && !blocked
+                    && (ui
+                        .interact(area, ui.id().with("preview-expand"), Sense::click())
+                        .double_clicked()
+                        || (ui.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none())
+                            && !self.editor.open))
+                {
+                    self.zoom_preview(ui.ctx());
+                }
+                let ui = &mut audio;
+                panel(ui, rect(24., 595. + dy, 872. + dx, 185.));
+                if self.framing_draft.is_some() {
+                    if self
+                        .layouts
+                        .edit(ui, dx, dy, &mut self.framing_draft)
+                        .is_err()
+                    {
+                        self.feedback = Some((Instant::now(), "Unable to save framing".into()));
+                    }
+                } else {
+                    text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
+                    if !self.active
+                        && button(
+                            ui,
+                            rect(460. + dx, 599. + dy, 194., 39.),
+                            "Clip framing",
+                            false,
+                        )
+                    {
+                        self.mixer.open = false;
+                        self.framing_draft = Some(self.layouts);
+                    }
+                    if self.active {
+                        right(
+                            ui,
+                            864. + dx,
+                            619. + dy,
+                            "Stop to change sources",
+                            17.,
+                            MUTED,
+                        );
+                    } else if button(
+                        ui,
+                        rect(670. + dx, 599. + dy, 194., 39.),
+                        "Audio mixer",
+                        self.mixer.open,
+                    ) {
+                        if self.mixer.open {
+                            self.mixer.open = false;
+                        } else {
+                            self.hide_preview();
+                            self.mixer.refresh();
+                        }
+                    }
+                    self.audio_panel(ui, rect(54., 645. + dy, 810. + dx, 56.));
+                    if self.armed
+                        && draw_button(
+                            ui,
+                            rect(54., 712. + dy, 372., 46.),
+                            "Save replay".into(),
+                            true,
+                            Some(self.hotkey.label()),
+                        )
+                    {
+                        self.command(false);
+                    } else if !self.active
+                        && button(
+                            ui,
+                            rect(54., 712. + dy, 372., 46.),
+                            format!("Clip shortcut    {}    ·    Change", self.hotkey.label()),
+                            false,
+                        )
+                    {
+                        self.editor.begin();
+                    }
+                    if self.saved > 0 {
+                        if button(
+                            ui,
+                            rect(442. + dx, 712. + dy, 200., 46.),
+                            "Play latest clip",
+                            false,
+                        ) {
+                            self.open_file(true);
+                        }
+                        if button(
+                            ui,
+                            rect(654. + dx, 712. + dy, 210., 46.),
+                            "Open clip folder",
+                            false,
+                        ) {
+                            self.open_file(false);
+                        }
+                    }
+                }
+                self.persist(old);
             }
-            text(
-                ui,
-                x,
-                565.,
-                format!(
-                    "≈ {:.1} GB/hour   ·   MP4 parts",
-                    f32::from(self.profile.mbps) * 0.45
-                ),
-                18.,
-                MUTED,
-            );
-            text(
-                ui,
-                x,
-                599.,
-                "Starts and stops at the next keyframe",
-                17.,
-                MUTED,
-            );
-        } else {
-            text(ui, x, 512., "Video buffer", 18., MUTED);
+        }
+        {
+            let mut zone = widgets::section(ui, 1);
+            let ui = &mut zone;
+            panel(ui, rect(x - 28., 86., 460., 252.));
+            text(ui, x, 125., "Recording", 25., WHITE);
             right(
                 ui,
                 x + 402.,
-                512.,
-                format!(
-                    "≈ {} MB",
-                    u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
-                ),
-                19.,
-                WHITE,
-            );
-            text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
-            text(
-                ui,
-                x,
-                590.,
-                if self.active {
-                    format!("{}   ·   Save replay", self.hotkey.label())
-                } else {
-                    "Keep the game visible while recording".into()
-                },
+                125.,
+                "1080p   ·   H.264   ·   MP4",
                 17.,
                 MUTED,
             );
+            let old = self.profile;
+            let p = &mut self.profile;
+            let mut setting = |y, label: &str, value: String| {
+                if self.active {
+                    text(ui, x, y + 19., label, 18., MUTED);
+                    right(ui, x + 402., y + 19., value, 19., WHITE);
+                    false
+                } else {
+                    row(ui, x, y, label, format!("{value}     ›"))
+                }
+            };
+            if setting(164., "Frame rate", format!("{} fps", p.fps)) {
+                p.fps = next(&RATES, p.fps);
+            }
+            if setting(218., "Bitrate", format!("{} Mbps", p.mbps)) {
+                p.mbps = next(&[25, 40, 60], p.mbps);
+            }
+            if setting(272., "Replay length", format!("{} seconds", p.seconds)) {
+                p.seconds = next(&[15, 30, 60, 120], p.seconds);
+            }
+            self.persist(old);
         }
-        let y = 646. + dy * 0.6;
-        panel(ui, rect(x - 28., y, 460., 134. + dy * 0.4));
-        text(ui, x, y + 37., "Storage", 24., WHITE);
-        let folder = short(
-            &lib.root.file_name().unwrap_or_default().to_string_lossy(),
-            18,
-        );
-        if self.active {
-            text(ui, x, y + 88., "Clip folder", 18., MUTED);
-            right(ui, x + 402., y + 88., folder, 18., WHITE);
-        } else if row(ui, x, y + 70., "Save clips to", format!("{folder}    ›")) {
-            lib.error.clear();
-            lib.choose(ui.ctx(), self);
-            if !lib.error.is_empty() {
-                self.feedback = Some((Instant::now(), lib.error.clone()));
+        {
+            let mut zone = widgets::section(ui, 2);
+            let ui = &mut zone;
+            panel(ui, rect(x - 28., 354., 460., 274. + dy * 0.6));
+            text(ui, x, 390., "Instant replay", 25., WHITE);
+            right(
+                ui,
+                x + 402.,
+                390.,
+                if self.recording {
+                    "Recording"
+                } else if self.armed {
+                    "Buffering"
+                } else if self.status.starts_with("Reconnecting") && self.active {
+                    "Reconnecting"
+                } else if self.active {
+                    "Busy"
+                } else {
+                    "Off"
+                },
+                18.,
+                MUTED,
+            );
+            let valid = self.profile.valid();
+            if self.active {
+                if button(ui, rect(x, 424., 402., 52.), "Stop capture", true) {
+                    self.command(true);
+                }
+            } else if self.framing_draft.is_some() && !self.open {
+                text(
+                    ui,
+                    x,
+                    449.,
+                    "Apply or discard your framing edits",
+                    18.,
+                    MUTED,
+                );
+            } else if !valid {
+                text(
+                    ui,
+                    x,
+                    449.,
+                    "120 seconds requires 25 Mbps",
+                    19.,
+                    Color32::LIGHT_RED,
+                );
+            } else if self.open {
+                text(ui, x, 449., "Choose a window or go back", 18., MUTED);
+            } else if self.chosen.is_none() {
+                if button(ui, rect(x, 424., 402., 52.), "Select game window", true) {
+                    self.open = true;
+                    self.refresh();
+                }
+            } else if button(ui, rect(x, 424., 402., 52.), "Start replay", true)
+                && let Err(error) = self.start()
+            {
+                self.status = if error.kind() == io::ErrorKind::Other {
+                    error.to_string()
+                } else {
+                    "Cannot start. Check capture tools.".into()
+                };
+            }
+            if self.armed {
+                let desired = self.recording_request.map_or(self.recording, |(_, on)| on);
+                if button(
+                    ui,
+                    rect(x, 492., 402., 46.),
+                    if desired {
+                        "Stop recording · Keep replay"
+                    } else {
+                        "Record to disk · 10s parts"
+                    },
+                    desired,
+                ) {
+                    self.set_recording(!desired);
+                }
+                text(
+                    ui,
+                    x,
+                    565.,
+                    format!(
+                        "≈ {:.1} GB/hour   ·   MP4 parts",
+                        f32::from(self.profile.mbps) * 0.45
+                    ),
+                    18.,
+                    MUTED,
+                );
+                text(
+                    ui,
+                    x,
+                    599.,
+                    "Starts and stops at the next keyframe",
+                    17.,
+                    MUTED,
+                );
+            } else {
+                text(ui, x, 512., "Video buffer", 18., MUTED);
+                right(
+                    ui,
+                    x + 402.,
+                    512.,
+                    format!(
+                        "≈ {} MB",
+                        u32::from(self.profile.seconds) * u32::from(self.profile.mbps) / 8
+                    ),
+                    19.,
+                    WHITE,
+                );
+                text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
+                text(
+                    ui,
+                    x,
+                    590.,
+                    if self.active {
+                        format!("{}   ·   Save replay", self.hotkey.label())
+                    } else {
+                        "Keep the game visible while recording".into()
+                    },
+                    17.,
+                    MUTED,
+                );
+            }
+        }
+        {
+            let mut zone = widgets::section(ui, 3);
+            let ui = &mut zone;
+            let y = 646. + dy * 0.6;
+            panel(ui, rect(x - 28., y, 460., 134. + dy * 0.4));
+            text(ui, x, y + 37., "Storage", 24., WHITE);
+            let folder = short(
+                &lib.root.file_name().unwrap_or_default().to_string_lossy(),
+                18,
+            );
+            if self.active {
+                text(ui, x, y + 88., "Clip folder", 18., MUTED);
+                right(ui, x + 402., y + 88., folder, 18., WHITE);
+            } else if row(ui, x, y + 70., "Save clips to", format!("{folder}    ›")) {
+                lib.error.clear();
+                lib.choose(ui.ctx(), self);
+                if !lib.error.is_empty() {
+                    self.feedback = Some((Instant::now(), lib.error.clone()));
+                }
             }
         }
     }

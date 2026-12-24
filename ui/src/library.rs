@@ -175,38 +175,46 @@ impl Library {
         self.tick(ui.ctx());
         let (dx, dy) = extra(ui);
         let r = rect(24., 86., 872. + dx, 460. + growth);
-        if self.clips.is_empty() {
-            media_slot(ui, r);
-            if self.loading.is_none() {
-                text(
-                    ui,
-                    54.,
-                    130.,
-                    if self.error.is_empty() {
-                        "Your latest clip will appear here"
-                    } else {
-                        "Check your clip folder in Library"
-                    },
-                    22.,
-                    MUTED,
-                );
-            }
-        } else {
-            self.tile(ui, 0, r, true);
-        }
-        let count = (((1368. + dx) / 320.) as usize).clamp(1, 8);
-        let step = (1368. + dx) / count as f32;
-        for i in 0..count {
-            let r = rect(
-                24. + i as f32 * step,
-                626. + growth,
-                step - 16.,
-                125. + dy - growth,
-            );
-            if self.clips.len() > i + 1 {
-                self.tile(ui, i + 1, r, true);
-            } else {
+        {
+            let mut zone = widgets::section(ui, 0);
+            let ui = &mut zone;
+            if self.clips.is_empty() {
                 media_slot(ui, r);
+                if self.loading.is_none() {
+                    text(
+                        ui,
+                        54.,
+                        130.,
+                        if self.error.is_empty() {
+                            "Your latest clip will appear here"
+                        } else {
+                            "Check your clip folder in Library"
+                        },
+                        22.,
+                        MUTED,
+                    );
+                }
+            } else {
+                self.tile(ui, 0, r, true);
+            }
+        }
+        {
+            let mut zone = widgets::section(ui, 2);
+            let ui = &mut zone;
+            let count = (((1368. + dx) / 320.) as usize).clamp(1, 8);
+            let step = (1368. + dx) / count as f32;
+            for i in 0..count {
+                let r = rect(
+                    24. + i as f32 * step,
+                    626. + growth,
+                    step - 16.,
+                    125. + dy - growth,
+                );
+                if self.clips.len() > i + 1 {
+                    self.tile(ui, i + 1, r, true);
+                } else {
+                    media_slot(ui, r);
+                }
             }
         }
         self.player.is_some()
@@ -408,17 +416,31 @@ impl Library {
     fn tile(&mut self, ui: &mut Ui, index: usize, r: Rect, compact: bool) {
         let clip = &self.clips[index];
         let id = clip.id.clone();
+        let response = interaction(ui, r, &format!("Play {}", clip.title))
+            .on_hover_text(clip.path.display().to_string());
+        let hover = tween(
+            ui,
+            response.id.with("clip"),
+            response.hovered() || response.has_focus(),
+        );
+        let r = r.translate(vec2(0., -2.0 * hover));
         media_slot(ui, r);
         let mut length = String::new();
+        let ready = self.previews.get(&id).is_some_and(|(t, _)| t.is_some());
+        let loaded = tween(ui, response.id.with(("loaded", &id)), ready);
         if let Some((texture, seconds)) = self.previews.get(&id) {
             if let Some(t) = texture {
                 let size = t.size_vec2();
                 let fraction = (size.x / size.y) / (r.width() / r.height());
                 let uv = Rect::from_center_size(
                     pos2(0.5, 0.5),
-                    vec2((1. / fraction).min(1.), fraction.min(1.)),
+                    vec2((1. / fraction).min(1.), fraction.min(1.)) * (1. - 0.044 * hover),
                 );
-                Image::new(t).uv(uv).corner_radius(16).paint_at(ui, r);
+                Image::new(t)
+                    .uv(uv)
+                    .tint(Color32::from_white_alpha((loaded * 255.) as u8))
+                    .corner_radius(16)
+                    .paint_at(ui, r);
             }
             if *seconds > 0. {
                 length = clock(*seconds as f32);
@@ -435,21 +457,14 @@ impl Library {
                 ctx.request_repaint();
             });
         }
-        let response = interaction(ui, r, &format!("Play {}", clip.title))
-            .on_hover_text(clip.path.display().to_string());
-        let hover = tween(
-            ui,
-            response.id.with("clip"),
-            response.hovered() || response.has_focus(),
-        );
         ui.painter().rect_stroke(
             r,
             16,
             Stroke::new(1.5_f32, WHITE.gamma_multiply(hover)),
             StrokeKind::Inside,
         );
-        ui.painter()
-            .circle_filled(r.center(), 22. + hover * 3., Color32::from_black_alpha(155));
+        let disc = Rect::from_center_size(r.center(), Vec2::splat(44. + hover * 8.));
+        surface(ui, disc, 26, Surface::Lens);
         let center = r.center();
         ui.painter().add(Shape::convex_polygon(
             vec![
@@ -527,6 +542,7 @@ impl Library {
     pub fn grid(
         &mut self,
         ui: &mut Ui,
+        grid: &mut Ui,
         rec: &mut recorder::Recorder,
         query: &mut String,
         favorites: bool,
@@ -591,6 +607,7 @@ impl Library {
             self.error.clone()
         };
         text(ui, 420., 173., message, 17., MUTED);
+        let ui = grid;
         let needle = query.to_lowercase();
         let ids: Vec<_> = self
             .clips

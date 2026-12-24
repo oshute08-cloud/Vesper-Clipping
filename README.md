@@ -4,6 +4,14 @@ M3 audio and [M4 composition](M4-COMPOSITION.md) are in progress. Capture now in
 
 Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup. The production recorder is pending.
 
+## Customise Vesper
+
+Open **Customise** beside Settings on Home, Library, Capture, Studio or Live. Drag a widget in the layout preview, use the size buttons and cycle the tint and glass finish. Click the widget name to select hidden sections. Reset widget affects the selected section. Reset tab restores the whole page. Separate overlapping sections and choose **Save layout** to keep the changes. Cancel or Esc discards the draft.
+
+Each tab has its own background, dimming level and widget layout. Cycle the built-in backgrounds or choose a local PNG or JPEG. Keep the original picture at its selected location. Vesper saves its path and the layouts in `%LOCALAPPDATA%\Vesper\workspace.json`. If a new window shape makes widgets overlap, Vesper temporarily uses their original positions. The Capture picker, mixer and framing editor also use the standard layout while open.
+
+For a Library clip or an enabled Capture preview, use **Fullscreen**, double-click the picture or press **F**. Esc restores the previous view. Motion follows the Windows animation preference at launch. Glass samples the app background. It does not read the desktop or change the recording layout.
+
 ## Resume locally
 
 Open C:\Vesper Project as the workspace. The GitHub Desktop clone is Vesper\Vesper-Clipping. Sync main before editing. Keep the downloaded installers and Vesper-Build-Kit outside Git. Read START-HERE.md, Vesper.md and Performance/Experiments.csv in that kit.

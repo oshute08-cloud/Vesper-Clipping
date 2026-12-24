@@ -27,15 +27,11 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 pub fn folder(owner: Option<usize>) -> Result<Option<PathBuf>, ()> {
+    pick(owner.unwrap_or(0), i32::from(owner.is_some()))
+}
+pub fn pick(owner: usize, mode: i32) -> Result<Option<PathBuf>, ()> {
     let mut buf = vec![0u16; 32768];
-    let n = unsafe {
-        vesper_folder(
-            owner.unwrap_or(0),
-            i32::from(owner.is_some()),
-            buf.as_mut_ptr(),
-            buf.len(),
-        )
-    };
+    let n = unsafe { vesper_folder(owner, mode, buf.as_mut_ptr(), buf.len()) };
     match n {
         -1 => Err(()),
         0 => Ok(None),
@@ -124,6 +120,7 @@ pub struct Player {
     selected: usize,
     handle: NonNull<c_void>,
     bounds: [i32; 4],
+    flight: motion::Flight,
     pub path: PathBuf,
     position: f64,
     duration: f64,
@@ -163,6 +160,7 @@ impl Player {
             selected: 0,
             path,
             bounds: [0; 4],
+            flight: motion::Flight::default(),
             position: 0.,
             duration: 0.,
             state: 0,
@@ -220,6 +218,7 @@ impl Player {
         if !self.fullscreen {
             self.restore_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         }
+        self.flight.start(ctx);
         self.fullscreen = !self.fullscreen;
         self.last_move = Instant::now();
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
@@ -255,6 +254,20 @@ impl Player {
             self.last_move = Instant::now();
         }
         let hide = full && self.state == 2 && self.last_move.elapsed() > Duration::from_secs(2);
+        let reveal = if ui.style().animation_time > 0. {
+            ui.ctx().animate_bool_with_time_and_easing(
+                Id::new("player-controls"),
+                !hide,
+                0.22,
+                emath::easing::quadratic_in_out,
+            )
+        } else {
+            f32::from(!hide)
+        };
+        let hide = hide && reveal <= 0.;
+        if full {
+            ui.multiply_opacity(reveal);
+        }
         let toggle = !blocked
             && ui.input(|i| {
                 i.events.iter().any(|event| {
@@ -298,9 +311,7 @@ impl Player {
         }
         let video = if full {
             let mut area = ui.max_rect();
-            if !hide {
-                area.max.y -= 128.;
-            }
+            area.max.y -= 128. * reveal;
             area
         } else {
             let r = rect(26., 155., 1348. + dx, 525. + dy);
@@ -311,7 +322,15 @@ impl Player {
             .ctx()
             .layer_transform_to_global(ui.layer_id())
             .unwrap_or_default();
-        let screen = map * video;
+        if !blocked
+            && ui
+                .interact(video, ui.id().with("expand-video"), Sense::click())
+                .double_clicked()
+        {
+            self.toggle_full(ui.ctx());
+            return false;
+        }
+        let screen = self.flight.place(ui.ctx(), map * video);
         let scale = ui.ctx().pixels_per_point();
         self.place(
             [screen.left(), screen.top(), screen.width(), screen.height()]

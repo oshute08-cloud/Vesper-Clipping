@@ -32,6 +32,7 @@ mod tests;
 mod tray;
 #[cfg(test)]
 mod walkthrough_tests;
+mod widgets;
 use eframe::egui::*;
 use glass::{Surface, surface};
 use std::time::{Duration, Instant};
@@ -159,7 +160,9 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, shortcut: Option<
         response.id.with("down"),
         response.is_pointer_button_down_on(),
     );
-    let r = r.shrink(1.4 * pressed);
+    let r = r
+        .expand(0.8 * hover - 1.8 * pressed)
+        .translate(vec2(0., -1.15 * hover + 1.2 * pressed));
     let radius = (r.height() * 0.5) as u8;
     surface(
         ui,
@@ -284,6 +287,8 @@ struct App {
     #[serde(skip)]
     motion: motion::Motion,
     #[serde(skip)]
+    workspace: widgets::Workspace,
+    #[serde(skip)]
     density: density::Density,
     #[serde(default)]
     ui_scale: density::Scale,
@@ -341,7 +346,7 @@ impl App {
         let review = std::env::var_os("VESPER_REVIEW_DIR").map(std::path::PathBuf::from);
         ctx.style_mut(|s| {
             s.animation_time = if review.is_none() && motion::enabled() {
-                0.105
+                0.155
             } else {
                 0.
             }
@@ -376,6 +381,7 @@ impl App {
             #[cfg(windows)]
             shelf: None,
             motion: motion::Motion::default(),
+            workspace: widgets::Workspace::default(),
             density: density::Density::default(),
             ui_scale,
             tab: 0,
@@ -421,6 +427,7 @@ impl App {
         {
             lib.player = None;
         }
+        self.workspace.cancel();
         self.tab = tab;
         #[cfg(windows)]
         {
@@ -547,6 +554,19 @@ impl App {
             13.,
             MUTED,
         );
+        if !self.settings
+            && !self.workspace.editing()
+            && button(ui, rect(1042. + dx, 19., 188., 42.), "Customise", false)
+        {
+            self.workspace.begin(self.tab);
+            #[cfg(windows)]
+            {
+                self.recorder.hide_preview();
+                if let Some(lib) = &mut self.shelf {
+                    lib.player = None;
+                }
+            }
+        }
         surface(ui, rect(376. + dx * 0.5, 12., 648., 56.), 28, Surface::Bar);
         let tab_rect = |i: f32| rect(382. + dx * 0.5 + 129. * i, 18., 120., 44.);
         let indicator = if self.review.is_some()
@@ -602,6 +622,7 @@ impl App {
             "Settings",
             self.settings,
         ) {
+            self.workspace.cancel();
             self.settings = !self.settings;
             self.playing = false;
         }
@@ -738,78 +759,86 @@ impl App {
                 self.go(1);
                 return;
             }
-            panel(ui, rect(916. + dx, 86., 460., 460. + growth));
-            text(ui, 944. + dx, 128., "Instant replay", 28., WHITE);
-            right(
-                ui,
-                1346. + dx,
-                128.,
-                if self.recorder.armed {
-                    "Buffering"
-                } else if self.recorder.active {
-                    "Starting"
-                } else {
-                    "Off"
-                },
-                18.,
-                MUTED,
-            );
-            if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
-                self.source();
-            }
-            let sound = self.recorder.audio_label();
-            for (i, (label, value)) in [
-                (
-                    "Quality",
-                    format!("1080p    ·    {} fps", self.recorder.profile.fps).as_str(),
-                ),
-                (
-                    "History",
-                    format!("{} seconds", self.recorder.profile.seconds).as_str(),
-                ),
-                ("Audio", sound.as_str()),
-            ]
-            .into_iter()
-            .enumerate()
             {
-                let y = 245. + i as f32 * 54. + growth * (0.35 + 0.2 * i as f32);
-                text(ui, 944. + dx, y, label, 18., MUTED);
-                right(ui, 1346. + dx, y, value, 19., WHITE);
-            }
-            let primary = rect(944. + dx, 396. + growth, 404., 57.);
-            if self.recorder.armed {
-                if draw_button(
+                let mut zone = widgets::section(ui, 1);
+                let ui = &mut zone;
+                panel(ui, rect(916. + dx, 86., 460., 460. + growth));
+                text(ui, 944. + dx, 128., "Instant replay", 28., WHITE);
+                right(
                     ui,
-                    primary,
-                    "Save replay".into(),
-                    true,
-                    Some(self.shortcut().label()),
-                ) {
-                    self.save();
+                    1346. + dx,
+                    128.,
+                    if self.recorder.armed {
+                        "Buffering"
+                    } else if self.recorder.active {
+                        "Starting"
+                    } else {
+                        "Off"
+                    },
+                    18.,
+                    MUTED,
+                );
+                if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
+                    self.source();
                 }
-            } else if button(ui, primary, "Select game window", true) {
-                self.source();
+                let sound = self.recorder.audio_label();
+                for (i, (label, value)) in [
+                    (
+                        "Quality",
+                        format!("1080p    ·    {} fps", self.recorder.profile.fps).as_str(),
+                    ),
+                    (
+                        "History",
+                        format!("{} seconds", self.recorder.profile.seconds).as_str(),
+                    ),
+                    ("Audio", sound.as_str()),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = 245. + i as f32 * 54. + growth * (0.35 + 0.2 * i as f32);
+                    text(ui, 944. + dx, y, label, 18., MUTED);
+                    right(ui, 1346. + dx, y, value, 19., WHITE);
+                }
+                let primary = rect(944. + dx, 396. + growth, 404., 57.);
+                if self.recorder.armed {
+                    if draw_button(
+                        ui,
+                        primary,
+                        "Save replay".into(),
+                        true,
+                        Some(self.shortcut().label()),
+                    ) {
+                        self.save();
+                    }
+                } else if button(ui, primary, "Select game window", true) {
+                    self.source();
+                }
+                if button(
+                    ui,
+                    rect(944. + dx, 472. + growth, 404., 49.),
+                    if self.recorder.active {
+                        "Capture controls"
+                    } else {
+                        "Capture settings"
+                    },
+                    false,
+                ) {
+                    self.go(2);
+                }
             }
-            if button(
-                ui,
-                rect(944. + dx, 472. + growth, 404., 49.),
-                if self.recorder.active {
-                    "Capture controls"
-                } else {
-                    "Capture settings"
-                },
-                false,
-            ) {
-                self.go(2);
-            }
-            text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
-            if button(
-                ui,
-                rect(1186. + dx, 566. + growth, 188., 42.),
-                "View library   →",
-                false,
-            ) {
-                self.go(1);
+            {
+                let mut zone = widgets::section(ui, 2);
+                let ui = &mut zone;
+                text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
+                if button(
+                    ui,
+                    rect(1186. + dx, 566. + growth, 188., 42.),
+                    "View library   →",
+                    false,
+                ) {
+                    self.go(1);
+                }
             }
             return;
         }
@@ -992,6 +1021,9 @@ impl App {
             lib.watch(ui, self.confirm_stop || self.recorder.controls);
             return;
         }
+        let mut grid = widgets::section(ui, 1);
+        let mut tools = widgets::section(ui, 0);
+        let ui = &mut tools;
         let previous = self.favorite_only;
         let (dx, dy) = extra(ui);
         text(ui, 26., 116., "Library", 31., WHITE);
@@ -1034,6 +1066,7 @@ impl App {
         if let Some(lib) = &mut self.shelf {
             lib.grid(
                 ui,
+                &mut grid,
                 &mut self.recorder,
                 &mut self.query,
                 self.favorite_only,
@@ -1092,91 +1125,99 @@ impl App {
     }
     fn preview(&mut self, ui: &mut Ui, output: Output) {
         let (dx, dy) = extra(ui);
-        panel(ui, rect(24., 86., 872. + dx, 495. + dy));
-        text(ui, 50., 123., format!("{output:?} preview"), 25., WHITE);
-        right(ui, 868. + dx, 123., self.name(), 20., WHITE);
-        let r = rect(38., 157., 844. + dx, 409. + dy);
-        media_slot(ui, r);
-        if self.demo.source == Source::Siege {
-            camera(ui, r, self.demo.scene(output), self.demo.camera_connected);
-        } else {
-            text(
-                ui,
-                305. + dx * 0.5,
-                320. + dy * 0.5,
-                "Waiting for game · desktop excluded",
-                21.,
-                MUTED,
-            );
-        }
-        if button(
-            ui,
-            rect(668. + dx, 495. + dy, 189., 48.),
-            "Edit overlays   ↗",
-            false,
-        ) || ui
-            .interact(
-                rect(50., 166., 800. + dx, 310. + dy),
-                ui.id().with("preview"),
-                Sense::click(),
-            )
-            .clicked()
         {
-            self.draft = Some(self.demo.edit(output));
-        }
-        panel(ui, rect(24., 599. + dy, 872. + dx, 181.));
-        text(
-            ui,
-            48.,
-            631. + dy,
-            if output == Output::Capture {
-                "Audio tracks"
+            let mut zone = widgets::section(ui, 0);
+            let ui = &mut zone;
+            panel(ui, rect(24., 86., 872. + dx, 495. + dy));
+            text(ui, 50., 123., format!("{output:?} preview"), 25., WHITE);
+            right(ui, 868. + dx, 123., self.name(), 20., WHITE);
+            let r = rect(38., 157., 844. + dx, 409. + dy);
+            media_slot(ui, r);
+            if self.demo.source == Source::Siege {
+                camera(ui, r, self.demo.scene(output), self.demo.camera_connected);
             } else {
-                "Live mix · demo"
-            },
-            23.,
-            WHITE,
-        );
-        #[cfg(windows)]
-        if self.shelf.is_some() && output == Output::Capture {
-            self.recorder
-                .audio_panel(ui, rect(48., 665. + dy, 813. + dx, 60.));
+                text(
+                    ui,
+                    305. + dx * 0.5,
+                    320. + dy * 0.5,
+                    "Waiting for game · desktop excluded",
+                    21.,
+                    MUTED,
+                );
+            }
+            if button(
+                ui,
+                rect(668. + dx, 495. + dy, 189., 48.),
+                "Edit overlays   ↗",
+                false,
+            ) || ui
+                .interact(
+                    rect(50., 166., 800. + dx, 310. + dy),
+                    ui.id().with("preview"),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                self.draft = Some(self.demo.edit(output));
+            }
+        }
+        {
+            let mut zone = widgets::section(ui, 1);
+            let ui = &mut zone;
+            panel(ui, rect(24., 599. + dy, 872. + dx, 181.));
             text(
                 ui,
                 48.,
-                740. + dy,
-                "Game uses the selected application. Choose your microphone in Mixer. Set before recording.",
-                17.,
-                MUTED,
+                631. + dy,
+                if output == Output::Capture {
+                    "Audio tracks"
+                } else {
+                    "Live mix · demo"
+                },
+                23.,
+                WHITE,
             );
-            return;
-        }
-        for (i, name) in TRACKS.iter().enumerate() {
-            let track = 250. + dx / 3.;
-            let x = 48. + i as f32 * (track + 29.);
-            let on = if output == Output::Capture {
-                &mut self.demo.tracks[i]
-            } else {
-                &mut self.live_tracks[i]
-            };
-            if button(
-                ui,
-                rect(x, 665. + dy, track, 45.),
-                format!("{name}   ·   {}", if *on { "On" } else { "Muted" }),
-                *on,
-            ) {
-                *on = !*on;
-            }
-            for k in 0..25 {
-                ui.painter().rect_filled(
-                    rect(x + track / 25. * k as f32, 731. + dy, track / 25. - 4., 15.),
-                    2,
-                    if *on && k < [18, 8, 13][i] {
-                        MUTED
-                    } else {
-                        LINE
-                    },
+            #[cfg(windows)]
+            if self.shelf.is_some() && output == Output::Capture {
+                self.recorder
+                    .audio_panel(ui, rect(48., 665. + dy, 813. + dx, 60.));
+                text(
+                    ui,
+                    48.,
+                    740. + dy,
+                    "Game uses the selected application. Choose your microphone in Mixer. Set before recording.",
+                    17.,
+                    MUTED,
                 );
+                return;
+            }
+            for (i, name) in TRACKS.iter().enumerate() {
+                let track = 250. + dx / 3.;
+                let x = 48. + i as f32 * (track + 29.);
+                let on = if output == Output::Capture {
+                    &mut self.demo.tracks[i]
+                } else {
+                    &mut self.live_tracks[i]
+                };
+                if button(
+                    ui,
+                    rect(x, 665. + dy, track, 45.),
+                    format!("{name}   ·   {}", if *on { "On" } else { "Muted" }),
+                    *on,
+                ) {
+                    *on = !*on;
+                }
+                for k in 0..25 {
+                    ui.painter().rect_filled(
+                        rect(x + track / 25. * k as f32, 731. + dy, track / 25. - 4., 15.),
+                        2,
+                        if *on && k < [18, 8, 13][i] {
+                            MUTED
+                        } else {
+                            LINE
+                        },
+                    );
+                }
             }
         }
     }
@@ -1316,6 +1357,8 @@ impl App {
     fn live(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         self.preview(ui, Output::Live);
+        let mut setup = widgets::section(ui, 2);
+        let ui = &mut setup;
         panel(ui, rect(916. + dx, 86., 460., 694. + dy));
         text(ui, 945. + dx, 130., "Live setup", 28., WHITE);
         for (i, (a, b)) in [
@@ -1359,9 +1402,13 @@ impl App {
     fn studio(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         let i = self.selected;
+        let mut viewer = widgets::section(ui, 0);
+        let mut timeline = widgets::section(ui, 1);
+        let mut tools = widgets::section(ui, 2);
+        let ui = &mut tools;
         let r = rect(24., 86., 872. + dx, 489. + dy);
-        media_slot(ui, r);
-        panel(ui, rect(24., 594. + dy, 872. + dx, 186.));
+        media_slot(&mut viewer, r);
+        panel(&mut timeline, rect(24., 594. + dy, 872. + dx, 186.));
         panel(ui, rect(916. + dx, 86., 460., 694. + dy));
         text(ui, 944. + dx, 130., "Studio", 28., WHITE);
         let Some(c) = self.demo.clips.get_mut(i) else {
@@ -1378,32 +1425,35 @@ impl App {
             }
             return;
         };
-        camera(ui, r, c.scene, true);
-        text(ui, 50., 634. + dy, &c.title, 25., WHITE);
-        right(
-            ui,
-            865. + dx,
-            634. + dy,
-            format!("{:.2}  /  {:.2} s", c.cursor, c.seconds),
-            18.,
-            MUTED,
-        );
-        if button(
-            ui,
-            rect(52., 685. + dy, 127., 48.),
-            if self.playing { "Pause" } else { "Play" },
-            false,
-        ) {
-            if c.cursor >= c.seconds {
-                c.cursor = 0.;
+        camera(&viewer, r, c.scene, true);
+        {
+            let ui = &mut timeline;
+            text(ui, 50., 634. + dy, &c.title, 25., WHITE);
+            right(
+                ui,
+                865. + dx,
+                634. + dy,
+                format!("{:.2}  /  {:.2} s", c.cursor, c.seconds),
+                18.,
+                MUTED,
+            );
+            if button(
+                ui,
+                rect(52., 685. + dy, 127., 48.),
+                if self.playing { "Pause" } else { "Play" },
+                false,
+            ) {
+                if c.cursor >= c.seconds {
+                    c.cursor = 0.;
+                }
+                self.playing = !self.playing;
             }
-            self.playing = !self.playing;
+            ui.spacing_mut().slider_width = 646. + dx;
+            ui.put(
+                rect(203., 681. + dy, 650. + dx, 52.),
+                Slider::new(&mut c.cursor, 0.0..=c.seconds).show_value(false),
+            );
         }
-        ui.spacing_mut().slider_width = 646. + dx;
-        ui.put(
-            rect(203., 681. + dy, 650. + dx, 52.),
-            Slider::new(&mut c.cursor, 0.0..=c.seconds).show_value(false),
-        );
         if button(
             ui,
             rect(1160. + dx, 110., 188., 43.),
@@ -1893,7 +1943,8 @@ impl eframe::App for App {
         }
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         #[cfg(windows)]
-        let watching = self.shelf.as_ref().is_some_and(|s| s.player.is_some());
+        let watching =
+            self.recorder.preview_full || self.shelf.as_ref().is_some_and(|s| s.player.is_some());
         #[cfg(not(windows))]
         let watching = false;
         #[cfg(windows)]
@@ -1983,6 +2034,12 @@ impl App {
             }
         }
         #[cfg(windows)]
+        if self.recorder.preview_full {
+            let owner = self.shelf.as_ref().map_or(0, |lib| lib.owner);
+            self.recorder.immersive(ctx, owner);
+            return;
+        }
+        #[cfg(windows)]
         if let Some(movie) = self.shelf.as_mut().and_then(|s| s.player.as_mut())
             && movie.fullscreen
         {
@@ -2000,6 +2057,7 @@ impl App {
         }
         self.last = now;
         if !self.binding() && !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.workspace.cancel();
             self.draft = None;
             self.settings = false;
             #[cfg(windows)]
@@ -2049,7 +2107,7 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::from_gray(8)))
             .show(ctx, |ui| {
-                glass::background(ui);
+                self.workspace.paper(ui, self.tab);
                 let screen = ctx.input(chrome::content);
                 let (size, scale) = density::canvas(screen.size(), self.ui_scale.factor(ctx));
                 let offset = screen.center().to_vec2() - 0.5 * size * scale;
@@ -2064,7 +2122,16 @@ impl App {
                 if !editing {
                     accessible_layer(ctx, layer, "header", || self.header(&mut shell, time));
                 }
-                let page = if editing {
+                #[cfg(windows)]
+                let watching =
+                    self.tab == 1 && self.shelf.as_ref().is_some_and(|lib| lib.player.is_some());
+                #[cfg(not(windows))]
+                let watching = false;
+                let page = if self.workspace.editing() {
+                    motion::Page::Customise(self.tab)
+                } else if watching && !self.settings {
+                    motion::Page::Player
+                } else if editing {
                     motion::Page::Editor
                 } else if self.settings {
                     motion::Page::Settings
@@ -2087,12 +2154,30 @@ impl App {
                         .max_rect(page_rect),
                 );
                 content.set_clip_rect(page_rect);
+                #[cfg(windows)]
+                let picker = self.tab == 2
+                    && (self.recorder.open
+                        || self.recorder.mixer.open
+                        || self.recorder.framing_draft.is_some());
+                #[cfg(not(windows))]
+                let picker = false;
+                self.workspace.prepare(
+                    &content,
+                    self.tab,
+                    !editing && !picker && !self.settings && !self.workspace.editing(),
+                );
                 self.motion
                     .begin(&mut content, page, self.tab, time, animated);
                 accessible_layer(ctx, body, "content", || {
                     let ui = &mut content;
                     if let Some(d) = self.draft {
                         self.editor(ui, d);
+                    } else if self.workspace.editing() {
+                        #[cfg(windows)]
+                        let owner = self.shelf.as_ref().map_or(0, |lib| lib.owner);
+                        #[cfg(not(windows))]
+                        let owner = 0;
+                        self.workspace.editor(ui, self.tab, owner);
                     } else if self.settings {
                         self.preferences(ui)
                     } else {
@@ -2184,6 +2269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 app.draws = session.measure.then_some(0);
                 if !session.measure {
+                    app.workspace = widgets::Workspace::load();
                     let mut library = library::Library::load();
                     app.recorder.destination = Some(library.root.clone());
                     library.latest = app.recorder.latest_path();

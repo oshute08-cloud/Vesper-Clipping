@@ -1,5 +1,5 @@
 //! A shared graphite backdrop, sampled through rounded optical surfaces.
-//! Only app-generated lighting enters the lens, never the desktop or video.
+//! Only local wallpaper textures enter the lens. No screen or video readback.
 use eframe::egui::{epaint::RectShape, *};
 
 #[derive(Clone, Copy)]
@@ -17,7 +17,11 @@ fn field(ctx: &Context, name: &'static str, sample: impl Fn(f32, f32) -> Color32
     if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
         return texture.id();
     }
-    let n = if name == "graphite" { 512 } else { 128 };
+    let n = if matches!(name, "graphite" | "orchid" | "glacier" | "ember") {
+        1024
+    } else {
+        128
+    };
     let mut image = ColorImage::new([n, n], Color32::TRANSPARENT);
     for (i, pixel) in image.pixels.iter_mut().enumerate() {
         *pixel = sample(
@@ -36,29 +40,183 @@ fn graphite(light: f32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(v, v, v, alpha)
 }
 
-fn backdrop(ctx: &Context) -> TextureId {
-    field(ctx, "graphite", |x, y| {
-        let soft = |u: f32, v: f32| (-(u * u + v * v)).exp();
-        let arc = y - 0.58 * (x - 0.74).powi(2) - 0.014;
-        let band = x - 1.09 + 0.43 * y - 0.26 * y * y;
-        let light = 8.
-            + 29. * soft((x - 0.14) * 3.2, y * 3.4)
-            + 31. * soft((x - 0.55) * 4.1, (arc + 0.03) * 9.)
-            + 42. * soft((x - 0.49) * 5., arc * 45.)
-            + 30. * soft(band * 12., (y - 0.35) * 2.3)
-            + 13. * soft((x - 0.06) * 3., (y - 1.08) * 4.);
-        Color32::from_gray((light * 1.06).round() as u8)
-    })
+#[derive(Clone)]
+enum Picture {
+    Loading,
+    Ready(TextureHandle, TextureHandle),
+    Failed,
+}
+#[derive(Clone, Copy)]
+struct Light {
+    sharp: TextureId,
+    soft: TextureId,
+    uv: Rect,
+    dim: u8,
+}
+fn decode(path: &std::path::Path) -> Option<(ColorImage, ColorImage)> {
+    use image::{ImageReader, imageops::FilterType};
+    if !path.is_file() || path.metadata().ok()?.len() > 50 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12000);
+    limits.max_image_height = Some(12000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let src = reader.decode().ok()?;
+    let image = if src.width() > 3840 || src.height() > 2160 {
+        src.resize(3840, 2160, FilterType::Triangle)
+    } else {
+        src
+    };
+    let blur = image.resize(480, 270, FilterType::Triangle).blur(3.6);
+    let convert = |pic: image::DynamicImage| {
+        let raw = pic.into_rgba8();
+        ColorImage::from_rgba_unmultiplied(
+            [raw.width() as usize, raw.height() as usize],
+            raw.as_raw(),
+        )
+    };
+    Some((convert(image), convert(blur)))
 }
 
-pub fn background(ui: &Ui) {
-    let texture = backdrop(ui.ctx());
+fn picture(ctx: &Context, path: &std::path::Path) -> Picture {
+    let key = Id::new(("wallpaper", path));
+    // Keep the active and most recent wallpapers for page transitions.
+    ctx.data_mut(|d| {
+        let keys = d.get_temp_mut_or_default::<Vec<Id>>(Id::new("wallpaper-lru"));
+        if keys.last() != Some(&key) {
+            keys.retain(|k| *k != key);
+            keys.push(key);
+            if keys.len() > 3 {
+                let evict = keys.remove(0);
+                d.remove::<Picture>(evict);
+            }
+        }
+    });
+    if let Some(p) = ctx.data(|d| d.get_temp::<Picture>(key)) {
+        return p;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, Picture::Loading));
+    let path = path.to_owned();
+    let context = ctx.clone();
+    std::thread::spawn(move || {
+        let p = if let Some((a, b)) = decode(&path) {
+            Picture::Ready(
+                context.load_texture("background", a, TextureOptions::LINEAR),
+                context.load_texture("diffusion", b, TextureOptions::LINEAR),
+            )
+        } else {
+            Picture::Failed
+        };
+        context.data_mut(|d| {
+            if matches!(d.get_temp::<Picture>(key), Some(Picture::Loading)) {
+                d.insert_temp(key, p);
+            }
+        });
+        context.request_repaint();
+    });
+    Picture::Loading
+}
+pub fn picture_status(ctx: &Context) -> &'static str {
+    ctx.data(|d| d.get_temp::<&'static str>(Id::new("picture-status")))
+        .unwrap_or("")
+}
+
+fn ribbons(ctx: &Context, palette: u8) -> TextureId {
+    field(
+        ctx,
+        ["graphite", "glacier", "orchid", "ember"][palette as usize],
+        |x, y| {
+            let ridge = |d: f32, w: f32| 1. / (1. + (d / w).powi(2));
+            let a = y - 0.075 - 0.57 * (x - 0.73).powi(2) + 0.076 * (6.4 * x).sin();
+            let b = x - 1.04 + 0.53 * y - 0.19 * y * y;
+            let c = y - 1.06 + 0.67 * x - 0.14 * (5. * x).sin();
+            let bloom = ridge(a, 0.14) * 0.64 + ridge(b, 0.13) * 0.62 + ridge(c, 0.23) * 0.48;
+            let silk = 0.61 * ridge(a, 0.013)
+                + 0.45 * ridge(b, 0.016)
+                + 0.25 * ridge(c, 0.024)
+                + 0.27 * ridge(a + 0.032, 0.004)
+                + 0.15 * ridge(c - 0.045, 0.005);
+            let (base, accent) = match palette {
+                1 => ([38., 120., 156.], [175., 246., 232.]),
+                2 => ([95., 66., 151.], [246., 178., 232.]),
+                3 => ([145., 64., 49.], [251., 192., 123.]),
+                _ => ([85., 85., 86.], [191., 192., 193.]),
+            };
+            let [r, g, b] =
+                std::array::from_fn(|i| (11. + base[i] * bloom + accent[i] * silk) as u8);
+            Color32::from_rgb(r, g, b)
+        },
+    )
+}
+pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8) {
+    let ctx = ui.ctx();
+    let rect = ui.max_rect();
+    let custom = path.map(|p| picture(ctx, p));
+    let mut status = "";
+    let (sharp, soft, uv) = if let Some(Picture::Ready(a, b)) = &custom {
+        let size = a.size_vec2();
+        let cover = (rect.width() / size.x).max(rect.height() / size.y);
+        (
+            a.id(),
+            b.id(),
+            Rect::from_center_size(pos2(0.5, 0.5), rect.size() / (size * cover)),
+        )
+    } else {
+        status = match custom {
+            Some(Picture::Loading) => "Loading picture…",
+            Some(Picture::Failed) => "Cannot open picture. Choose a smaller PNG or JPEG.",
+            _ => "",
+        };
+        let tex = ribbons(ctx, palette);
+        (tex, tex, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)))
+    };
+    let dim = [158, 128, 92, 56][dim as usize];
+    let now = ctx.input(|i| i.time);
+    let transition = ctx.data_mut(|d| {
+        let key = Id::new("paper-transition");
+        if let Some(old) = d.get_temp::<Light>(Id::new("optics"))
+            && (old.sharp != sharp || old.dim != dim)
+        {
+            d.insert_temp(key, (old, now));
+        }
+        d.get_temp::<(Light, f64)>(key)
+    });
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("picture-status"), status);
+        d.insert_temp(
+            Id::new("optics"),
+            Light {
+                sharp,
+                soft,
+                uv,
+                dim,
+            },
+        );
+    });
+    let mut strength = 1.;
+    if let Some((old, stamp)) = transition
+        && ui.style().animation_time > 0.
+        && now - stamp < 0.28
+    {
+        ui.painter()
+            .image(old.sharp, rect, old.uv, Color32::from_gray(old.dim));
+        strength = emath::easing::quadratic_in_out(((now - stamp) / 0.28).clamp(0., 1.) as f32);
+        ctx.request_repaint();
+    }
     ui.painter().image(
-        texture,
-        ui.max_rect(),
-        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-        Color32::WHITE,
+        sharp,
+        rect,
+        uv,
+        Color32::from_gray(dim).gamma_multiply(strength),
     );
+}
+
+pub fn set_finish(ui: &Ui, tint: Color32, frost: u8) {
+    let key = ui.layer_id().id.with("finish");
+    ui.ctx().data_mut(|d| d.insert_temp(key, (tint, frost)));
 }
 
 // Walk the rounded contour clockwise, sampling the long straight sections
@@ -109,80 +267,125 @@ fn edge(ui: &Ui, r: Rect, radius: f32, strength: f32, raised: bool) {
     let pointer = if raised && ui.style().animation_time > 0. {
         ctx.pointer_hover_pos()
             .map(|p| t.inverse() * p)
-            .filter(|p| r.expand(110.).contains(*p))
+            .filter(|p| r.expand(155.).contains(*p))
     } else {
         None
     };
     let mut mesh = Mesh::default();
     contour(r, radius, |position, normal| {
         let u = (position.x - r.left()) / r.width();
-        let dot = normal.dot(vec2(-0.57, -0.82));
+        let direction = pointer.map_or(vec2(-0.57, -0.82), |p| {
+            let shift = ((p - r.center()) / r.size()).clamp(Vec2::splat(-0.6), Vec2::splat(0.6));
+            (vec2(-0.57, -0.82) + shift * 0.62).normalized()
+        });
+        let dot = normal.dot(direction);
         let falloff = if normal.y < 0. { 1. - u } else { u };
         let specular = dot.max(0.).powi(3) + 0.68 * (-dot).max(0.).powi(4);
         let glint = pointer.map_or(0., |p| (1. - p.distance(position) / 110.).max(0.).powi(3));
-        let light = strength * (0.12 + specular * (0.25 + 0.82 * falloff)) + 135. * glint;
-        for (inset, alpha) in [(0., 0.), (px * 0.7, 1.), (px + 0.6, 0.16), (3. + px, 0.)] {
+        let light = strength * (0.16 + specular * (0.25 + 0.82 * falloff)) + 135. * glint;
+        for (inset, alpha) in [
+            (0., 0.),
+            (px * 0.7, 1.),
+            (px + 0.6, 0.22),
+            (2.6 + px, 0.),
+            (4.8 + px, 0.095),
+            (8. + px, 0.),
+        ] {
             let v = (light * alpha) as u8;
             mesh.colored_vertex(
-                position - normal * inset,
+                position - normal * inset.min(radius),
                 Color32::from_rgba_premultiplied(v, v, v, v),
             );
         }
     });
-    stitch(&mut mesh, 4);
+    stitch(&mut mesh, 6);
     ui.painter().add(mesh);
 }
 
-fn refract(ui: &Ui, r: Rect, radius: f32) {
+fn refract(ui: &Ui, r: Rect, radius: f32, power: f32, frost: u8) {
     let ctx = ui.ctx();
+    let Some(light) = ctx.data(|d| d.get_temp::<Light>(Id::new("optics"))) else {
+        return;
+    };
     let t = ctx
         .layer_transform_to_global(ui.layer_id())
         .unwrap_or_default();
     let screen = ctx.screen_rect();
-    let mut mesh = Mesh::with_texture(backdrop(ctx));
-    // The outside rim draws light from farther along the normal. Return to
-    // a flat mapping towards the middle, away from the label.
-    contour(r, radius, |p, normal| {
-        for (depth, bend, alpha) in [
-            (0., 0., 0),
-            (0.07, 1.55, 230),
-            (0.23, 0.52, 220),
-            (0.6, 0., 190),
-        ] {
-            let pos = p - normal * (radius * depth);
-            let sample = t * (pos - normal * (bend * radius));
-            let uv = ((sample - screen.min) / screen.size()).to_pos2();
-            mesh.vertices.push(epaint::Vertex {
+    let sample =
+        |pos: Pos2| light.uv.min + light.uv.size() * ((t * pos - screen.min) / screen.size());
+    let mut body = Mesh::with_texture(light.soft);
+    let mut rim = Mesh::with_texture(light.sharp);
+    let focus = if ui.style().animation_time > 0. {
+        ctx.pointer_hover_pos().map(|p| t.inverse() * p)
+    } else {
+        None
+    };
+    let base = light.dim as f32 / 255.;
+    // A rounded bevel folds the sampled field back on itself. The smooth
+    // centre stays planar, so text laid over the glass remains undistorted.
+    const PROFILE: [(f32, f32, f32); 8] = [
+        (0., -0.16, 0.),
+        (0.035, -0.32, 0.92),
+        (0.085, 1.72, 0.94),
+        (0.16, 1.08, 0.82),
+        (0.27, 0.51, 0.57),
+        (0.42, 0.22, 0.30),
+        (0.62, 0.05, 0.08),
+        (0.8, 0., 0.),
+    ];
+    contour(r, radius, |p, n| {
+        let glow = focus.map_or(0., |f| (1. - f.distance(p) / 165.).max(0.).powi(2));
+        let curve = radius * power * (1. + 0.37 * glow);
+        for (depth, offset, amount) in PROFILE {
+            let pos = p - n * (depth * radius);
+            let uv = sample(pos - n * (curve * offset));
+            let alpha = (amount * 255.) as u8;
+            let v = (alpha as f32 * (base + 0.22 + glow * 0.12).min(1.)) as u8;
+            rim.vertices.push(epaint::Vertex {
                 pos,
                 uv,
-                color: Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha),
+                color: Color32::from_rgba_premultiplied(v, v, v, alpha),
             });
         }
+        body.vertices.push(epaint::Vertex {
+            pos: p,
+            uv: sample(p),
+            color: Color32::from_gray(
+                (light.dim as f32 * [0.90, 0.75, 0.49][frost as usize]) as u8,
+            ),
+        });
     });
-    stitch(&mut mesh, 4);
-    let n = mesh.vertices.len() as u32;
-    let uv = ((t * r.center() - screen.min) / screen.size()).to_pos2();
-    mesh.vertices.push(epaint::Vertex {
+    let n = body.vertices.len() as u32;
+    body.vertices.push(epaint::Vertex {
         pos: r.center(),
-        uv,
-        color: Color32::from_rgba_premultiplied(190, 190, 190, 190),
+        uv: sample(r.center()),
+        color: body.vertices[0].color,
     });
-    for i in (3..n).step_by(4) {
-        mesh.add_triangle(i, (i + 4) % n, n);
+    for i in 0..n {
+        body.add_triangle(i, (i + 1) % n, n);
     }
-    ui.painter().add(mesh);
+    stitch(&mut rim, PROFILE.len() as u32);
+    ui.painter().add(body);
+    ui.painter().add(rim);
 }
 
 pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
+    if !ui.is_rect_visible(r) || !r.is_positive() {
+        return;
+    }
+    let (tint, frost) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(Color32, u8)>(ui.layer_id().id.with("finish")))
+        .unwrap_or((Color32::TRANSPARENT, 1));
     let (texture, strength) = match kind {
         Surface::Panel => (
             field(ui.ctx(), "frost", |x, y| {
                 graphite(
                     21. + 19. * (1. - y).powi(3) * (1. - 0.72 * x) + 6. * (x * y).powi(2),
-                    190,
+                    153,
                 )
             }),
-            84.,
+            142.,
         ),
         Surface::Well => (
             field(ui.ctx(), "smoke", |x, y| {
@@ -194,14 +397,14 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
             field(ui.ctx(), "control", |x, y| {
                 graphite(
                     33. + 15. * (1. - y).powi(4) + 7. * (1. - x) + 9. * y.powi(6),
-                    175,
+                    162,
                 )
             }),
-            90. + active * 41.,
+            117. + active * 60.,
         ),
         Surface::Bar => (
             field(ui.ctx(), "bar", |x, y| {
-                graphite(19. + 18. * (1. - y).powi(4) + 6. * x, 136)
+                graphite(19. + 18. * (1. - y).powi(4) + 6. * x, 108)
             }),
             161.,
         ),
@@ -209,7 +412,7 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
             field(ui.ctx(), "lens", |x, y| {
                 graphite(
                     67. + 30. * (1. - y).powi(5) + 24. * y.powi(6) + 13. * (1. - x),
-                    124,
+                    108,
                 )
             }),
             223.,
@@ -234,13 +437,33 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         };
         ui.painter().add(shadow.as_shape(r, radius));
     }
-    if matches!(kind, Surface::Bar | Surface::Lens) {
-        refract(ui, r, radius as f32);
+    let power = match kind {
+        Surface::Lens => 1.35,
+        Surface::Bar => 1.12,
+        Surface::Panel => 1.,
+        Surface::Control(a) => 0.54 + 0.42 * a,
+        Surface::Well => 0.5,
+        Surface::Pearl => 0.,
+    };
+    let radius = radius.min((r.width().min(r.height()) * 0.5) as u8);
+    if power > 0. && radius > 1 {
+        refract(ui, r, radius as f32, power, frost);
     }
     ui.painter().add(
-        RectShape::filled(r, radius, Color32::WHITE)
-            .with_texture(texture, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
+        RectShape::filled(
+            r,
+            radius,
+            Color32::from_white_alpha(if panel {
+                [166, 235, 255][frost as usize]
+            } else {
+                255
+            }),
+        )
+        .with_texture(texture, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
     );
+    if matches!(kind, Surface::Panel | Surface::Well | Surface::Control(_)) {
+        ui.painter().rect_filled(r, radius, tint);
+    }
     if let Surface::Control(active) = kind {
         ui.painter()
             .rect_filled(r, radius, Color32::from_white_alpha((active * 6.) as u8));
@@ -250,6 +473,6 @@ pub fn surface(ui: &Ui, r: Rect, radius: u8, kind: Surface) {
         r,
         radius as f32,
         strength,
-        !matches!(kind, Surface::Panel | Surface::Well),
+        !matches!(kind, Surface::Well),
     );
 }

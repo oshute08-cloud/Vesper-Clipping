@@ -14,7 +14,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Frame {
     mode: u8,
     zoom: u16,

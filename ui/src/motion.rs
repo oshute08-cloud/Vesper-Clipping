@@ -1,13 +1,67 @@
 //! Paint the previous page briefly, without running its widgets a second time.
 use eframe::egui::{epaint::ClippedShape, *};
 
-const DURATION: f64 = 0.16;
+const DURATION: f64 = 0.21;
+// Keep geometry relative to the viewport across native fullscreen and DPI changes.
+#[derive(Default)]
+pub struct Flight {
+    last: Option<Rect>,
+    from: Option<(Rect, f64)>,
+}
+impl Flight {
+    pub fn start(&mut self, ctx: &Context) {
+        self.from = self.last.map(|r| (r, ctx.input(|i| i.time)));
+        ctx.request_repaint();
+    }
+    pub fn place(&mut self, ctx: &Context, goal: Rect) -> Rect {
+        self.in_space(ctx, goal, ctx.screen_rect(), true)
+    }
+    pub fn in_space(&mut self, ctx: &Context, goal: Rect, screen: Rect, enter: bool) -> Rect {
+        let size = screen.size().max(Vec2::splat(1.));
+        let now = ctx.input(|i| i.time);
+        let target = Rect::from_min_max(
+            ((goal.min - screen.min) / size).to_pos2(),
+            ((goal.max - screen.min) / size).to_pos2(),
+        );
+        let enabled = ctx.style().animation_time > 0.;
+        if enter && self.last.is_none() && enabled {
+            self.from = Some((
+                Rect::from_center_size(target.center(), target.size() * 0.955),
+                now,
+            ));
+        }
+        let mut current = target;
+        if let Some((origin, at)) = self.from {
+            let t = ((now - at) / 0.32).clamp(0., 1.) as f32;
+            if enabled && t < 1. {
+                let p = 1. - (1. - t).powi(4) * (1. + 4. * t);
+                current = Rect::from_min_max(
+                    origin.min.lerp(target.min, p),
+                    origin.max.lerp(target.max, p),
+                );
+                ctx.request_repaint();
+            } else {
+                self.from = None;
+            }
+        }
+        self.last = Some(current);
+        if self.from.is_none() {
+            return goal;
+        }
+        Rect::from_min_max(
+            screen.min + current.min.to_vec2() * size,
+            screen.min + current.max.to_vec2() * size,
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Tab(usize),
     Settings,
     Editor,
+    Customise(usize),
+    Player,
 }
 
 #[derive(Default)]
@@ -40,7 +94,7 @@ impl Motion {
 
     pub fn stretch(&self, now: f64) -> f32 {
         let t = self.progress(now);
-        4. * t * (1. - t) * (self.target - self.from).abs().min(1.)
+        5. * t * (1. - t) * (self.target - self.from).abs().min(1.)
     }
 
     fn change(&mut self, page: Page, tab: usize, now: f64, enabled: bool) {
@@ -69,9 +123,9 @@ impl Motion {
         ui.ctx().request_repaint();
         let p = ease(t);
         let offset = if self.direction == 0. {
-            vec2(0., 6.)
+            vec2(0., 13.)
         } else {
-            vec2(12. * self.direction, 0.)
+            vec2(23. * self.direction, 0.)
         } * (1. - p);
         // A fast second change retargets from the current indicator position.
         // Never bring an earlier page back into view after an interruption.
@@ -87,13 +141,15 @@ impl Motion {
                     .add(shape);
             }
         }
+        let zoom = 1. - 0.012 * (1. - p);
+        let offset = offset + ui.max_rect().center().to_vec2() * (1. - zoom);
         let layer = ui.layer_id();
         let base = ui
             .ctx()
             .layer_transform_to_global(layer)
             .unwrap_or_default();
         ui.ctx()
-            .set_transform_layer(layer, base * emath::TSTransform::from_translation(offset));
+            .set_transform_layer(layer, base * emath::TSTransform::new(offset, zoom));
         ui.set_opacity(lerp(
             if self.interrupted {
                 0.65..=1.

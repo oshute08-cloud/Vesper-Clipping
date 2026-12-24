@@ -70,7 +70,11 @@ pub struct Preview {
     key: (usize, usize),
     thumbnail: isize,
     watch: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
-    destination: Option<[i32; 8]>,
+    destination: Option<[i32; 9]>,
+    flight: motion::Flight,
+    crop_motion: motion::Flight,
+    profile: framing::Frame,
+    entered: f64,
     size: Option<(Instant, Vec2)>,
 }
 impl Drop for Preview {
@@ -85,6 +89,9 @@ impl Drop for Preview {
     }
 }
 impl Preview {
+    pub fn transition(&mut self, ctx: &Context) {
+        self.flight.start(ctx);
+    }
     // A fullscreen game can block the UI's swap chain. Hide the compositor
     // surface independently until the next redraw can unregister it.
     fn watch_visibility(&mut self) {
@@ -141,6 +148,10 @@ impl Preview {
                     thumbnail,
                     watch: None,
                     destination: None,
+                    flight: motion::Flight::default(),
+                    crop_motion: motion::Flight::default(),
+                    profile: frame,
+                    entered: ui.input(|i| i.time),
                     size: None,
                 });
             }
@@ -173,6 +184,37 @@ impl Preview {
             let Some((crop, r)) = frame.map(source, area) else {
                 return false;
             };
+            if preview.profile != frame {
+                preview.flight.start(ui.ctx());
+                preview.crop_motion.start(ui.ctx());
+                preview.profile = frame;
+            }
+            let crop_box = Rect::from_min_max(
+                pos2(crop.left as f32, crop.top as f32),
+                pos2(crop.right as f32, crop.bottom as f32),
+            );
+            let crop_box = preview.crop_motion.in_space(
+                ui.ctx(),
+                crop_box,
+                Rect::from_min_size(Pos2::ZERO, source),
+                false,
+            );
+            let crop = RECT {
+                left: crop_box.left().round() as i32,
+                top: crop_box.top().round() as i32,
+                right: crop_box.right().round() as i32,
+                bottom: crop_box.bottom().round() as i32,
+            };
+            let r = preview.flight.place(ui.ctx(), r);
+            let progress = if ui.style().animation_time > 0. {
+                ((ui.input(|i| i.time) - preview.entered) / 0.24).clamp(0., 1.) as f32
+            } else {
+                1.
+            };
+            let alpha = (255. * (1. - (1. - progress).powi(3))) as u8;
+            if progress < 1. {
+                ui.ctx().request_repaint();
+            }
             let [left, top, right, bottom] =
                 [r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * scale).round() as i32);
             let destination = [
@@ -184,6 +226,7 @@ impl Preview {
                 crop.top,
                 crop.right,
                 crop.bottom,
+                alpha as i32,
             ];
             if preview.destination == Some(destination) {
                 return true;
@@ -204,7 +247,7 @@ impl Preview {
                     right,
                     bottom,
                 },
-                opacity: 255,
+                opacity: alpha,
                 fVisible: 1,
                 ..std::mem::zeroed()
             };
