@@ -638,7 +638,9 @@ impl App {
                 833. + dy,
                 format!(
                     "{}    /    {}",
-                    if self.recorder.recording {
+                    if self.recorder.paused {
+                        "File paused · Replay on"
+                    } else if self.recorder.recording {
                         "● Recording"
                     } else {
                         "Window replay"

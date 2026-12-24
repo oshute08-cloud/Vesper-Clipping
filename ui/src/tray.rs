@@ -255,6 +255,9 @@ const CAPTURE: i32 = 6;
 const SETTINGS: i32 = 7;
 const QUIT: i32 = 8;
 const STOP_FILE: i32 = 9;
+const PAUSE_FILE: i32 = 10;
+const SPLIT_FILE: i32 = 11;
+const START_FILE: i32 = 12;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -267,6 +270,9 @@ fn act(state: &mut App, choice: i32) -> Outcome {
     match choice {
         OPEN => return Outcome::Open,
         QUIT => return Outcome::ConfirmQuit,
+        PAUSE_FILE => state.recorder.toggle_pause(),
+        SPLIT_FILE => state.recorder.split_file(),
+        START_FILE => state.recorder.set_recording(true),
         STOP_FILE if state.recorder.active => state.recorder.set_recording(false),
         STOP if state.recorder.active => state.recorder.command(true),
         SAVE if state.recorder.active => state.recorder.command(false),
@@ -315,7 +321,23 @@ impl Menu {
         if state.recorder.active {
             menu.add(SAVE, "&Save window replay", state.recorder.armed)?;
             if state.recorder.recording {
+                menu.add(
+                    PAUSE_FILE,
+                    if state.recorder.paused {
+                        "Resume recording"
+                    } else {
+                        "Pause recording"
+                    },
+                    true,
+                )?;
+                menu.add(SPLIT_FILE, "Split recording", !state.recorder.paused)?;
                 menu.add(STOP_FILE, "Stop &recording · Keep replay", true)?;
+            } else if state.recorder.armed {
+                menu.add(
+                    START_FILE,
+                    &format!("Record to disk · {}", state.recorder.timer_label()),
+                    true,
+                )?;
             }
             menu.add(STOP, "S&top window capture", true)?;
         }

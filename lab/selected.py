@@ -106,11 +106,13 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     kernel.ResetEvent(ct.c_void_p(handle))
                     kernel.CloseHandle(ct.c_void_p(handle))
                 recording = 'part-failed'
-            elif message == 'part-on':
+            elif message in ('part-on', 'part-paused'):
                 recording = message
-            elif message in ('recovering', 'failed') and recording == 'part-on':
+            elif message in ('recovering', 'failed') and recording in ('part-on', 'part-paused'):
                 recording = 'part-interrupted'
-            elif message in ('part-off', 'ended') and recording == 'part-on':
+            elif message == 'part-timed' and recording in ('part-on', 'part-paused'):
+                recording = message
+            elif message in ('part-off', 'ended') and recording in ('part-on', 'part-paused'):
                 recording = 'part-off'
             if message.startswith('ready '):
                 saved += 1
@@ -128,7 +130,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         nonlocal interruption
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
-            if msg in ('PART_ON', 'PART_OFF', 'PART_FAILED'):
+            if msg in ('PART_ON', 'PART_PAUSED', 'PART_TIMED', 'PART_OFF', 'PART_FAILED'):
                 event(msg.lower().replace('_', '-'))
             elif msg == 'ARMED':
                 event('armed')

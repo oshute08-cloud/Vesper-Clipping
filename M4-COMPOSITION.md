@@ -10,7 +10,11 @@ The UI and native worker share `lab/framing.h`. DWM applies a source rectangle t
 
 ## Segmented recording
 
-**Capture → Start replay → Record to disk · 10s parts** starts a local recording at the next one-second keyframe. The status bar shows recording while active. The clip shortcut still saves normal replay history. **Stop recording · Keep replay** ends the file sequence at the next keyframe. The tray menu can also stop recording. **Stop capture** stops both and requests publication of the remaining part. Closing the window to the tray continues capture.
+**Capture → Start replay → Record to disk · 10s parts** starts a local recording at the next one-second keyframe. The status bar shows recording while active. The clip shortcut still saves normal replay history. **Stop recording · Keep replay** ends the file sequence at the next keyframe. The tray menu can start and stop recording. **Stop capture** stops both and requests publication of the remaining part. Closing the window to the tray continues capture.
+
+Before starting a file, click **Auto-stop off** to cycle through 5, 15, 30, 60 or 120 minutes and back to off. The selection also applies to recordings started from the tray. The worker checks the timer at keyframes, including while paused. Time spent paused counts toward the limit. Expiry stops disk recording and leaves replay running.
+
+**Pause recording** closes the current part at the next keyframe. **Resume recording** starts a new part at the next keyframe. **Split now** closes one part and starts another at the same boundary. The tray and Capture controls offer the same actions. Wait for **File paused** before relying on the pause. Replay keeps buffering video and enabled audio during a file pause, so a replay clip can include that time. Use **Stop capture** to stop both.
 
 The native recorder holds references to compressed replay pages from the part's first keyframe through the final packet before the next part. It uses the same NVENC stream, layout and audio timeline as replay. Each part is a standalone MP4 named `Recording-<session>-<first>-<last>.mp4` in the selected Library folder. No automatic joining or deletion occurs. At 40 Mbps allow roughly 18 GB per hour plus audio and MP4 overhead. This can create 360 files per hour.
 
@@ -24,4 +28,4 @@ The writer checks free space using the snapshot size, expected AAC streams and d
 
 ## Deferred validation
 
-Pending checks include segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Shared texture subscriptions, camera and image layers, the separate Live compositor, independent recording sessions, pause/resume and joining parts are still pending.
+Pending checks include pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Shared texture subscriptions, camera and image layers, the separate Live compositor, independent recording sessions and joining parts are still pending.

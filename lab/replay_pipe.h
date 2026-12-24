@@ -24,7 +24,8 @@ class Pipe {
     struct Timing { Slot mark{}, ready{}, origin{}, frequency{}; };
     Timing pending[2]{}, timing[2]{};
     unsigned acceptedCount{}, serviced{};
-    HANDLE recordEvent{};
+    HANDLE recordEvent{}, pauseEvent{}, splitEvent{}, fileTimer{};
+    bool paused{};
     Slot partStart=-1, sessionStart{}, sessionFreq{}, last=-1, lastReady{};
     bool part[2]{};
     const char* notice{};
@@ -49,15 +50,30 @@ class Pipe {
         return false;
     }
     void boundary(Slot slot) {
-        bool enabled=WaitForSingleObject(recordEvent,0)==WAIT_OBJECT_0;
-        if (partStart>=0 && (!enabled || slot-partStart>=Slot(rate)*10)) {
-            if (!split()) return;
-            if (!enabled) notice="PART_OFF";
-            else partStart=slot;
+        const bool enabled=WaitForSingleObject(recordEvent,0)==WAIT_OBJECT_0;
+        const bool pause=WaitForSingleObject(pauseEvent,0)==WAIT_OBJECT_0;
+        const bool cut=WaitForSingleObject(splitEvent,0)==WAIT_OBJECT_0;
+        const bool expired=enabled && WaitForSingleObject(fileTimer,0)==WAIT_OBJECT_0;
+        if (!enabled || expired) {
+            if (expired) ResetEvent(recordEvent);
+            if (pause) ResetEvent(pauseEvent);
+            if ((paused || partStart>=0) && split()) notice=expired ? "PART_TIMED" : "PART_OFF";
+            paused=false;
+            return;
         }
-        if (enabled && partStart<0) {
+        if (paused && pause) return;
+        if (partStart<0) {
+            if (pause) ResetEvent(pauseEvent);
+            paused=false;
             partStart=slot;
             notice="PART_ON";
+        } else if (pause) {
+            if (split()) {
+                paused=true;
+                notice="PART_PAUSED";
+            }
+        } else if ((cut || slot-partStart>=Slot(rate)*10) && split()) {
+            partStart=slot;
         }
     }
     const bool continuous;
@@ -123,8 +139,11 @@ public:
             notice=nullptr;
         }
     }
-    void recording(HANDLE event, Slot start, Slot freq) {
+    void recording(HANDLE event, HANDLE pause, HANDLE cut, HANDLE timer, Slot start, Slot freq) {
         recordEvent=event;
+        pauseEvent=pause;
+        splitEvent=cut;
+        fileTimer=timer;
         sessionStart=start;
         sessionFreq=freq;
     }
@@ -165,7 +184,7 @@ public:
         marks.pop_front();
     }
     void finish() {
-        if (partStart>=0 && split()) notice="PART_OFF";
+        if ((paused || partStart>=0) && split()) notice="PART_OFF";
         reportRecording();
         join();
         if (!marks.empty() || failed || completed.load()!=submitted.load())

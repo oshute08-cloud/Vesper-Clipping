@@ -233,6 +233,10 @@ pub(super) struct Recorder {
     pub active: bool,
     pub armed: bool,
     pub recording: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub limit_minutes: u16,
     #[serde(skip)]
     recording_request: Option<(Instant, bool)>,
     pub status: String,
@@ -414,6 +418,7 @@ impl Recorder {
         self.id = id;
         self.mixer.open = false;
         self.recording = false;
+        self.paused = false;
         self.recording_request = None;
         self.status = "Starting window replay…".into();
         self.active = true;
@@ -425,10 +430,84 @@ impl Recorder {
         Ok(())
     }
     pub fn set_recording(&mut self, on: bool) {
-        if !self.active || !self.armed {
+        if on && (!self.active || !self.armed || self.recording) {
             return;
         }
-        let name: Vec<u16> = format!("Local\\Vesper-window-{}-record\0", self.id)
+        if on && !self.prepare_timer() {
+            self.feedback = Some((
+                Instant::now(),
+                "Could not set stop timer · Recording cancelled".into(),
+            ));
+            return;
+        }
+        if self.file_signal("record", on) {
+            self.recording_request = Some((Instant::now(), on));
+        }
+    }
+    // The worker owns the timer so closing the UI to tray cannot lose a deadline.
+    fn prepare_timer(&self) -> bool {
+        let name: Vec<u16> = format!("Local\\Vesper-window-{}-timer\0", self.id)
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let timer = OpenWaitableTimerW(
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                name.as_ptr(),
+            );
+            if timer.is_null() {
+                return false;
+            }
+            let ok = if self.limit_minutes == 0 {
+                // Cancellation alone leaves an already-signalled timer set.
+                let cancelled = CancelWaitableTimer(timer) != 0;
+                WaitForSingleObject(timer, 0);
+                cancelled
+            } else {
+                let due = -i64::from(self.limit_minutes) * 60 * 10_000_000;
+                SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0
+            };
+            CloseHandle(timer);
+            ok
+        }
+    }
+    pub fn timer_label(&self) -> String {
+        if self.limit_minutes == 0 {
+            "Auto-stop off".into()
+        } else {
+            format!("Stop after {} min", self.limit_minutes)
+        }
+    }
+    pub fn toggle_pause(&mut self) {
+        if self.recording
+            && self.recording_request.is_none()
+            && self.file_signal("pause", !self.paused)
+        {
+            self.feedback = Some((
+                Instant::now(),
+                if self.paused {
+                    "Resume requested"
+                } else {
+                    "Pause requested"
+                }
+                .into(),
+            ));
+        }
+    }
+    pub fn split_file(&mut self) {
+        if self.recording
+            && !self.paused
+            && self.recording_request.is_none()
+            && self.file_signal("split", true)
+        {
+            self.feedback = Some((Instant::now(), "Split requested at next keyframe".into()));
+        }
+    }
+    fn file_signal(&mut self, action: &str, on: bool) -> bool {
+        if !self.active || !self.armed {
+            return false;
+        }
+        let name: Vec<u16> = format!("Local\\Vesper-window-{}-{action}\0", self.id)
             .encode_utf16()
             .collect();
         let sent = unsafe {
@@ -445,11 +524,10 @@ impl Recorder {
                 result != 0
             }
         };
-        if sent {
-            self.recording_request = Some((Instant::now(), on));
-        } else {
+        if !sent {
             self.feedback = Some((Instant::now(), "Recording control unavailable".into()));
         }
+        sent
     }
     pub fn command(&mut self, stop: bool) {
         if !self.active || (!stop && !self.armed) {
@@ -581,7 +659,19 @@ impl Recorder {
                     }
                     .into();
                 }
-                "part-on" => self.recording = true,
+                "part-on" | "part-paused" => {
+                    self.recording = true;
+                    self.paused = event == "part-paused";
+                }
+                "part-timed" => {
+                    if self.recording {
+                        self.feedback = Some((
+                            Instant::now(),
+                            "Timer ended recording · Replay still on".into(),
+                        ));
+                    }
+                    self.recording = false;
+                }
                 "part-off" => self.recording = false,
                 "part-failed" | "part-interrupted" => {
                     self.recording = false;
@@ -629,6 +719,9 @@ impl Recorder {
             .is_some_and(|(at, on)| on == self.recording || at.elapsed() > Duration::from_secs(3))
         {
             self.recording_request = None;
+        }
+        if !self.recording {
+            self.paused = false;
         }
         self.saved = count;
     }
@@ -1069,7 +1162,9 @@ impl Recorder {
                 ui,
                 x + 402.,
                 390.,
-                if self.recording {
+                if self.paused {
+                    "File paused"
+                } else if self.recording {
                     "Recording"
                 } else if self.armed {
                     "Buffering"
@@ -1136,25 +1231,60 @@ impl Recorder {
                 ) {
                     self.set_recording(!desired);
                 }
-                text(
-                    ui,
-                    x,
-                    565.,
+                if self.recording && desired {
+                    if button(
+                        ui,
+                        rect(x, 546., if self.paused { 402. } else { 196. }, 42.),
+                        if self.paused {
+                            "Resume recording"
+                        } else {
+                            "Pause recording"
+                        },
+                        self.paused,
+                    ) {
+                        self.toggle_pause();
+                    }
+                    if !self.paused
+                        && button(ui, rect(x + 206., 546., 196., 42.), "Split now", false)
+                    {
+                        self.split_file();
+                    }
+                } else if !desired
+                    && !self.recording
+                    && button(
+                        ui,
+                        rect(x, 546., 402., 42.),
+                        self.timer_label(),
+                        self.limit_minutes > 0,
+                    )
+                {
+                    self.limit_minutes = match self.limit_minutes {
+                        0 => 5,
+                        5 => 15,
+                        15 => 30,
+                        30 => 60,
+                        60 => 120,
+                        _ => 0,
+                    };
+                }
+                let hint = if self.recording_request.is_some() {
+                    "Waiting for next keyframe…".into()
+                } else if self.paused {
+                    if self.limit_minutes > 0 {
+                        "Timer and replay continue during pause"
+                    } else {
+                        "Replay continues during pause"
+                    }
+                    .into()
+                } else if self.recording {
+                    format!("{}   ·   10s parts", self.timer_label())
+                } else {
                     format!(
-                        "≈ {:.1} GB/hour   ·   MP4 parts",
+                        "≈ {:.1} GB/hour   ·   Starts at next keyframe",
                         f32::from(self.profile.mbps) * 0.45
-                    ),
-                    18.,
-                    MUTED,
-                );
-                text(
-                    ui,
-                    x,
-                    599.,
-                    "Starts and stops at the next keyframe",
-                    17.,
-                    MUTED,
-                );
+                    )
+                };
+                text(ui, x, 606., hint, 17., MUTED);
             } else {
                 text(ui, x, 512., "Video buffer", 18., MUTED);
                 right(
@@ -1286,6 +1416,23 @@ impl Recorder {
                     if action(ui, "Open clip folder") {
                         self.open_file(false);
                     }
+                }
+                if self.recording
+                    && action(
+                        ui,
+                        if self.paused {
+                            "Resume recording"
+                        } else {
+                            "Pause recording"
+                        },
+                    )
+                {
+                    self.toggle_pause();
+                    self.controls = false;
+                }
+                if self.recording && !self.paused && action(ui, "Split recording") {
+                    self.split_file();
+                    self.controls = false;
                 }
                 if self.recording && action(ui, "Stop recording · Keep replay") {
                     self.set_recording(false);
