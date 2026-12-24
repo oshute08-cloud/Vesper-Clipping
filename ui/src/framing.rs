@@ -76,10 +76,14 @@ impl Frame {
     }
 }
 
-#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Layouts {
     selected: usize,
     presets: [Frame; 3],
+    #[serde(default)]
+    images: [clip_image::Logo; 3],
+    #[serde(skip)]
+    pub editing_image: bool,
 }
 
 impl Layouts {
@@ -87,13 +91,48 @@ impl Layouts {
         library::read::<Self>(&library::settings().join("framing.json"))
             .filter(|l| {
                 l.selected < 3
+                    && l.images.iter().all(clip_image::Logo::valid)
                     && l.presets.iter().all(|p| {
                         p.mode <= 2 && (100..=300).contains(&p.zoom) && p.x <= 100 && p.y <= 100
                     })
             })
             .unwrap_or_default()
     }
-    pub fn current(self) -> Frame {
+    pub fn logo(&self) -> &clip_image::Logo {
+        &self.images[self.selected]
+    }
+    pub fn canvas(&mut self, ui: &Ui, mut area: Rect, blocked: bool, source: Option<usize>) {
+        let hint_at = area.center_bottom() - vec2(0., 12.);
+        area.max.y -= 32.;
+        let mut dimensions = vec2(1920., 1080.);
+        if let Some(hwnd) = source {
+            use windows_sys::Win32::{
+                Foundation::HWND,
+                Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            };
+            let mut bounds: RECT = unsafe { std::mem::zeroed() };
+            if unsafe {
+                DwmGetWindowAttribute(
+                    hwnd as HWND,
+                    DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                    (&mut bounds as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            } >= 0
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+            {
+                dimensions = vec2(
+                    (bounds.right - bounds.left) as f32,
+                    (bounds.bottom - bounds.top) as f32,
+                );
+            }
+        }
+        if let Some((_, target)) = self.current().map(dimensions, area) {
+            self.images[self.selected].canvas(ui, target, hint_at, blocked);
+        }
+    }
+    pub fn current(&self) -> Frame {
         self.presets[self.selected]
     }
 
@@ -103,12 +142,26 @@ impl Layouts {
         dx: f32,
         dy: f32,
         draft: &mut Option<Self>,
+        owner: usize,
     ) -> std::io::Result<()> {
         let Some(layout) = draft.as_mut() else {
             return Ok(());
         };
         let y = 600. + dy;
-        text(ui, 54., y + 20., "Clip framing", 21., WHITE);
+        if button(
+            ui,
+            rect(54., y, 156., 40.),
+            if layout.editing_image {
+                "‹ Framing"
+            } else if layout.logo().active() {
+                "Image on ›"
+            } else {
+                "Image layer ›"
+            },
+            layout.editing_image || layout.logo().active(),
+        ) {
+            layout.editing_image = !layout.editing_image;
+        }
         for i in 0..3 {
             if button(
                 ui,
@@ -121,55 +174,68 @@ impl Layouts {
         }
         let frame = &mut layout.presets[layout.selected];
         if button(ui, rect(558. + dx, y, 142., 40.), "Reset", false) {
-            *frame = Frame::default();
+            if layout.editing_image {
+                layout.images[layout.selected] = clip_image::Logo::default();
+            } else {
+                *frame = Frame::default();
+            }
         }
         if button(ui, rect(710. + dx, y, 154., 40.), "Discard", false) {
             *draft = None;
             return Ok(());
         }
-        for (i, mode) in ["Stretch", "Fit", "Fill"].iter().enumerate() {
-            if button(
-                ui,
-                rect(54. + i as f32 * 113., y + 54., 107., 42.),
-                *mode,
-                frame.mode == i as u8,
-            ) {
-                frame.mode = i as u8;
+        if layout.editing_image {
+            layout.images[layout.selected].controls(ui, owner, dx, y)?;
+        } else {
+            for (i, mode) in ["Stretch", "Fit", "Fill"].iter().enumerate() {
+                if button(
+                    ui,
+                    rect(54. + i as f32 * 113., y + 54., 107., 42.),
+                    *mode,
+                    frame.mode == i as u8,
+                ) {
+                    frame.mode = i as u8;
+                }
             }
-        }
-        let description = match frame.mode {
-            1 => "Keep the entire picture at 100% zoom",
-            2 => "Crop the edges to fill the canvas",
-            _ => "Scale to the 16∶9 recording canvas",
-        };
-        right(ui, 864. + dx, y + 75., description, 17., MUTED);
-        for (i, (label, value, min, max)) in [
-            ("Zoom", &mut frame.zoom, 100, 300),
-            ("X", &mut frame.x, 0, 100),
-            ("Y", &mut frame.y, 0, 100),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 54. + i as f32 * 216.;
-            if button(ui, rect(x, y + 112., 40., 42.), "−", false) {
-                *value = value.saturating_sub(5).max(min);
-            }
-            right(
-                ui,
-                x + 153.,
-                y + 133.,
-                format!("{label}  {value}%"),
-                17.,
-                WHITE,
-            );
-            if button(ui, rect(x + 164., y + 112., 40., 42.), "+", false) {
-                *value = (*value + 5).min(max);
+            let description = match frame.mode {
+                1 => "Keep the entire picture at 100% zoom",
+                2 => "Crop the edges to fill the canvas",
+                _ => "Scale to the 16∶9 recording canvas",
+            };
+            right(ui, 864. + dx, y + 75., description, 17., MUTED);
+            for (i, (label, value, min, max)) in [
+                ("Zoom", &mut frame.zoom, 100, 300),
+                ("X", &mut frame.x, 0, 100),
+                ("Y", &mut frame.y, 0, 100),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 54. + i as f32 * 216.;
+                if button(ui, rect(x, y + 112., 40., 42.), "−", false) {
+                    *value = value.saturating_sub(5).max(min);
+                }
+                right(
+                    ui,
+                    x + 153.,
+                    y + 133.,
+                    format!("{label}  {value}%"),
+                    17.,
+                    WHITE,
+                );
+                if button(ui, rect(x + 164., y + 112., 40., 42.), "+", false) {
+                    *value = (*value + 5).min(max);
+                }
             }
         }
         if button(ui, rect(710. + dx, y + 112., 154., 42.), "Apply", true) {
+            layout.logo().check_source()?;
             library::store(&library::settings().join("framing.json"), layout)?;
-            *self = *layout;
+            for logo in &mut layout.images {
+                logo.release();
+            }
+            layout.editing_image = false;
+            *self = layout.clone();
             *draft = None;
         }
         Ok(())

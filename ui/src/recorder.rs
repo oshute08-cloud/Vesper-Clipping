@@ -412,7 +412,10 @@ impl Recorder {
             command.env("VESPER_CLIP_DIR", dir);
         }
         fs::create_dir_all(base.join("runs"))?;
-        fs::create_dir(base.join("runs").join(&name))?;
+        let session_dir = base.join("runs").join(&name);
+        fs::create_dir(&session_dir)?;
+        let has_logo = self.layouts.logo().prepare(&session_dir)?;
+        command.env("VESPER_CLIP_IMAGE", if has_logo { "1" } else { "0" });
         let mut child = command
             .env(
                 "VESPER_PROFILE",
@@ -439,7 +442,12 @@ impl Recorder {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .inspect_err(|_| {
+                if has_logo {
+                    let _ = fs::remove_file(session_dir.join("overlay.rgba"));
+                }
+            })?;
         self.identity = Some((target.handle, target.pid, target.born));
         self.output = self.destination.clone();
         self.worker = child.id();
@@ -846,7 +854,10 @@ impl Recorder {
                     self.armed.then_some((self.id, self.preview_pid, true)),
                     ui,
                     area,
-                    self.framing_draft.unwrap_or(self.layouts).current(),
+                    self.framing_draft
+                        .as_ref()
+                        .unwrap_or(&self.layouts)
+                        .current(),
                 ) {
                     self.zoom_preview(ctx);
                     return;
@@ -942,6 +953,7 @@ impl Recorder {
                     self.page += 1;
                 }
             } else {
+                let image_editor = self.framing_draft.as_ref().is_some_and(|d| d.editing_image);
                 let title = short(self.title(), 25);
                 if self.active {
                     let show_backend = self.armed
@@ -984,7 +996,11 @@ impl Recorder {
                     rect(
                         52.,
                         109.,
-                        if self.profile.preview && self.chosen.is_some() && !self.mixer.open {
+                        if !image_editor
+                            && self.profile.preview
+                            && self.chosen.is_some()
+                            && !self.mixer.open
+                        {
                             404. + dx
                         } else {
                             542. + dx
@@ -1002,7 +1018,10 @@ impl Recorder {
                     self.open = true;
                 }
                 let old = self.profile;
-                let can_expand = self.profile.preview && self.chosen.is_some() && !self.mixer.open;
+                let can_expand = !image_editor
+                    && self.profile.preview
+                    && self.chosen.is_some()
+                    && !self.mixer.open;
                 if can_expand && button(ui, rect(468. + dx, 109., 136., 46.), "Fullscreen", false) {
                     self.zoom_preview(ui.ctx());
                 }
@@ -1022,6 +1041,17 @@ impl Recorder {
                 ui.painter().rect_filled(area, 16, Color32::from_gray(8));
                 let hint = if !ui.is_visible() {
                     self.hide_preview();
+                    ""
+                } else if image_editor {
+                    self.hide_preview();
+                    if let Some(draft) = &mut self.framing_draft {
+                        draft.canvas(
+                            ui,
+                            area.shrink(10.),
+                            blocked || self.controls || self.editor.open,
+                            self.chosen.as_ref().map(|w| w.handle),
+                        );
+                    }
                     ""
                 } else if self.mixer.open && !self.active {
                     self.hide_preview();
@@ -1046,7 +1076,10 @@ impl Recorder {
                             self.armed.then_some((self.id, self.preview_pid, false)),
                             ui,
                             area.shrink(8.),
-                            self.framing_draft.unwrap_or(self.layouts).current(),
+                            self.framing_draft
+                                .as_ref()
+                                .unwrap_or(&self.layouts)
+                                .current(),
                         )
                     {
                         ""
@@ -1079,12 +1112,18 @@ impl Recorder {
                 let ui = &mut audio;
                 panel(ui, rect(24., 595. + dy, 872. + dx, 185.));
                 if self.framing_draft.is_some() {
-                    if self
-                        .layouts
-                        .edit(ui, dx, dy, &mut self.framing_draft)
-                        .is_err()
+                    if let Err(error) =
+                        self.layouts
+                            .edit(ui, dx, dy, &mut self.framing_draft, lib.owner)
                     {
-                        self.feedback = Some((Instant::now(), "Unable to save framing".into()));
+                        self.feedback = Some((
+                            Instant::now(),
+                            if error.kind() == io::ErrorKind::Other {
+                                error.to_string()
+                            } else {
+                                "Unable to save framing".into()
+                            },
+                        ));
                     }
                 } else {
                     text(ui, 54., 619. + dy, "Audio sources", 21., WHITE);
@@ -1092,19 +1131,27 @@ impl Recorder {
                         && button(
                             ui,
                             rect(460. + dx, 599. + dy, 194., 39.),
-                            "Clip framing",
+                            if self.layouts.logo().active() {
+                                "Framing · Image on"
+                            } else {
+                                "Clip framing"
+                            },
                             false,
                         )
                     {
                         self.mixer.open = false;
-                        self.framing_draft = Some(self.layouts);
+                        self.framing_draft = Some(self.layouts.clone());
                     }
                     if self.active {
                         right(
                             ui,
                             864. + dx,
                             619. + dy,
-                            "Stop to change sources",
+                            if self.layouts.logo().active() {
+                                "Image in clips · Stop to edit"
+                            } else {
+                                "Stop to change sources"
+                            },
                             17.,
                             MUTED,
                         );

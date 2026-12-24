@@ -3,6 +3,7 @@
 #include <array>
 #include "transform.h"
 #include "preview_sender.h"
+#include "clip_image.h"
 
 // One owned input in the acquisition control. The paced path adds a lookahead slot.
 // Encoder outputs are independent. The caller must reclaim a slot before reuse.
@@ -21,6 +22,7 @@ class Conversion {
     std::unique_ptr<GpuTimes> timings;
     bool rgbOutput = false;
     PreviewSender* preview{};
+    std::unique_ptr<ClipImage> image;
 public:
     void subscribe(PreviewSender& sender) { preview=&sender; }
     bool rgbInputToEncoder() const { return rgbOutput; }
@@ -33,7 +35,8 @@ public:
 #endif
     Conversion(winrt::com_ptr<ID3D11Device> const& device, UINT width, UINT height, bool paced,
                unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false,
-               unsigned hz = 120, std::array<int,4> layout = {0,100,50,50}) {
+               unsigned hz = 120, std::array<int,4> layout = {0,100,50,50},
+               const std::filesystem::path& logo = {}) {
         const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3]);
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
@@ -72,10 +75,15 @@ public:
         texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         texture.Usage = D3D11_USAGE_DEFAULT;
         texture.BindFlags = scale ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_RENDER_TARGET;
+        if (!logo.empty()) {
+            image=std::make_unique<ClipImage>(device.get(),frame,logo);
+            texture.BindFlags|=D3D11_BIND_RENDER_TARGET;
+        }
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         for (int i = 0; i < (buffered ? 3 : paced ? 2 : 1); ++i) {
             check_hresult(device->CreateTexture2D(&texture, nullptr, input[i].put()));
+            if (image) image->bind(device.get(),i,input[i].get());
             if (scale) scale->input(device.get(),i,input[i].get());
             else check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
         }
@@ -119,6 +127,7 @@ public:
             actual.Format != DXGI_FORMAT_B8G8R8A8_UNORM || actual.SampleDesc.Count != 1)
             throw std::runtime_error("Unexpected WGC texture");
         context->CopySubresourceRegion(input.at(index).get(), 0, 0, 0, 0, surface.get(), 0, &box);
+        if (image) image->copied(index);
         if (box.right & 1) {
             auto edge = box;
             edge.left = box.right - 1;
@@ -129,6 +138,7 @@ public:
     void submit(unsigned index, unsigned slot = 0) {
         const bool sample = timings && submitted%16 == 0;
         if (sample) timings->start(context.get());
+        if (image) image->draw(context.get(),index);
         if (scale) scale->run(context.get(),index,slot);
         else {
             D3D11_VIDEO_PROCESSOR_STREAM stream{};

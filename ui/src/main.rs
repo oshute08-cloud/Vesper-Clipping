@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 mod chrome;
+#[cfg(windows)]
+mod clip_image;
 mod density;
 #[cfg(windows)]
 mod framing;

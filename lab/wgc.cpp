@@ -160,11 +160,15 @@ int wmain(int argc, wchar_t** argv) try {
                 &layout[0],&layout[1],&layout[2],&layout[3])!=4))
             throw std::runtime_error("Invalid capture layout");
     }
+    const auto dir = std::filesystem::path(argv[6]).parent_path();
+    std::filesystem::path logo;
+    wchar_t enabled[2]{};
+    if (continuous && GetEnvironmentVariableW(L"VESPER_CLIP_IMAGE",enabled,2)==1 && enabled[0]==L'1')
+        logo=dir/L"overlay.rgba";
     PreviewSender preview;
     std::unique_ptr<Conversion> conversion;
     if (argc >= 8) conversion = std::make_unique<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout);
-    const auto dir = std::filesystem::path(argv[6]).parent_path();
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo);
     winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer;
     if (continuous) {
         const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();

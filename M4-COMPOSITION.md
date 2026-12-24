@@ -8,6 +8,16 @@ Open **Capture → Clip framing** with replay stopped. The three local slots hol
 
 The UI and native worker share `lab/framing.h`. The compute path uses a constant buffer for framed clips and compiles out framing for an identity mapping. The video processor handles odd input sizes.
 
+## Clip image layer
+
+With replay stopped, open **Capture → Clip framing → Image layer**. Each of the three slots can hold one PNG or JPEG. Choose an image, drag it on the placement grid, adjust size and opacity, then select **Apply**. **Image off** keeps the reference without drawing it. **Remove** clears the reference. Neither action deletes the original. **Discard** or Esc cancels the draft. New slots start clean.
+
+An enabled image is permanently included in new replay clips and disk recordings. It does not change existing files or the simulated Live layout. The placement grid uses the selected window's visible bounds, or a 16∶9 guide if no source is available. Position and scale are relative to the visible game picture, excluding Fit bars. The GPU preview shows the composite after replay starts. Setup and fallback window thumbnails show the source alone.
+
+The local settings retain the path and a fingerprint. If the enabled file goes missing or changes, reselect or disable it before starting a new session. Files are limited to 20 MiB, 8192 pixels per side and a bounded decoder allocation. The UI fits the image into 1024 × 1024, preserves aspect ratio and writes a premultiplied RGBA snapshot to the session folder for worker restarts. The supervisor removes it on normal exit. A forced termination can leave the snapshot in the session folder.
+
+The worker blends into the selected owned input before conversion, once per fresh frame. A repeated input keeps its existing pixels. No overlay texture, blend pass or overlay shader is created when disabled.
+
 ## Preview subscription
 
 Before replay starts, Capture uses a Windows thumbnail for setup. With replay armed, **GPU preview** copies the cropped BGRA input selected for encoding to a shared Direct3D 11 texture. The copy runs after encoder submission. A child surface displays that texture at the framed destination. This shows the selected source and framing before video colour conversion and compression. **Window preview** indicates the thumbnail fallback, which can differ at the borders. If the sharing device or swap chain fails, the next UI refresh can switch to that fallback. Toggle preview off and on to retry.
@@ -34,4 +44,4 @@ The writer checks free space using the snapshot size, expected AAC streams and d
 
 ## Deferred validation
 
-Pending checks include GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Camera and image layers, the separate Live compositor, independent recording sessions and joining parts are still pending.
+Pending checks include transparent PNG edges, opacity on repeat frames, GPU preview cadence, device sharing fallback, disconnect and resize, memory release, fullscreen transitions, pause boundaries, auto-stop in the tray, repeated pause requests, segment continuity, last-part flush, concurrent hotkey saves, tray stop, interruption during a split, interrupted saves, disk exhaustion, collisions, odd dimensions, ultrawide and portrait framing, GPU shader compilation at runtime, crop fidelity, preview alignment across DPI settings, slot persistence and gameplay cost. Camera layers, the separate Live compositor, independent recording sessions and joining parts are still pending.

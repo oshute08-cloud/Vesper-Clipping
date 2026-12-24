@@ -84,12 +84,12 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
         ComPtr<IFileOpenDialog> dialog;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&dialog)))) return -1;
-        const bool picture=pick==2;
+        const bool picture=pick==2 || pick==3;
         if (FAILED(dialog->SetOptions((picture ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) |
                     FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT))) return -1;
         const COMDLG_FILTERSPEC files[]={{L"Pictures",L"*.png;*.jpg;*.jpeg"}};
         if (picture && FAILED(dialog->SetFileTypes(1,files))) return -1;
-        dialog->SetTitle(picture ? L"Choose a Vesper background" : L"Choose Vesper clip folder");
+        dialog->SetTitle(pick==3 ? L"Choose a clip overlay" : picture ? L"Choose a Vesper background" : L"Choose Vesper clip folder");
         dialog->SetOkButtonLabel(picture ? L"Use picture" : L"Use folder");
         const HRESULT hr = dialog->Show(owner);
         if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;

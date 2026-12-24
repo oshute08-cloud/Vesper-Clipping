@@ -290,3 +290,9 @@ if __name__ == '__main__':
         with (folder / 'events').open('a', encoding='ascii') as output:
             print('failed', file=output)
         raise
+    finally:
+        if args.owner and os.environ.get('VESPER_CLIP_IMAGE') == '1':
+            try:
+                (folder / 'overlay.rgba').unlink(missing_ok=True)
+            except OSError:
+                pass
