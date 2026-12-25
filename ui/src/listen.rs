@@ -76,10 +76,26 @@ pub fn swell(samples: i64) -> i64 {
 fn sample(frame: i64, fps: u32) -> i64 {
     (frame as f64 * 48000. / f64::from(fps)).round() as i64
 }
+/// The pieces to hear while `current` plays. A moment can be there more than
+/// once, but the mixer only knows the recording's time. So it gets the piece on
+/// screen, what goes on from it, and any others that share no moment with them.
+fn heard(edit: &Edit, current: usize) -> Vec<usize> {
+    let count = edit.spans.len();
+    let chain = (current + 1..count).take_while(|&i| edit.joins(i));
+    let mut kept: Vec<usize> = (current..count.min(current + 1)).chain(chain).collect();
+    for i in 0..count {
+        let [a, b] = edit.spans[i];
+        let shared = |&k: &usize| a < edit.spans[k][1] && edit.spans[k][0] < b;
+        if !kept.iter().any(shared) {
+            kept.push(i);
+        }
+    }
+    kept
+}
 /// In the order of the recording. `out` tells their place in the edit.
-fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
+fn pieces(edit: &Edit, fps: u32, current: usize) -> Vec<Piece> {
     let pace = edit.pace(fps);
-    let mut all: Vec<_> = (0..edit.spans.len())
+    let mut all: Vec<_> = (heard(edit, current).into_iter())
         .map(|i| {
             let [a, b] = edit.spans[i];
             let (from, to) = (sample(a, fps), sample(b, fps));
@@ -139,8 +155,8 @@ impl Listener {
         thread.run(move || unsafe { vesper_listen_run(handle.0.as_ptr()) });
         Some(listener)
     }
-    pub fn plan(&mut self, edit: &Edit, fps: u32, gains: Vec<f32>) {
-        let plan = (gains, pieces(edit, fps));
+    pub fn plan(&mut self, edit: &Edit, fps: u32, gains: Vec<f32>, current: usize) {
+        let plan = (gains, pieces(edit, fps, current));
         if plan != self.sent {
             unsafe {
                 vesper_listen_plan(
@@ -203,6 +219,20 @@ impl Drop for Listener {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_repeated_moment_is_heard_where_it_plays() {
+        let mut edit = Edit::new(1000, &["Game".to_owned()]);
+        edit.set_spans(vec![[0, 600], [420, 600], [600, 900], [950, 1000]]);
+        let which = |i| {
+            let mut kept = heard(&edit, i);
+            kept.sort_unstable();
+            kept
+        };
+        assert_eq!((which(0), which(1)), (vec![0, 2, 3], vec![1, 2, 3]));
+        // Without a repeat the plan never changes while playing.
+        edit.set_spans(vec![[500, 600], [0, 100], [100, 300]]);
+        assert!((0..3).all(|i| pieces(&edit, 60, i) == pieces(&edit, 60, 0)));
+    }
     /// VESPER_LISTEN_ORDER holds an export order. Writes the sound playback
     /// would make for it to VESPER_LISTEN_OUT, cut like the export.
     #[test]
@@ -221,7 +251,6 @@ mod tests {
             padding: 1024,
         });
         let mut listener = Listener::new(&path, &sources).unwrap();
-        listener.plan(&edit, 120, edit.gains(&weights, heard));
         let tapes: Vec<std::path::PathBuf> =
             serde_json::from_value(order["tapes"].clone()).unwrap_or_default();
         let tapes: Vec<_> = (edit.look.songs.iter())
@@ -229,9 +258,13 @@ mod tests {
             .collect();
         listener.sing(&edit, 120, &tapes);
         let mut out = vec![];
-        let mut all = pieces(&edit, 120);
-        all.sort_by(|a, b| a.out.total_cmp(&b.out));
-        for piece in all {
+        for i in 0..edit.spans.len() {
+            listener.plan(&edit, 120, edit.gains(&weights, heard), i);
+            let own = (edit.pace(120).start(i) + edit.still(i)) * 48000.;
+            let piece = (listener.sent.1.iter())
+                .find(|p| p.out == own)
+                .copied()
+                .unwrap();
             let count = ((piece.to - piece.from) as f64 / piece.rate).round() as usize;
             let mut block = vec![0_f32; count * 2];
             let handle = listener.handle.0.as_ptr();

@@ -341,10 +341,15 @@ struct Tail {
 }
 /// The blends between these ranges, which each hold one or more whole parts.
 fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, frames: i64) -> Vec<Tail> {
-    let mut found = vec![];
+    let (mut found, mut at) = (vec![], 0);
     for (i, pair) in spans.windows(2).enumerate() {
         let [_, end] = pair[0];
-        let part = parts.iter().find(|p| p.span[0] == pair[1][0]);
+        // The part after those in this range. Others can start on its frame.
+        while parts.get(at).is_some_and(|p| p.span[1] != end) {
+            at += 1;
+        }
+        at += 1;
+        let part = parts.get(at);
         let Some(part) = part.filter(|p| p.shot.enter == edit::Enter::Blend && p.shot.hold == 0)
         else {
             continue;

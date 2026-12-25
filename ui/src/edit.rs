@@ -562,16 +562,11 @@ impl Edit {
     }
     /// Saved edits are only used with a clip they fit.
     pub fn fits(&self, frames: i64, names: &[String]) -> bool {
-        // Pieces can be in any order, but none shows the same frames twice.
-        let (mut end, mut spans) = (0, self.spans.clone());
-        spans.sort_unstable();
+        // Pieces can be in any order, and show the same moment again.
+        let spans = &self.spans;
         !spans.is_empty()
             && spans.len() <= MOST_PIECES
-            && spans.iter().all(|&[a, b]| {
-                let ok = end <= a && a < b && b <= frames;
-                end = b;
-                ok
-            })
+            && (spans.iter()).all(|&[a, b]| 0 <= a && a < b && b <= frames)
             && self.sounds.iter().map(|s| &s.name).eq(names)
             && self.sounds.iter().all(|s| s.level <= 200)
             && self.look.fits()
@@ -674,6 +669,27 @@ impl Edit {
         }
         next.map_or(before - 1., |(_, at)| at)
     }
+    /// The same for a moment that can be there more than once. `near` is the
+    /// piece on screen, which goes first.
+    pub fn place_in(&self, source: f64, near: Option<usize>) -> f64 {
+        if let Some(i) = near
+            && let Some(&[a, b]) = self.spans.get(i)
+            && a as f64 <= source
+            && source < b as f64
+        {
+            return self.begins(i) as f64 + source - a as f64;
+        }
+        self.place(source)
+    }
+    /// The first edit frame of a piece.
+    pub fn begins(&self, piece: usize) -> i64 {
+        self.spans[..piece].iter().map(|[a, b]| b - a).sum()
+    }
+    /// The piece that shows a source frame, `near` before any other.
+    pub fn holder_in(&self, source: i64, near: Option<usize>) -> Option<usize> {
+        near.filter(|&i| (self.spans.get(i)).is_some_and(|&[a, b]| a <= source && source < b))
+            .or_else(|| self.holder(source))
+    }
     /// The piece that shows a source frame.
     pub fn holder(&self, source: i64) -> Option<usize> {
         (self.spans.iter()).position(|&[a, b]| a <= source && source < b)
@@ -750,7 +766,7 @@ impl Edit {
         if self.spans.len() + STEPS.len() > MOST_PIECES || frame(-0.4) <= a || frame(0.45) >= b {
             return None;
         }
-        let start: i64 = self.spans[..piece].iter().map(|[a, b]| b - a).sum();
+        let start = self.begins(piece);
         let mut found = piece;
         let marks = STEPS.iter().copied().chain([(END, 0)]);
         for (seconds, speed) in marks {
@@ -771,6 +787,53 @@ impl Edit {
         }
         self.share = true;
         Some(found)
+    }
+    /// Show the moment that ends at an edit frame once more, slowly, before
+    /// the video goes on. Gives the new piece, or nothing without room.
+    pub fn again(&mut self, at: i64, fps: u32) -> Option<usize> {
+        let fps = i64::from(fps);
+        let (piece, frame) = self.source(at);
+        let [a, b] = self.spans[piece];
+        // A piece of a few frames would only flicker.
+        let near = fps / 4;
+        let end = if b - frame < near { b } else { frame };
+        let from = (end - fps * 3 / 2).max(a);
+        if end - from < near || self.spans.len() + 2 > MOST_PIECES {
+            return None;
+        }
+        if end < b {
+            self.split(at);
+        }
+        let shot = Shot {
+            speed: 40,
+            enter: Enter::White,
+            punch: false,
+            shake: false,
+            hold: 0,
+            ..self.shots[piece]
+        };
+        self.insert(
+            piece + 1,
+            [from, end],
+            vec![[0; 2]; self.sounds.len()],
+            shot,
+        );
+        self.share = true;
+        Some(piece + 1)
+    }
+    /// Put a copy of a piece right after it.
+    pub fn double(&mut self, piece: usize) -> bool {
+        let room = self.spans.len() < MOST_PIECES;
+        if room {
+            let (fades, shot) = (self.fades[piece].clone(), self.shots[piece]);
+            self.insert(piece + 1, self.spans[piece], fades, shot);
+        }
+        room
+    }
+    fn insert(&mut self, at: usize, span: [i64; 2], fades: Vec<Fade>, shot: Shot) {
+        self.spans.insert(at, span);
+        self.fades.insert(at, fades);
+        self.shots.insert(at, shot);
     }
     /// Remove a piece and close the gap.
     pub fn remove(&mut self, index: usize) -> bool {
@@ -810,11 +873,11 @@ impl Edit {
     }
     /// The ranges to export. A split alone is not a cut.
     pub fn cuts(&self) -> Vec<[i64; 2]> {
-        joined(self.spans.iter().copied())
+        joined(self.spans.iter().map(|&s| (s, s[0])))
     }
     /// The ranges to export when every cut must start on a keyframe.
     pub fn copied(&self, keys: &[i64]) -> Vec<[i64; 2]> {
-        joined(self.spans.iter().map(|&[a, b]| [keyframe(keys, a), b]))
+        joined(self.spans.iter().map(|&[a, b]| ([keyframe(keys, a), b], a)))
     }
     pub fn shot(&self, piece: usize) -> &Shot {
         &self.shots[piece]
@@ -947,7 +1010,8 @@ impl Edit {
             .enumerate()
             .map(|(i, &[a, b])| {
                 let mut start = keys.map_or(a, |k| keyframe(k, a));
-                if (last[0]..last[1]).contains(&start) {
+                // Going back to a keyframe must not repeat the piece before.
+                if a >= last[1] && (last[0]..last[1]).contains(&start) {
                     start = last[1];
                 }
                 last = [start, b];
@@ -981,11 +1045,13 @@ fn keyframe(keys: &[i64], frame: i64) -> i64 {
     let after = keys.partition_point(|&k| k <= frame);
     after.checked_sub(1).map_or(0, |i| keys[i])
 }
-fn joined(spans: impl Iterator<Item = [i64; 2]>) -> Vec<[i64; 2]> {
+/// Ranges, each with the frame where its piece really begins. One that only
+/// reaches back into the range before it belongs to that one.
+fn joined(spans: impl Iterator<Item = ([i64; 2], i64)>) -> Vec<[i64; 2]> {
     let mut out: Vec<[i64; 2]> = vec![];
-    for [a, b] in spans {
+    for ([a, b], own) in spans {
         match out.last_mut() {
-            Some(last) if (last[0]..=last[1]).contains(&a) => last[1] = b.max(last[1]),
+            Some(last) if own >= last[1] && (last[0]..=last[1]).contains(&a) => last[1] = b,
             _ => out.push([a, b]),
         }
     }
@@ -1159,7 +1225,10 @@ mod tests {
         // The third start would reach back into the second piece.
         assert_eq!(parts[2].span, [200, 300]);
         assert_eq!(parts[2].fades, [[40, 0], [0, 0]]);
-        assert_eq!(joined(spans(parts).into_iter()), e.copied(&keys));
+        assert_eq!(
+            joined(spans(parts).into_iter().map(|s| (s, s[0]))),
+            e.copied(&keys)
+        );
     }
     #[test]
     fn playback_gains_follow_the_export() {
@@ -1230,6 +1299,48 @@ mod tests {
         assert_eq!(e.place(30.), 10.);
         assert_eq!(e.place(900.), 19.);
         assert!(e.keeps(19) && !e.keeps(20) && !e.keeps(49));
+    }
+    #[test]
+    fn a_moment_can_be_shown_again() {
+        let names = ["Game".to_owned(), "Mic".to_owned()];
+        let mut e = edit(&[[0, 900]]);
+        e.set_fade(0, 0, true, 60);
+        assert_eq!(e.again(600, 120), Some(1));
+        assert_eq!(e.spans, [[0, 600], [420, 600], [600, 900]]);
+        assert_eq!((e.shot(1).speed, e.shot(1).enter), (40, Enter::White));
+        assert_eq!(
+            (e.fade(0, 0), e.fade(1, 0), e.fade(2, 0)),
+            ([0; 2], [0; 2], [0, 60])
+        );
+        assert!(e.fits(1000, &names) && e.share);
+        // The same frame is in two places. The piece on screen decides.
+        assert_eq!((e.place(500.), e.place_in(500., Some(1))), (500., 680.));
+        assert_eq!((e.place_in(700., Some(1)), e.begins(2)), (880., 780));
+        assert_eq!(
+            (e.holder_in(500, Some(1)), e.holder_in(500, None)),
+            (Some(1), Some(0))
+        );
+        for at in [0, 599, 600, 779, 780, 1079] {
+            let (piece, frame) = e.source(at);
+            assert_eq!(e.place_in(frame as f64, Some(piece)), at as f64);
+        }
+        // The export keeps both, and joins only what really goes on.
+        assert_eq!(e.cuts(), [[0, 600], [420, 900]]);
+        let spans: Vec<_> = e.parts(None).iter().map(|p| p.span).collect();
+        assert_eq!(spans, e.spans);
+        let keys: Vec<i64> = (0..10).map(|k| k * 120).collect();
+        assert_eq!(e.copied(&keys), [[0, 600], [360, 900]]);
+        // At the very end nothing follows, and at the start nothing came before.
+        let mut e = edit(&[[0, 900]]);
+        assert_eq!((e.again(895, 120), e.spans.len()), (Some(1), 2));
+        assert_eq!(e.spans[1], [720, 900]);
+        let mut e = edit(&[[0, 900]]);
+        assert_eq!((e.again(10, 120), e.spans.len()), (None, 1));
+        assert!(e.double(0));
+        assert_eq!(
+            (e.spans.as_slice(), e.cuts().len()),
+            (&[[0, 900]; 2][..], 2)
+        );
     }
     #[test]
     fn a_ramp_is_slow_only_at_the_moment() {
@@ -1365,7 +1476,7 @@ mod tests {
         let names = ["Game".to_owned()];
         let e = Edit::new(500, &names);
         assert!(e.fits(500, &names) && !e.fits(499, &names) && !e.fits(500, &[]));
-        for spans in [vec![], vec![[5, 5]], vec![[0, 50], [40, 60]]] {
+        for spans in [vec![], vec![[5, 5]], vec![[-1, 50]], vec![[40, 501]]] {
             let mut e = e.clone();
             e.set_spans(spans);
             assert!(!e.fits(500, &names));

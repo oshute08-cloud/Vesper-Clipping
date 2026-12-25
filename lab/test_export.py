@@ -450,6 +450,21 @@ class Export(unittest.TestCase):
             want = max(.02, 1-math.exp(-14*min(t, .45))*math.cos(20*min(t, .45)))
             self.assertAlmostEqual(tall(frames[1], k)/whole, want, delta=.09, msg=k)
 
+    def test_a_moment_plays_twice(self):
+        for copy in False, True:
+            # The second one starts inside the first, and the third where the second began.
+            self.check([[0, 240], [120, 240], [120, 360]], copy)
+        parts = [dict(span=[0, 240], fades=[[0, 0]]*3), dict(span=[120, 240], fades=[[0, 0]]*3, shot=dict(speed=50, enter='White')),
+                 dict(span=[240, 300], fades=[[0, 0]]*3)]
+        out = export(self.order([[0, 240], [120, 300]], parts=parts) | dict(look={}))
+        shown = numbers(out)
+        self.assertEqual(len(shown), 120+120+30)
+        # The flash hides a few frames of the second showing.
+        want = [2*n for n in range(120)]+[120+n for n in range(120)]+[240+2*n for n in range(30)]
+        clear = [n for n in range(270) if not 115 <= n < 145]
+        self.assertTrue(all(abs(shown[n]-want[n]) <= 1 for n in clear), [(n, shown[n], want[n]) for n in clear if abs(shown[n]-want[n]) > 1][:8])
+        out.unlink()
+
     def test_inputs_follow_cuts_and_speeds(self):
         # W is held for source frames 60 to 89, and from 300 on. Then a controller.
         w, a = 1 << 8, 1 << 12

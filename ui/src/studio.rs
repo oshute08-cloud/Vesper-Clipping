@@ -322,6 +322,8 @@ pub struct Studio {
     slides: Vec<(i64, f32)>,
     /// The piece being played.
     on: Option<usize>,
+    /// The piece under the playhead, for a moment that is there twice.
+    here: Option<usize>,
     /// The piece that playback jumped to with a picture kept for its blend.
     blending: Option<usize>,
     /// The piece whose first frame stands still, and until when.
@@ -896,7 +898,9 @@ impl Studio {
         }
         match &mut self.sound {
             Some(sound) if !sound.failed() => {
-                sound.plan(&p.edit, p.clip.fps, p.edit.gains(&p.weights.0, self.heard));
+                let current = self.here.filter(|i| *i < p.edit.spans.len());
+                let gains = p.edit.gains(&p.weights.0, self.heard);
+                sound.plan(&p.edit, p.clip.fps, gains, current.unwrap_or(0));
                 let fitted = fitted(&p.edit, &self.tunes, p.clip.fps);
                 let songs = fitted.iter().filter(|_| song && self.heard == 0);
                 let tapes: Vec<_> = songs
@@ -1037,7 +1041,7 @@ impl Studio {
             return;
         };
         to.push(std::mem::replace(&mut p.edit, edit));
-        let at = p.edit.place(source);
+        let at = p.edit.place_in(source, self.here);
         self.save();
         self.go(at as i64);
     }
@@ -1047,11 +1051,13 @@ impl Studio {
             return 0.;
         };
         let last = (p.edit.len() - 1) as f64;
-        p.edit.place(movie.head()).clamp(0., last)
+        (p.edit.place_in(movie.head(), self.here)).clamp(0., last)
     }
     fn go(&mut self, at: i64) {
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
-            movie.show_frame(p.edit.source(at).1);
+            let (piece, frame) = p.edit.source(at);
+            movie.show_frame(frame);
+            self.here = Some(piece);
         }
         self.on = None;
         self.blending = None;
@@ -1077,7 +1083,7 @@ impl Studio {
             let still = Duration::from_secs_f64(p.edit.still(piece));
             self.frozen = Some((piece, Instant::now() + still));
             self.blending = None;
-            self.on = Some(piece);
+            (self.on, self.here) = (Some(piece), Some(piece));
         }
     }
     fn toggle(&mut self) {
@@ -1103,7 +1109,9 @@ impl Studio {
             } else {
                 // Start again from the end, and never inside a removed part.
                 let at = if at >= p.edit.len() - 1 { 0 } else { at };
-                movie.play_from(p.edit.source(at).1);
+                let (piece, frame) = p.edit.source(at);
+                self.here = Some(piece);
+                movie.play_from(frame);
             }
         }
     }
@@ -1154,7 +1162,7 @@ impl Studio {
         {
             let head = movie.head() as i64;
             let spans = &p.edit.spans;
-            let here = p.edit.holder(head);
+            let here = p.edit.holder_in(head, self.on.or(self.here));
             // Playing on from the end of a piece leads to the next one on the
             // timeline, whatever the recording shows there.
             let second = i64::from(p.clip.fps);
@@ -1166,7 +1174,7 @@ impl Studio {
             let next = match (over, here) {
                 (Some(i), _) => Some(i + 1),
                 (None, Some(i)) => {
-                    self.on = Some(i);
+                    (self.on, self.here) = (Some(i), Some(i));
                     return;
                 }
                 (None, None) => (0..spans.len())
@@ -1174,11 +1182,13 @@ impl Studio {
                     .min_by_key(|&i| spans[i][0]),
             };
             if let Some(next) = next.filter(|&i| i < spans.len()) {
-                if here != Some(next) && p.edit.still(next) > 0. {
+                // The next piece can begin earlier and still hold this frame.
+                let flows = here == Some(next) && (over.is_none() || p.edit.joins(next));
+                if !flows && p.edit.still(next) > 0. {
                     self.freeze(next);
                     return;
                 }
-                if here != Some(next) {
+                if !flows {
                     let first = spans[next][0];
                     let ready = |m: &player::Player| m.resting() == Some(first);
                     if let Some(spare) = self.spare.as_mut().filter(|m| ready(m)) {
@@ -1192,11 +1202,12 @@ impl Studio {
                         movie.show_frame(first);
                     }
                 }
-                self.on = Some(next);
+                (self.on, self.here) = (Some(next), Some(next));
             } else {
                 movie.pause();
-                movie.show_frame(p.edit.source(p.edit.len() - 1).1);
-                self.on = None;
+                let (piece, frame) = p.edit.source(p.edit.len() - 1);
+                movie.show_frame(frame);
+                (self.on, self.here) = (None, Some(piece));
             }
         }
     }
@@ -1252,7 +1263,7 @@ impl Studio {
         });
         self.finish();
         if let (Some(p), Some(head)) = (&self.project, head) {
-            let at = p.edit.place(head) as i64;
+            let at = p.edit.place_in(head, Some(to)) as i64;
             self.go(at);
         }
     }
@@ -1447,6 +1458,10 @@ impl Studio {
                         e.look = Default::default();
                         e.shot_mut(1).enter = Enter::Blend;
                     }
+                    if std::env::var_os("VESPER_REVIEW_AGAIN").is_some() {
+                        e.look = Default::default();
+                        e.again(100, 120);
+                    }
                     if std::env::var_os("VESPER_REVIEW_HOLD").is_some() {
                         e.share = true;
                         e.look = Default::default();
@@ -1588,7 +1603,7 @@ impl Studio {
             // Drag the picture inside its new frame to choose what is kept.
             let window = look.as_ref().map(|l| l.window());
             let near = self.project.as_ref().is_some_and(|p| {
-                let at = p.edit.place(movie.head()).max(0.);
+                let at = p.edit.place_in(movie.head(), self.here).max(0.);
                 p.edit.share && p.edit.shot(p.edit.source(at as i64).0).zoom > 100
             });
             let loose = near || window.is_some_and(|w| w[2] < 0.999 || w[3] < 0.999);
@@ -1615,14 +1630,14 @@ impl Studio {
                 let mut close = false;
                 if let Some(p) = self.project.as_ref().filter(|p| p.edit.share) {
                     let last = (p.edit.len() - 1) as f64;
-                    let at = p.edit.place(movie.head()).clamp(0., last);
+                    let at = p.edit.place_in(movie.head(), self.here).clamp(0., last);
                     let pace = p.edit.pace(p.clip.fps).waiting(late);
                     part = p.edit.framing(at, &pace, ratio, plan.whole);
                     close = p.edit.shot(p.edit.source(at as i64).0).zoom > 100;
                 }
                 movie.veil = match &self.project {
                     Some(p) if self.blending.is_some() && p.edit.share => {
-                        let at = p.edit.place(movie.head());
+                        let at = p.edit.place_in(movie.head(), self.here);
                         if self.blending == Some(p.edit.source(at as i64).0) {
                             p.edit.blend(at, &p.edit.pace(p.clip.fps))
                         } else {
@@ -2046,6 +2061,15 @@ impl Studio {
         if press(plain, Key::S) {
             self.split(at);
         }
+        if press(plain, Key::R) {
+            self.replay();
+        }
+        if press(Modifiers::CTRL, Key::D) {
+            self.change(|e| {
+                let piece = e.source(at).0;
+                e.double(piece);
+            });
+        }
         if press(plain, Key::Delete) {
             let taken = self.page == Page::Layers && self.discard();
             if !taken {
@@ -2177,6 +2201,23 @@ impl Studio {
             let piece = e.source(at).0;
             e.remove(piece);
         });
+    }
+    /// Show what just happened once more in slow motion.
+    fn replay(&mut self) {
+        let at = self.position() as i64;
+        let Some(fps) = self.project.as_ref().map(|p| p.clip.fps) else {
+            return;
+        };
+        let mut found = None;
+        self.change(|e| found = e.again(at, fps));
+        self.note = match (found, &self.project) {
+            (Some(piece), Some(p)) => {
+                let first = p.edit.begins(piece);
+                self.go(first);
+                "Plays again in slow motion. Then the video goes on".into()
+            }
+            _ => "Put the playhead right after the moment to replay".into(),
+        };
     }
     fn trim_start(&mut self, at: i64) {
         self.change(|e| e.start_at(at));
@@ -3473,7 +3514,12 @@ impl Studio {
         let piece = self.piece();
         let shot = *self.project.as_ref().unwrap().edit.shot(piece);
         let speeds = [("25%", 25), ("50%", 50), ("100%", 100), ("200%", 200)];
-        if button(ui, rect(x + w - 218., 254., 106., 34.), "Velocity", false) {
+        let own = |i: usize| rect(x + w - 262. + i as f32 * 88., 254., 86., 34.);
+        if button(ui, own(0), "Replay", false) {
+            self.replay();
+            return;
+        }
+        if button(ui, own(1), "Velocity", false) {
             let at = self.position() as i64;
             let fps = self.project.as_ref().unwrap().clip.fps;
             let mut found = None;
@@ -3487,10 +3533,9 @@ impl Studio {
         // Another press holds it longer, and the last one lets go.
         let label = match shot.hold {
             0 => "Freeze".to_owned(),
-            _ => format!("Held {:.1} s", shot.still()),
+            _ => format!("{:.1} s", shot.still()),
         };
-        let r = rect(x + w - 104., 254., 104., 34.);
-        if button(ui, r, label, shot.hold > 0) {
+        if button(ui, own(2), label, shot.hold > 0) {
             let at = self.position() as i64;
             self.change(|e| {
                 e.share = true;
@@ -3512,7 +3557,7 @@ impl Studio {
             });
             return;
         }
-        if let Some(speed) = Self::choices(ui, (x, 254., w - 224.), Some(shot.speed), &speeds) {
+        if let Some(speed) = Self::choices(ui, (x, 254., w - 268.), Some(shot.speed), &speeds) {
             self.change(|e| {
                 e.share = true;
                 e.shot_mut(piece).speed = speed;
