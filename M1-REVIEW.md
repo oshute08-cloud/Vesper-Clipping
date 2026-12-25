@@ -126,7 +126,7 @@ All 13 minute runs contained 60 IDRs and each emitted picture decoded to a disti
 
 ## Process footprint
 
-The final two runs use the added teardown checks and DXGI counters in `2c5b87c`. Each snapshot is for wgc.exe alone. Measurements exclude the source, UI, desktop compositor and subsequent FFmpeg analysis.
+The final two runs use the added teardown checks and DXGI counters in `d4f2e4d`. Each snapshot is for wgc.exe alone. Measurements exclude the source, UI, desktop compositor and subsequent FFmpeg analysis.
 
 | Run | Phase | Handles | Private MiB | Local GPU MiB |
 |---|---|---:|---:|---:|

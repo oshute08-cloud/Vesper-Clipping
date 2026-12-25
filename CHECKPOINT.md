@@ -4,7 +4,7 @@
 
 ## Resume the review
 
-Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`. The synced base was `fb446a0`. Keep the separate Documents copy, build kit and downloads intact. Visual Studio Community installed Desktop C++ and the SDK and returned 3010. The requested restart is complete. GitHub Desktop authentication is separate from command-line authentication.
+Use the GitHub Desktop checkout under `C:\Vesper Project\Vesper\Vesper-Clipping`. The synced base was `2ea74b4`. Keep the separate Documents copy, build kit and downloads intact. Visual Studio Community installed Desktop C++ and the SDK and returned 3010. The requested restart is complete. GitHub Desktop authentication is separate from command-line authentication.
 
 ```powershell
 .\vesper.ps1 doctor
@@ -76,7 +76,7 @@ All four paced files had zero corrupt, backward or unrecognized IDs. The cleaner
 
 ## After the restart · 22 December 2026
 
-The Windows reboot is complete. Both SDK executables compiled. The release build, Clippy with warnings denied, six Rust tests, eight local Python checks, six kit tests and the 720-frame fixture passed. See `runs/post-restart.log`. GitHub main was still `fb446a0` at the start of this pass. Keep the standalone experiments separate from the demo.
+The Windows reboot is complete. Both SDK executables compiled. The release build, Clippy with warnings denied, six Rust tests, eight local Python checks, six kit tests and the 720-frame fixture passed. See `runs/post-restart.log`. GitHub main was still `2ea74b4` at the start of this pass. Keep the standalone experiments separate from the demo.
 
 ### Motion comparison
 
@@ -170,7 +170,7 @@ The simultaneous run submitted all 3,600 conversions. The p99 selection age was 
 
 ## M1 native encoder follow-up
 
-See [M1 review](M1-REVIEW.md) for the review steps, four-display check, 24 new screenshots and native encoder results. UI commit `59848fd` includes the accessibility coordinate fix. Lab commit `2c5b87c` includes the selected-window WGC → D3D11 → NVENC path and its trace auditor. The P1 six-slot video processor candidate delivered 7,200 unique frames in each of four synthetic minutes at 1080p120. P3 and P5 had consecutive misses in some runs. Inspect `runs/m1-native.csv` for successful and failed cadence trials.
+See [M1 review](M1-REVIEW.md) for the review steps, four-display check, 24 new screenshots and native encoder results. UI commit `0e649f9` includes the accessibility coordinate fix. Lab commit `d4f2e4d` includes the selected-window WGC → D3D11 → NVENC path and its trace auditor. The P1 six-slot video processor candidate delivered 7,200 unique frames in each of four synthetic minutes at 1080p120. P3 and P5 had consecutive misses in some runs. Inspect `runs/m1-native.csv` for successful and failed cadence trials.
 
 ## Earlier checklist before M2 · 22 December
 

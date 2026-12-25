@@ -4,7 +4,7 @@
 
 Local SHA-256 build identifiers for the review executable and final probe are `BBBD53ABB764ABD8A77708DF98F1BF14007C0A135267B817DC1B4ECA63802B2F` and `37873246BECF647C7ECB7B1B2884F530D61100C6CF7C22C6C1BE09F2668BE75F` respectively.
 
-**Owner review.** The owner approved the graphite shell at `8100aa3` and requested rounded window corners as a final detail. Keep the integrated title area, white V, blank media slots, shared controls and Auto or 50–100% scale. The new Windows build requests rounded corners in a normal window and square edges in maximised and F11 views. Compositor policy can override the request.
+**Owner review.** The owner approved the graphite shell at `7944564` and requested rounded window corners as a final detail. Keep the integrated title area, white V, blank media slots, shared controls and Auto or 50–100% scale. The new Windows build requests rounded corners in a normal window and square edges in maximised and F11 views. Compositor policy can override the request.
 
 **Scope.** The build kit separates the M1 UI walkthrough and independent moving-counter probe from the M2 replay implementation and the M3 matched gameplay and audio tests. The demo has no live recording backend. The only Siege data collected here is presentation timing. No game pictures, screen content, keyboard or mouse events, microphone, chat or playback audio were captured.
 
