@@ -365,7 +365,7 @@ impl Scene {
             );
         }
     }
-    /// The applied scene as lab/live_stream.py reads it.
+    /// The applied scene as work/stream.rs reads it.
     fn program(&self) -> serde_json::Value {
         let slot = &self.saved.slots[self.saved.index];
         serde_json::json!({

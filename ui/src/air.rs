@@ -1,4 +1,4 @@
-//! Going live. The capture supervisor sends the stream (lab/live_stream.py),
+//! Going live. The capture supervisor sends the stream (work/stream.rs),
 //! so it goes on while this window is closed to the tray. This side writes one
 //! request file and reads one state file. Neither ever holds the stream key.
 use super::*;
