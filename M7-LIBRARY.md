@@ -6,6 +6,10 @@ Off until you turn it on in Settings. While no capture runs, Vesper reads text o
 
 Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. The rules were written from a small number of clips, so expect misses. Accuracy on a large set has not been measured.
 
+## Playback volume
+
+The slider beside the mute button, or the up and down arrow keys, set how loud the Library plays. It stays for the next clip. Clips, Studio and exports keep their own levels.
+
 ## Input overlay
 
 A clip that was recorded with **Settings → Extras → Input overlay** has an **Inputs** button in the player's bar. It shows or hides the keys and buttons that were pressed. `I` does the same, also in fullscreen. The choice stays for the next clip. The overlay lies where Studio has it for this clip, or where it was put last. Only Studio can move it, and the file itself stays clean.

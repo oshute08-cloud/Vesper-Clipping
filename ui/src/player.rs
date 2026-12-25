@@ -199,6 +199,10 @@ pub struct Player {
     pub veil: f32,
     flight: motion::Flight,
     pub path: PathBuf,
+    /// How loud the Library plays, from zero to one, and what the engine was
+    /// told. Only for listening: no clip or export changes.
+    volume: f32,
+    told: Option<f32>,
     /// What was pressed, once looked for. Studio has its own.
     inputs: Option<Option<overlay::View>>,
     position: f64,
@@ -327,6 +331,8 @@ impl Player {
             selected: 0,
             path,
             inputs: None,
+            volume: Self::usual_volume(),
+            told: None,
             flight: motion::Flight::default(),
             position: 0.,
             read: Instant::now(),
@@ -841,6 +847,7 @@ impl Player {
         if pressed.clicked() {
             self.speeds = false;
         }
+        self.sound_out();
         let video = self.stage(ui, area);
         let seconds = self.shown as f64 / self.fps.max(1.);
         let inputs = (self.inputs).get_or_insert_with(|| overlay::View::find(&self.path));
@@ -884,6 +891,36 @@ impl Player {
     pub fn visit(&mut self, at: f64) {
         self.seek((at - 2.).max(0.));
     }
+    fn volume_file() -> PathBuf {
+        library::settings().join("player-volume.json")
+    }
+    fn usual_volume() -> f32 {
+        let saved = library::read(&Self::volume_file()).unwrap_or(1_f32);
+        if (0.0..=1.).contains(&saved) {
+            saved
+        } else {
+            1.
+        }
+    }
+    /// The next clip starts as loud. A louder one is never muted.
+    fn set_volume(&mut self, volume: f32, keep: bool) {
+        self.volume = volume.clamp(0., 1.);
+        if self.muted && self.volume > 0. && self.command(3, 0.) {
+            self.muted = false;
+        }
+        if keep && !cfg!(test) {
+            let _ = library::store(&Self::volume_file(), &self.volume);
+        }
+    }
+    /// Tell the engine, also after it was opened again.
+    fn sound_out(&mut self) {
+        if self.state > 0 && self.told != Some(self.volume) {
+            // Ears hear steps like this as even.
+            if self.command(9, f64::from(self.volume).powi(2)) {
+                self.told = Some(self.volume);
+            }
+        }
+    }
     fn keys(&mut self, ui: &mut Ui, blocked: bool) {
         if blocked || ui.ctx().wants_keyboard_input() {
             return;
@@ -898,6 +935,11 @@ impl Player {
         }
         if press(Key::ArrowRight) {
             self.seek(now + 5.);
+        }
+        for (key, by) in [(Key::ArrowUp, 0.05), (Key::ArrowDown, -0.05)] {
+            if press(key) {
+                self.set_volume(self.volume + by, true);
+            }
         }
         if press(Key::Comma) {
             self.step(-1);
@@ -973,15 +1015,27 @@ impl Player {
         if let Some(Some(inputs)) = &mut self.inputs
             && button(
                 ui,
-                rect(bar.right() - 224., y - 19., 96., 38.),
+                rect(bar.right() - 328., y - 19., 96., 38.),
                 "Inputs",
                 inputs.on,
             )
         {
             inputs.toggle();
         }
+        let mut volume = if self.muted { 0. } else { self.volume };
+        ui.spacing_mut().slider_width = 92.;
+        let slider = Slider::new(&mut volume, 0.0..=1.).show_value(false);
+        let hit = ui
+            .put(rect(bar.right() - 216., y - 14., 100., 28.), slider)
+            .on_hover_text(format!("Volume {:.0}%", self.volume * 100.));
+        if hit.changed() {
+            self.set_volume(volume, false);
+        }
+        if hit.drag_stopped() || hit.clicked() {
+            self.set_volume(self.volume, true);
+        }
         let label = if self.muted { "Unmute" } else { "Mute" };
-        let muted = self.muted;
+        let muted = self.muted || self.volume == 0.;
         if icon_button(ui, at(bar.right() - 92.), label, false, |p, c, ink| {
             icons::speaker(p, c, muted, ink)
         }) && self.command(3, f64::from(!self.muted))
@@ -1463,6 +1517,14 @@ mod tests {
         let mut movie = parked.wake().expect("reopen");
         wait(&mut movie, |m| m.resting() == Some(321));
         assert!(movie.muted && movie.rate == 3);
+        // The volume is told once, survives a new engine and ends a mute.
+        movie.set_volume(0.5, true);
+        movie.sound_out();
+        assert!(!movie.muted && movie.told == Some(0.5));
+        movie.set_volume(7., true);
+        assert_eq!((movie.volume, movie.told), (1., Some(0.5)));
+        assert!(movie.command(3, 1.));
+        movie.muted = true;
         movie.set_rate(2);
         let ctx = Context::default();
         let mut app = App::new(&ctx);

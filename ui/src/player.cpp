@@ -452,6 +452,7 @@ int vesper_control(Player* p, int action, double value) {
             }
             return selected;
         }
+        case 9: return SUCCEEDED(engine->SetVolume(std::clamp(value,0.,1.)));
         default: return 0;
     }
 }
