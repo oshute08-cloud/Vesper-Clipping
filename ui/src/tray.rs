@@ -329,7 +329,7 @@ impl Menu {
         )?;
         menu.separator()?;
         if state.recorder.active {
-            menu.add(SAVE, "&Save window replay", state.recorder.buffering())?;
+            menu.add(SAVE, "&Save replay", state.recorder.buffering())?;
             if state.recorder.recording {
                 menu.add(
                     PAUSE_FILE,
@@ -367,7 +367,7 @@ impl Menu {
                     true,
                 )?;
             }
-            menu.add(STOP, "S&top window capture", true)?;
+            menu.add(STOP, "S&top capture", true)?;
         }
         if state.recording && !state.recorder.active {
             menu.add(STOP, "S&top demo recording", true)?;

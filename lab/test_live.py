@@ -137,6 +137,29 @@ class LiveTests(unittest.TestCase):
             receiver.communicate()
             self.assertLess(time.monotonic()-began, 8)
 
+    def test_the_sound_of_the_pc_never_reaches_a_stream(self):
+        import ctypes as ct
+        from sound import RATE, Track
+        track = Track('Game')
+        loud = b'\x00\x10'*960
+        now, freq = ct.c_int64(), ct.c_int64()
+        ct.windll.kernel32.QueryPerformanceFrequency(ct.byref(freq))
+
+        def clock():
+            ct.windll.kernel32.QueryPerformanceCounter(ct.byref(now))
+            return now.value*RATE//freq.value
+        track.take('pc', True)
+        at = clock()
+        track.append(at*10000000//RATE, 0, 0, loud, 4096)
+        self.assertFalse(any(track.recent(at, 480)))
+        self.assertTrue(any(track.cut(at, 480)[0]))
+        track.take('game', False)
+        # What was heard before the game stays private.
+        self.assertFalse(any(track.recent(at, 480)))
+        at = clock()+RATE//10
+        track.append(at*10000000//RATE, 0, 0, loud, 4096)
+        self.assertTrue(any(track.recent(at, 480)))
+
     def test_a_long_stream_survives_many_refusals(self):
         """Each drop is followed by refusals until the old connection ends."""
         events, plan = [], ([None]+[Refused()]*6)*3

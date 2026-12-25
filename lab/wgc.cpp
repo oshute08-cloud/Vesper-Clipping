@@ -74,6 +74,10 @@ static void verify(HWND window, DWORD pid, bool selected, bool anywhere=false) {
         throw std::runtime_error("Counter window identity lost");
 }
 
+// Sent by the bridge after the letter G.
+struct Adoption { uint64_t window, born; uint32_t pid, relaxed; };
+static_assert(sizeof(Adoption)==24);
+
 int wmain(int argc, wchar_t** argv) try {
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
@@ -110,20 +114,27 @@ int wmain(int argc, wchar_t** argv) try {
     wchar_t follow[2]{};
     const bool switching=continuous && GetEnvironmentVariableW(L"VESPER_AUTO_SWITCH",follow,2)==1 &&
                          follow[0]==L'1';
-    verify(window, pid, selected, switching);
+    // A switching session may start on the desktop, before any game is open.
+    const bool gameless=switching && !window && !pid;
+    if (!gameless) verify(window, pid, selected, switching);
     winrt::handle owner;
     if (continuous) {
         owner.attach(OpenProcess(SYNCHRONIZE,FALSE,wcstoul(argv[14],nullptr,10)));
         if (!owner || WaitForSingleObject(owner.get(),0)!=WAIT_TIMEOUT)
             throw std::runtime_error("Recorder owner unavailable");
     }
-    winrt::handle source{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    // Stands in for the game's process while there is none. Never signalled.
+    const winrt::handle nothing{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    if (!nothing) winrt::throw_last_error();
+    winrt::handle source;
+    if (!gameless) source.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     wchar_t exe[MAX_PATH]{}, self[MAX_PATH]{};
     DWORD len = MAX_PATH;
-    if (!source || !QueryFullProcessImageNameW(source.get(), 0, exe, &len) ||
-        !GetModuleFileNameW(nullptr, self, MAX_PATH))
+    if (!gameless && (!source || !QueryFullProcessImageNameW(source.get(), 0, exe, &len) ||
+        !GetModuleFileNameW(nullptr, self, MAX_PATH)))
         throw std::runtime_error("Source identity unavailable");
-    if (selected) {
+    if (gameless) {
+    } else if (selected) {
         FILETIME born{}, exitTime{}, kernel{}, user{};
         if (!GetProcessTimes(source.get(), &born, &exitTime, &kernel, &user) ||
             ((uint64_t(born.dwHighDateTime)<<32) | born.dwLowDateTime) != _wcstoui64(argv[13],nullptr,10))
@@ -285,7 +296,7 @@ int wmain(int argc, wchar_t** argv) try {
     const size_t capacity = continuous ? 0 : (seconds + 2) * 1000;
     size_t seen = 0;
     samples.reserve(capacity);
-    verify(window, pid, selected, switching);
+    if (!gameless) verify(window, pid, selected, switching);
     std::unique_ptr<replay::SaveKeys> keys;
     if (rolling && (wcscmp(argv[12],L"f8")==0 || wcscmp(argv[12],L"test-f8")==0))
         keys = std::make_unique<replay::SaveKeys>(wcscmp(argv[12],L"test-f8")==0,continuous);
@@ -297,7 +308,7 @@ int wmain(int argc, wchar_t** argv) try {
     const bool usesTimer = paced && !arrivals;
     if (paced) picker = std::make_unique<DeadlinePicker>(start+f, f, seconds, usesTimer,selected,hz,switching);
     if (sources) sources->start(*picker);
-    HANDLE events[]{source.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
+    HANDLE events[]{source ? source.get() : nothing.get(), usesTimer ? picker->event() : signal->event.get(), signal->event.get(),
                     encoder ? encoder->event() : nullptr,owner.get(),stopRequest.get(),saveRequest.get()};
     const DWORD eventCount = continuous ? 7 : 4;
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
@@ -305,13 +316,38 @@ int wmain(int argc, wchar_t** argv) try {
     bool stopping = false;
     Tick nextControlCheck = start;
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
+    const auto leave = [&] {
+        sources->leave();
+        events[0]=nothing.get();
+        source.close();
+        fprintf(stderr,"GAME_LEFT\n");
+    };
+    // The bridge names a game that came into focus. Check it is still the same.
+    const auto adopt = [&](const Adoption& game) {
+        const auto next=reinterpret_cast<HWND>(static_cast<uintptr_t>(game.window));
+        winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,game.pid)};
+        FILETIME born{}, exitTime{}, kernel{}, user{};
+        DWORD holder{};
+        if (!process || !GetWindowThreadProcessId(next,&holder) || holder!=game.pid ||
+            !GetProcessTimes(process.get(),&born,&exitTime,&kernel,&user) ||
+            ((uint64_t(born.dwHighDateTime)<<32) | born.dwLowDateTime) != game.born) {
+            fprintf(stderr,"GAME_REFUSED\n");
+            return;
+        }
+        events[0]=process.get();
+        source=std::move(process);
+        device->SetGPUThreadPriority(game.relaxed ? -1 : 0);
+        sources->adopt(next,game.pid,game.relaxed!=0);
+        fprintf(stderr,"GAME_ADOPTED %lu\n",game.pid);
+    };
     while (now() < end && (!picker || !picker->done())) {
         if (continuous) sink->reportRecording();
-        if (sources && !stopping && !sources->poll(now())) { stopping=true; keys->release(); }
+        if (sources && !stopping && !sources->poll(now())) leave();
         const DWORD result = keys
             ? MsgWaitForMultipleObjectsEx(eventCount,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);
         if (keys) {
+            if (sources && result==WAIT_OBJECT_0) { leave(); continue; }
             if (continuous && (result==WAIT_OBJECT_0+4 || result==WAIT_OBJECT_0)) break;
             if (continuous && result==WAIT_OBJECT_0+5) { stopping=true; keys->release(); }
             if (continuous && result==WAIT_OBJECT_0+6 && !stopping)
@@ -326,6 +362,14 @@ int wmain(int argc, wchar_t** argv) try {
                     char command{};
                     DWORD got{};
                     if (!ReadFile(control,&command,1,&got,nullptr) || !got) break;
+                    if (command == 'G') {
+                        Adoption game{};
+                        DWORD have=0;
+                        while (have<sizeof(game) && ReadFile(control,reinterpret_cast<BYTE*>(&game)+have,
+                                                             DWORD(sizeof(game))-have,&got,nullptr) && got) have+=got;
+                        if (have!=sizeof(game)) break;
+                        if (sources && !stopping) adopt(game);
+                    }
                     if (command == 'Q') { stopping=true; keys->release(); }
                     if (command == 'S' && !PostThreadMessageW(GetCurrentThreadId(),WM_HOTKEY,0x5653,MAKELPARAM(0,VK_F8)))
                         winrt::throw_last_error();

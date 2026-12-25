@@ -1,5 +1,5 @@
-"""Desktop replay bridge. One explicit window. Its monitor is used only with
-VESPER_AUTO_SWITCH, while that window is not in focus."""
+"""Desktop replay bridge. One explicit window, or with VESPER_AUTO_SWITCH the
+desktop and whichever game is in focus. A window of 0 starts on the desktop."""
 import argparse
 import csv
 import ctypes as ct
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess as sp
 import threading
 import time
@@ -64,7 +65,7 @@ def wait_for_window(folder, owner, hwnd, pid, delay, hidden=False):
                 return False
             current = ct.c_ulong()
             user.GetWindowThreadProcessId(window, ct.byref(current))
-            if current.value != pid:
+            if pid and current.value != pid:
                 raise RuntimeError('Selected window closed')
             visible, minimized = user.IsWindowVisible(window), user.IsIconic(window)
             if time.monotonic() >= until and (hidden or visible and not minimized):
@@ -86,8 +87,10 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
         pin_microphone(BIN / 'audio.exe')
     interruption = None
     switching = bool(owner) and os.environ.get('VESPER_AUTO_SWITCH') == '1'
-    view = window = ''
+    view = window = game = ''
     attempts = consecutive = 0
+    relaxed = int(os.environ.get('VESPER_GAME_FIRST') == '1')
+    tuning = threading.Lock()
     status = StatusFile(folder)
     lock = threading.Lock()
     latest = ''
@@ -100,7 +103,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     replay = 'replay-off' if owner and os.environ.get('VESPER_START') == 'record' else 'replay-on'
 
     def event(message):
-        nonlocal latest, saved, reason, phase, recording, replay, view, window, mic, extra_keys
+        nonlocal latest, saved, reason, phase, recording, replay, view, window, game, mic, extra_keys
         if extras:
             extras.hear(message)
         with lock:
@@ -136,6 +139,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 view = message
             if message.startswith('window '):
                 window = message
+            if message.startswith('game '):
+                game, window = message, ''
             if message in ('mic-muted', 'mic-on'):
                 mic = message
             if message.startswith('extra-keys '):
@@ -144,7 +149,7 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n{view}\n{window}\n{mic}\n{extra_keys}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n{view}\n{game}\n{window}\n{mic}\n{extra_keys}\n'
             status.flush(state)
 
     # Shortcuts stay registered while the capture worker reconnects.
@@ -152,8 +157,58 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     # A stream survives reconnections of the capture worker too.
     air = Air(folder) if owner else None
 
+    # The game being followed. It changes only once the worker has accepted it.
+    pipe = threading.Lock()
+    offer = None
+
+    def target(new, name=''):
+        nonlocal hwnd, pid, born, relaxed
+        hwnd, pid, born, relaxed = new
+        command[1], command[2], command[13] = map(str, new[:3])
+        extras.game = name
+        event(f'game {hwnd} {pid} {born}' if pid else 'game none')
+
+    def retune(child, current):
+        # Games can come and go faster than a sound source opens.
+        with tuning:
+            if current is audio and not done.is_set():
+                current.follow(BIN / 'audio.exe', pid, born, child.pid)
+
+    def watch(child, finished):
+        """Offer each game that comes into focus to the running worker."""
+        nonlocal offer
+        try:
+            helper = sp.Popen([os.environ['VESPER_APP'], '--watch-games', str(os.getpid())],
+                              stdout=sp.PIPE, stdin=sp.DEVNULL, creationflags=HIDDEN)
+        except OSError:
+            return
+
+        def end():
+            finished.wait()
+            helper.kill()
+        ender = threading.Thread(target=end, daemon=True)
+        ender.start()
+        with helper.stdout as lines:
+            for line in lines:
+                match = re.fullmatch(r'GAME ([1-9][0-9]*) ([1-9][0-9]*) ([1-9][0-9]*) ([01]) (.*)',
+                                     line.decode('utf-8', 'replace').strip())
+                if not match:
+                    continue
+                found = tuple(map(int, match.groups()[:4]))
+                # A new window of the same game is followed by the worker.
+                if found[1:3] == (pid, born):
+                    continue
+                offer = (found, ' '.join(match[5].split())[:80])
+                try:
+                    with pipe:
+                        child.stdin.write(b'G'+struct.pack('<QQII', found[0], found[2], found[1], found[3]))
+                        child.stdin.flush()
+                except (OSError, ValueError):
+                    break
+        helper.wait()
+
     def listen(child):
-        nonlocal interruption, hwnd
+        nonlocal interruption, hwnd, offer
         for line in child.stderr:
             msg = line.decode('ascii', 'replace').strip()
             if msg.startswith('PART_') or (msg.startswith('F8 #') and ' accepted ' in msg):
@@ -166,6 +221,19 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 hwnd = int(msg[7:])
                 command[1] = str(hwnd)
                 event(f'window {hwnd}')
+            elif re.fullmatch(r'GAME_ADOPTED [1-9][0-9]*', msg):
+                if offer and offer[0][1] == int(msg[13:]):
+                    target(*offer)
+                    offer = None
+                    threading.Thread(target=retune, args=(child, audio), daemon=True).start()
+            elif msg == 'GAME_LEFT':
+                target((0, 0, 0, 0))
+                threading.Thread(target=retune, args=(child, audio), daemon=True).start()
+            elif switching and msg in ('Window identity lost', 'Selected process changed',
+                                       'Source identity unavailable'):
+                # The game closed while the worker was starting.
+                interruption = 'hidden'
+                event('recovering')
             elif msg in ('SHOT', 'SHOT_FAILED'):
                 event(msg.lower().replace('_', '-'))
             elif msg == 'ARMED':
@@ -189,22 +257,21 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     def control(child):
         polls = 0
         previous = None
-        game_first = os.environ.get('VESPER_GAME_FIRST') == '1'
-        if game_first:
-            foreground = ct.windll.user32.GetForegroundWindow
-            foreground.restype = ct.c_void_p
+        foreground = ct.windll.user32.GetForegroundWindow
+        foreground.restype = ct.c_void_p
         # Desktop save and stop events wake the native worker directly.
         while not done.wait(.16 if owner else .04):
             try:
                 if (folder / 'stop').exists():
-                    child.stdin.write(b'Q')
-                    child.stdin.flush()
+                    with pipe:
+                        child.stdin.write(b'Q')
+                        child.stdin.flush()
                     return
                 if owner:
                     polls += 1
                     # Meter snapshots replace a file. While playing, publish at
                     # most once a second. Audio capture and control keep running.
-                    if audio.tracks and (not game_first or polls % 6 == 0 or foreground() != hwnd):
+                    if audio.tracks and (not relaxed or polls % 6 == 0 or foreground() != hwnd):
                         levels = audio.meters()
                         if levels != previous:
                             try:
@@ -236,10 +303,14 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
 
     def run_once():
         nonlocal preview_pid
+        # The worker reads this when it starts.
+        os.environ['VESPER_GAME_FIRST'] = str(relaxed)
         with sp.Popen(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
                       creationflags=HIDDEN) as child:
             preview_pid = child.pid
-            threads = [threading.Thread(target=target, args=(child,)) for target in (listen, control)]
+            threads = [threading.Thread(target=work, args=(child,)) for work in (listen, control)]
+            if switching and os.environ.get('VESPER_APP'):
+                threads.append(threading.Thread(target=watch, args=(child, done)))
             watchdog = threading.Timer(seconds+65, child.kill)
             if not owner:
                 watchdog.start()
@@ -306,11 +377,16 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 except OSError:
                     pass
                 event('recovering')
+                delay = .4*2**(consecutive-1)
                 try:
-                    resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1), switching)
+                    resume = wait_for_window(folder, owner, hwnd, pid, delay, switching)
                 except RuntimeError:
-                    event('source')
-                    raise
+                    if not switching:
+                        event('source')
+                        raise
+                    # The game has closed. Go on with the desktop.
+                    target((0, 0, 0, 0))
+                    resume = wait_for_window(folder, owner, 0, 0, delay, True)
                 if not resume or (folder/'stop').exists():
                     event('ended')
                     return
@@ -333,7 +409,9 @@ if __name__ == '__main__':
     parser.add_argument('born', type=int)
     parser.add_argument('--owner', type=int)
     args = parser.parse_args()
-    if not re.fullmatch(r'window-[0-9]+', args.session) or min(args.hwnd, args.pid, args.born) <= 0:
+    if not re.fullmatch(r'window-[0-9]+', args.session) or (
+            min(args.hwnd, args.pid, args.born) <= 0 and (args.hwnd or args.pid or args.born
+            or os.environ.get('VESPER_AUTO_SWITCH') != '1')):
         parser.error('Invalid selection')
     folder = ROOT / 'runs' / args.session
     try:

@@ -13,6 +13,7 @@ public:
 private:
     struct Source {
         const bool desktop;
+        const HWND window;
         HMONITOR monitor{};
         Size size{};
         std::shared_ptr<Conversion> gpu;
@@ -21,7 +22,7 @@ private:
         cap::GraphicsCaptureSession session{nullptr};
         cap::Direct3D11CaptureFramePool::FrameArrived_revoker arrived;
         bool stale = false;
-        explicit Source(bool screen) : desktop(screen) {}
+        Source(bool screen,HWND game) : desktop(screen), window(screen ? nullptr : game) {}
         Source(const Source&) = delete;
         ~Source() {
             // A lost display can make teardown fail. There is nothing to keep.
@@ -31,11 +32,12 @@ private:
         }
     };
     struct Cached { Size size{}; std::shared_ptr<Conversion> gpu; };
+    // Both are empty while no game is open. The desktop is shown then.
     HWND window;
-    const DWORD pid;
+    DWORD pid;
     const Tick frequency;
     const int interval, hz;
-    const bool gameFirst;
+    bool gameFirst;
     dx::Direct3D11::IDirect3DDevice device;
     std::shared_ptr<Signal> signal;
     Build build;
@@ -50,11 +52,12 @@ private:
 
     bool owned() const {
         DWORD owner{};
-        return GetWindowThreadProcessId(window,&owner) && owner==pid;
+        return pid && GetWindowThreadProcessId(window,&owner) && owner==pid;
     }
     // Games may replace their window when the display mode changes. The open
     // process handle in the caller prevents this PID from being reused.
     HWND replacement() const {
+        if (!pid) return nullptr;
         struct Search { DWORD pid; HWND best; LONG64 area; } search{pid,nullptr,320*180-1};
         EnumWindows([](HWND h,LPARAM data) -> BOOL {
             auto& s=*reinterpret_cast<Search*>(data);
@@ -85,10 +88,10 @@ private:
         if (const auto found=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)) monitor=found;
     }
     bool matches(const Source& s) const {
-        return !s.stale && s.desktop==target && (!s.desktop || s.monitor==monitor);
+        return !s.stale && s.desktop==target && (s.desktop ? s.monitor==monitor : s.window==window);
     }
     std::unique_ptr<Source> open(bool desktop) {
-        auto s=std::make_unique<Source>(desktop);
+        auto s=std::make_unique<Source>(desktop,window);
         auto interop=winrt::get_activation_factory<cap::GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         if (desktop) {
             s->monitor=monitor ? monitor : MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
@@ -197,6 +200,18 @@ public:
     std::shared_ptr<Conversion> first() const { return active->gpu; }
     Size size() const { return active->size; }
     bool desktop() const { return active->desktop; }
+    // Follow another game from now on. Its picture appears once it has focus.
+    void adopt(HWND game,DWORD process,bool relaxed) {
+        window=game; pid=process; gameFirst=relaxed;
+        lostAt=retryAt=nextCheck=0;
+        locate();
+    }
+    // The game has closed. Stay on the desktop until the next one.
+    void leave() {
+        window=nullptr; pid=0;
+        target=proposed=true;
+        lostAt=retryAt=nextCheck=0;
+    }
     // False after the game's last window has been closed for five seconds.
     bool poll(Tick t) {
         if (t<nextCheck) return true;
@@ -206,7 +221,8 @@ public:
             window=other;
             lostAt=0;
             fprintf(stderr,"WINDOW %llu\n",reinterpret_cast<unsigned long long>(window));
-        } else if (!lostAt) lostAt=t;
+        } else if (!pid) lostAt=0;
+        else if (!lostAt) lostAt=t;
         else if (t-lostAt>5*frequency) return false;
         locate();
         // Ignore focus flickers, such as a tooltip or notification.

@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 20] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 21] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -11,6 +11,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 20] = [
     ("Player-clear", true, None),
     ("Customise", false, Some(pos2(708., 538.))),
     ("Capture-picker", false, Some(pos2(708., 538.))),
+    ("Capture-desktop", false, None),
     ("Library", false, Some(pos2(330., 380.))),
     ("Settings", false, None),
     ("Live-stream", false, None),
@@ -173,6 +174,13 @@ impl App {
                 self.go(2);
                 self.recorder.open = true;
             }
+            self.draw(ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if shot.is_some_and(|s| s.0 == "Capture-desktop") {
+            self.recorder.open = false;
+            self.recorder.automation.follow = true;
             self.draw(ctx);
             ctx.request_repaint();
             return;

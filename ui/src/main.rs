@@ -595,6 +595,9 @@ impl App {
     fn name(&self) -> String {
         #[cfg(windows)]
         {
+            if self.recorder.on_desktop() {
+                return "Desktop".into();
+            }
             recorder::short(self.recorder.title(), 22)
         }
         #[cfg(not(windows))]
@@ -793,7 +796,11 @@ impl App {
                 } else if shelf.player.is_some() {
                     "Space  Play   ·   ← →  5 s   ·   , .  Frame   ·   [ ]  Speed   ·   F  Full"
                 } else {
-                    "Capture off    ·    Select a game to start replay"
+                    if self.recorder.ready() {
+                        "Capture off    ·    Start replay on Home or Capture"
+                    } else {
+                        "Capture off    ·    Select a game to start replay"
+                    }
                 },
                 17.,
                 MUTED,
@@ -929,7 +936,7 @@ impl App {
                             self.go(2);
                         }
                     }
-                } else if button(ui, primary, "Select game window", true) {
+                } else if button(ui, primary, "Select a game", true) {
                     self.source();
                 }
                 if button(
@@ -2741,6 +2748,19 @@ impl App {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--watch-games")) {
+        let number = |i| std::env::args().nth(i).and_then(|v| v.parse::<u32>().ok());
+        if let Some(parent) = number(2) {
+            let lighter = match std::env::var("VESPER_PRIORITY").as_deref() {
+                Ok("game") => Some(true),
+                Ok("standard") => Some(false),
+                _ => None,
+            };
+            detect::watch(parent, lighter);
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     let session = if std::env::var_os("VESPER_REVIEW_DIR").is_some() {
         None

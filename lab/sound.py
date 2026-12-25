@@ -33,6 +33,12 @@ class Track:
         self.reconnects = self.adjusted = self.ppm = 0
         self.peak = 0
         self.buffered = 0
+        # The process that fills this track. Another one takes over once
+        # it is connected, so changing the source leaves no real gap.
+        self.child = self.next = None
+        # Sound of the whole PC, while no game is open. Never streamed.
+        self.system = False
+        self.private = 0
 
     def quiet(self, size):
         # Reference one copy of silence per packet length. Clock correction
@@ -40,6 +46,17 @@ class Track:
         if len(self.silence) < 64:
             return self.silence.setdefault(size, bytes(size))
         return self.silence.get(size) or bytes(size)
+
+    def take(self, child, system):
+        with self.lock:
+            if system:
+                self.private = float('inf')
+            elif self.system:
+                count, rate = ct.c_int64(), ct.c_int64()
+                ct.windll.kernel32.QueryPerformanceCounter(ct.byref(count))
+                ct.windll.kernel32.QueryPerformanceFrequency(ct.byref(rate))
+                self.private = count.value*RATE//rate.value
+            self.child, self.system = child, system
 
     def append(self, stamp, position, flags, data, peak=None):
         # Audio timestamps use QPC in 100 ns units. Ignore packets the
@@ -72,14 +89,17 @@ class Track:
                 peak = max(max(samples), -min(samples))
             self.peak = max(self.peak, peak)
 
-    def read(self, child):
+    def read(self, child, system=False):
+        if self.child is None:
+            self.take(child, system)
         with child.stdout as source:
             version = source.read(4)
             if version not in (b'PCM1', b'PCM2', b'PCM3'):
                 return
             packet = struct.Struct({b'PCM1': '<QQII', b'PCM2': '<QQIIQ',
                                     b'PCM3': '<QQIIQQq'}[version])
-            self.opened = self.live = version != b'PCM3'
+            if self.child is child:
+                self.opened = self.live = version != b'PCM3'
             try:
                 while True:
                     header = source.read(packet.size)
@@ -88,6 +108,10 @@ class Track:
                     stamp, position, frames, flags, *peak = packet.unpack(header)
                     if version == b'PCM3':
                         if frames == 0:
+                            if peak[0] and self.next is child:
+                                self.take(child, system)
+                            if self.child is not child:
+                                continue
                             with self.lock:
                                 self.live = bool(peak[0])
                                 self.retrying = not self.live
@@ -96,10 +120,12 @@ class Track:
                                     self.reconnects += int(self.opened)
                                     self.opened = True
                             continue
-                        level, raw, self.ppm = peak
-                        if not self.live or not 0 < raw <= RATE or abs(raw-frames)>16:
+                        level, raw, ppm = peak
+                        if self.child is child:
+                            self.ppm = ppm
+                            self.adjusted += frames-raw
+                        if (self.child is child and not self.live) or not 0 < raw <= RATE or abs(raw-frames)>16:
                             break
-                        self.adjusted += frames-raw
                         # Native position counts input frames before correction.
                         position = 0
                         peak = [level]
@@ -110,6 +136,8 @@ class Track:
                     pcm = source.read(frames*4)
                     if len(pcm) != frames*4:
                         break
+                    if self.child is not child:
+                        break  # A newer source has taken over.
                     if self.muted and self.muted.is_set():
                         peak = [0]
                     # The mixer dithers a muted stream by one step (-90 dB).
@@ -117,12 +145,16 @@ class Track:
                         pcm = self.quiet(len(pcm))
                     self.append(stamp, position, flags, pcm, *peak)
             finally:
-                self.live = self.retrying = False
+                if self.child is child:
+                    self.live = self.retrying = False
 
     def recent(self, start, count):
-        """Like `cut` for the last moments, without looking at older packets."""
+        """For a stream. Like `cut` for the last moments, without looking at
+        older packets. Silent while the track holds the sound of the PC."""
         found = []
         with self.lock:
+            if start < self.private:
+                return bytearray(count*4)
             for stamp, _, data in reversed(self.packets):
                 if stamp+len(data)//4 <= start:
                     break
@@ -209,14 +241,36 @@ class Audio:
             self.tracks.append(track)
             if name == 'Mic' and not os.environ.get('VESPER_MIC_ID'):
                 continue
-            try:
-                child = sp.Popen([binary, name, str(pid), str(born), str(owner), str(os.getpid())],
-                                 creationflags=DETACHED, stdout=sp.PIPE, stdin=sp.DEVNULL)
-            except OSError:
-                continue
-            worker = threading.Thread(target=track.read, args=(child,), daemon=True)
-            self.workers.append((child, worker))
-            worker.start()
+            self.launch(track, binary, pid, born, owner)
+
+    def launch(self, track, binary, pid, born, owner):
+        try:
+            child = sp.Popen([binary, track.name, str(pid), str(born), str(owner), str(os.getpid())],
+                             creationflags=DETACHED, stdout=sp.PIPE, stdin=sp.DEVNULL)
+        except OSError:
+            return
+        track.next = child
+        worker = threading.Thread(target=track.read, args=(child, track.name == 'Game' and not pid), daemon=True)
+        self.workers.append((child, worker))
+        worker.start()
+
+    def follow(self, binary, pid, born, owner):
+        """Fill the Game track from another game, or from the PC without one."""
+        track = next((t for t in self.tracks if t.name == 'Game'), None)
+        if not track or self.closed:
+            return
+        before = track.child
+        old = [w for w in self.workers if w[0].args[1] == 'Game']
+        self.launch(track, binary, pid, born, owner)
+        # Keep the old source until the new one is connected.
+        until = time.monotonic()+3
+        while track.child is before and time.monotonic() < until and not self.closed:
+            time.sleep(.01)
+        for child, worker in old:
+            child.kill()
+            child.wait()
+            worker.join(timeout=1)
+            self.workers.remove((child, worker))
 
     def close(self):
         with self.lock:

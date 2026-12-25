@@ -63,7 +63,11 @@ impl Found {
     pub fn minimized(&self) -> bool {
         self.window.minimized
     }
-    fn exe(&self) -> &str {
+    /// Window, process and the moment the process started.
+    pub fn identity(&self) -> (usize, u32, u64) {
+        (self.window.handle, self.window.pid, self.window.born)
+    }
+    pub fn exe(&self) -> &str {
         self.path.rsplit('\\').next().unwrap_or_default()
     }
 }
@@ -451,6 +455,15 @@ impl Recorder {
     pub fn session(&self) -> Option<PathBuf> {
         (self.active && self.id != 0).then(|| self.folder())
     }
+    /// No game is open or selected, and the desktop is recorded instead.
+    pub fn on_desktop(&self) -> bool {
+        self.identity.is_none()
+            && if self.active {
+                self.follows
+            } else {
+                self.automation.follow
+            }
+    }
     pub fn title(&self) -> &str {
         self.chosen.as_ref().map_or("", |w| w.title.trim())
     }
@@ -510,9 +523,21 @@ impl Recorder {
         self.open = false;
         self.status = "Window selected".into();
     }
+    /// What the preview shows: the selected window, or the recorded desktop,
+    /// which has no window of its own.
+    fn source(&self) -> Option<usize> {
+        match &self.chosen {
+            Some(w) => Some(w.handle),
+            None => (self.active && self.armed && self.follows && self.preview_pid != 0)
+                .then_some(preview::DESKTOP),
+        }
+    }
     /// A window is selected and nothing is being edited or captured.
     pub fn ready(&self) -> bool {
-        !self.active && !self.open && self.chosen.is_some() && self.profile.valid()
+        !self.active
+            && !self.open
+            && (self.chosen.is_some() || self.automation.follow)
+            && self.profile.valid()
     }
     pub fn begin(&mut self, record_only: bool) {
         if let Err(error) = self.start(record_only) {
@@ -527,21 +552,28 @@ impl Recorder {
         if self.active {
             return Err(io::Error::other("Already running"));
         }
-        let target = self
-            .chosen
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Select a window"))?;
         if !self.profile.valid() {
             return Err(io::Error::other("Invalid replay profile"));
         }
-        let found = inspect_window(target.handle as HWND, self.automation.follow)
-            .filter(|f| f.window.pid == target.pid && f.window.born == target.born)
-            .ok_or_else(|| io::Error::other("Window changed"))?;
-        let rocket_league = found.exe().eq_ignore_ascii_case("RocketLeague.exe");
+        // Without a game the session starts on the desktop and waits for one.
+        let found = match &self.chosen {
+            Some(target) => Some(
+                inspect_window(target.handle as HWND, self.automation.follow)
+                    .filter(|f| f.window.pid == target.pid && f.window.born == target.born)
+                    .ok_or_else(|| io::Error::other("Window changed"))?,
+            ),
+            None if self.automation.follow => None,
+            None => return Err(io::Error::other("Select a window")),
+        };
+        let exe = found.as_ref().map_or("", |f| f.exe());
+        let target = found
+            .as_ref()
+            .map(|f| (f.window.handle, f.window.pid, f.window.born));
+        let (handle, pid, born) = target.unwrap_or_default();
         self.game_first = match self.priority {
             Priority::Game => true,
             Priority::Standard => false,
-            Priority::Auto => rocket_league,
+            Priority::Auto => detect::lighter(exe),
         };
         let python = python();
         let base = root();
@@ -549,14 +581,27 @@ impl Recorder {
         let name = format!("window-{id}");
         let mut command = Command::new(python);
         self.mix.configure(&mut command);
-        self.extras
-            .configure(&mut command, self.hotkey, found.exe());
+        self.extras.configure(&mut command, self.hotkey, exe);
         self.muted = false;
         command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
         command.env(
             "VESPER_AUTO_SWITCH",
             if self.automation.follow { "1" } else { "0" },
         );
+        command.env_remove("VESPER_APP");
+        if self.automation.follow
+            && self.automation.detect
+            && let Ok(app) = std::env::current_exe()
+        {
+            command.env("VESPER_APP", app).env(
+                "VESPER_PRIORITY",
+                match self.priority {
+                    Priority::Auto => "auto",
+                    Priority::Game => "game",
+                    Priority::Standard => "standard",
+                },
+            );
+        }
         command.env("VESPER_FRAMING", self.layouts.current().profile());
         command.env(
             "VESPER_START",
@@ -590,9 +635,9 @@ impl Recorder {
                 "-B",
                 "lab/selected.py",
                 &name,
-                &target.handle.to_string(),
-                &target.pid.to_string(),
-                &target.born.to_string(),
+                &handle.to_string(),
+                &pid.to_string(),
+                &born.to_string(),
                 "--owner",
                 &std::env::var("VESPER_TRAY_PID")
                     .unwrap_or_else(|_| std::process::id().to_string()),
@@ -606,7 +651,7 @@ impl Recorder {
                     let _ = fs::remove_file(session_dir.join("overlay.rgba"));
                 }
             })?;
-        self.identity = Some((target.handle, target.pid, target.born));
+        self.identity = target;
         self.output = self.destination.clone();
         self.worker = child.id();
         self.preview_pid = 0;
@@ -625,7 +670,7 @@ impl Recorder {
         self.status = if record_only {
             "Starting recording…"
         } else {
-            "Starting window replay…"
+            "Starting replay…"
         }
         .into();
         self.active = true;
@@ -818,7 +863,9 @@ impl Recorder {
                 .map(|f| f.window)
                 .filter(|w| w.pid == pid && w.born == born);
             if self.chosen.is_none() {
-                self.hide_preview();
+                if !(self.active && self.follows) {
+                    self.hide_preview();
+                }
                 if !self.active {
                     self.identity = None;
                     if self.automation.detect {
@@ -891,6 +938,23 @@ impl Recorder {
                 s if s.starts_with("preview ") => self.preview_pid = s[8..].parse().unwrap_or(0),
                 "view-game" => self.desktop = false,
                 "view-desktop" => self.desktop = true,
+                "game none" => {
+                    self.identity = None;
+                    self.chosen = None;
+                }
+                s if s.starts_with("game ") => {
+                    let mut parts = s[5..].split(' ');
+                    let mut next = || parts.next();
+                    if let (Some(Ok(hwnd)), Some(Ok(pid)), Some(Ok(born))) = (
+                        next().map(str::parse),
+                        next().map(str::parse),
+                        next().map(str::parse),
+                    ) && self.identity.is_none_or(|(_, p, b)| (p, b) != (pid, born))
+                    {
+                        self.identity = Some((hwnd, pid, born));
+                        self.last_read = None;
+                    }
+                }
                 s if s.starts_with("window ") => {
                     if let (Some(id), Ok(hwnd)) = (&mut self.identity, s[7..].parse()) {
                         id.0 = hwnd;
@@ -1090,7 +1154,7 @@ impl Recorder {
         ctx.request_repaint();
     }
     pub fn immersive(&mut self, ctx: &Context, owner: usize) {
-        if self.chosen.is_none()
+        if self.source().is_none()
             || ctx.input(|i| {
                 i.key_pressed(Key::Escape) || i.key_pressed(Key::F) || i.key_pressed(Key::F11)
             })
@@ -1123,11 +1187,11 @@ impl Recorder {
                 let mut area = ui.max_rect();
                 let exit = rect(area.center().x - 105., area.bottom() - 58., 210., 44.);
                 area.max.y -= 72. * amount;
-                let w = self.chosen.as_ref().unwrap();
+                let source = self.source().unwrap();
                 if !preview::Preview::show(
                     &mut self.preview,
                     owner,
-                    w.handle,
+                    source,
                     self.armed.then_some((self.id, self.preview_pid, true)),
                     ui,
                     area,
@@ -1186,7 +1250,11 @@ impl Recorder {
                     ui,
                     54.,
                     182.,
-                    "Select a visible window, then start replay when ready.",
+                    if self.automation.follow {
+                        "Games are found for you. Pick one here if yours is not."
+                    } else {
+                        "Select a visible window, then start replay when ready."
+                    },
                     19.,
                     MUTED,
                 );
@@ -1245,9 +1313,9 @@ impl Recorder {
                     ui,
                     rect(462. + dx * 0.5, 706. + dy, 250., 43.),
                     if old.follow {
-                        "Desktop on alt-tab   ·   On"
+                        "Record desktop   ·   On"
                     } else {
-                        "Desktop on alt-tab   ·   Off"
+                        "Record desktop   ·   Off"
                     },
                     old.follow,
                 ) {
@@ -1268,7 +1336,9 @@ impl Recorder {
                 }
             } else {
                 let image_editor = self.framing_draft.as_ref().is_some_and(|d| d.editing_image);
-                let title = if self.active && self.desktop {
+                let title = if self.on_desktop() {
+                    "Desktop".into()
+                } else if self.active && self.desktop {
                     short(&format!("Desktop · {}", self.title()), 25)
                 } else {
                     short(self.title(), 25)
@@ -1316,7 +1386,7 @@ impl Recorder {
                         109.,
                         if !image_editor
                             && self.profile.preview
-                            && self.chosen.is_some()
+                            && self.source().is_some()
                             && !self.mixer.open
                         {
                             404. + dx
@@ -1325,7 +1395,9 @@ impl Recorder {
                         },
                         46.,
                     ),
-                    if title.is_empty() && self.automation.detect {
+                    if self.chosen.is_none() && self.automation.follow {
+                        "Desktop · Games when you play     ›".into()
+                    } else if title.is_empty() && self.automation.detect {
                         "Waiting for a game     ›".into()
                     } else if title.is_empty() {
                         "Select game window     ›".into()
@@ -1340,7 +1412,7 @@ impl Recorder {
                 let old = self.profile;
                 let can_expand = !image_editor
                     && self.profile.preview
-                    && self.chosen.is_some()
+                    && self.source().is_some()
                     && !self.mixer.open;
                 if can_expand && button(ui, rect(468. + dx, 109., 136., 46.), "Fullscreen", false) {
                     self.zoom_preview(ui.ctx());
@@ -1386,7 +1458,7 @@ impl Recorder {
                     "Preview paused while covered"
                 } else if self.chosen.as_ref().is_some_and(|w| w.minimized) && !self.armed {
                     "The game is minimised · Preview returns with it"
-                } else if let Some(w) = &self.chosen {
+                } else if let Some(source) = self.source() {
                     if blocked
                         || self.controls
                         || self.editor.open
@@ -1394,7 +1466,7 @@ impl Recorder {
                         || preview::Preview::show(
                             &mut self.preview,
                             lib.owner,
-                            w.handle,
+                            source,
                             self.armed.then_some((self.id, self.preview_pid, false)),
                             ui,
                             area.shrink(8.),
@@ -1409,7 +1481,9 @@ impl Recorder {
                         "Preview unavailable · Check that the window is visible"
                     }
                 } else {
-                    if self.automation.detect {
+                    if self.automation.follow {
+                        "Start replay to record your desktop"
+                    } else if self.automation.detect {
                         "Open a game and it appears here"
                     } else {
                         "Select a game window above to preview it"
@@ -1669,7 +1743,7 @@ impl Recorder {
                 );
             } else if self.open {
                 text(ui, x, 449., "Choose a window or go back", 18., MUTED);
-            } else if self.chosen.is_none() {
+            } else if self.chosen.is_none() && !self.automation.follow {
                 if button(ui, rect(x, 424., 402., 52.), "Select game window", true) {
                     self.open = true;
                     self.refresh();
@@ -1772,7 +1846,7 @@ impl Recorder {
                     x,
                     593.,
                     if self.automation.follow {
-                        "Alt-tab records your desktop until you return"
+                        "Game in focus, or your desktop without one"
                     } else {
                         "NVENC H.264   ·   Keep the game visible"
                     },
@@ -1801,7 +1875,7 @@ impl Recorder {
                         format!("{}   ·   Save replay", self.hotkey.label())
                     } else {
                         if self.automation.follow {
-                            "Alt-tab records your desktop until you return".into()
+                            "Game in focus, or your desktop without one".into()
                         } else {
                             "Keep the game visible while recording".into()
                         }
@@ -2155,6 +2229,33 @@ mod tests {
         );
         assert!(!r.desktop);
         assert_eq!(r.identity, Some((88, 6, 7)));
+    }
+
+    #[test]
+    fn a_session_starts_on_the_desktop_and_moves_between_games() {
+        let mut r = Recorder {
+            profile: Profile::default(),
+            ..Default::default()
+        };
+        assert!(!r.ready());
+        r.automation.follow = true;
+        assert!(r.ready() && r.source().is_none());
+        r.active = true;
+        r.follows = true;
+        let mut show = |view: &str, game: &str| {
+            r.apply(&format!(
+                "live 0 \narmed\n\n{view}\npart-off\nreplay-on\npreview 7\n{view}\n{game}\n\n"
+            ));
+            (r.identity, r.desktop, r.source())
+        };
+        let desktop = Some(preview::DESKTOP);
+        assert_eq!(show("view-desktop", ""), (None, true, desktop));
+        assert_eq!(
+            show("view-game", "game 5 6 7"),
+            (Some((5, 6, 7)), false, desktop)
+        );
+        assert_eq!(show("view-game", "game 8 9 10").0, Some((8, 9, 10)));
+        assert_eq!(show("view-desktop", "game none"), (None, true, desktop));
     }
 
     #[test]

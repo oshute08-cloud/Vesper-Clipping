@@ -39,6 +39,10 @@ fn client_bounds(window: HWND) -> Option<RECT> {
 }
 
 // Keep the preview live on another monitor and in side-by-side layouts.
+/// Stands in for a source window while a session records the desktop with no
+/// game open. Never a real window handle.
+pub const DESKTOP: usize = 1;
+
 pub fn covered(owner: usize, source: usize) -> bool {
     if owner == 0 || source == 0 || unsafe { GetForegroundWindow() } as usize != source {
         return false;

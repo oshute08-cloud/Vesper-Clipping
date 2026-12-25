@@ -14,7 +14,7 @@ use windows_sys::Win32::{
 pub(super) struct Automation {
     /// Select a running game when none was picked by hand.
     pub detect: bool,
-    /// Record the game's monitor while the game is not in focus.
+    /// Record the desktop while no game is in focus, or none is open.
     pub follow: bool,
 }
 impl Automation {
@@ -280,6 +280,70 @@ impl Known {
             })
             .max_by_key(|(rank, _)| *rank)
             .map(|(_, found)| found)
+    }
+}
+
+/// Games that need the lighter capture mode.
+pub fn lighter(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("RocketLeague.exe")
+}
+
+/// Runs beside a capture session and names each game that comes into focus.
+/// The session goes on in the tray, so this cannot live in the window. Ends
+/// with the process that started it.
+pub fn watch(parent: u32, priority: Option<bool>) {
+    use std::io::Write;
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT, System::Threading::*,
+        UI::WindowsAndMessaging::GetForegroundWindow,
+    };
+    let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent) };
+    if parent.is_null() {
+        return;
+    }
+    let mut known = Known::default();
+    let mut renewed = Instant::now();
+    let mut last = None;
+    let mut seen = 0;
+    while unsafe { WaitForSingleObject(parent, 400) } == WAIT_TIMEOUT {
+        // Games picked in the app meanwhile count too.
+        if renewed.elapsed() > Duration::from_secs(20) {
+            known = Known::default();
+            renewed = Instant::now();
+            seen = 0;
+        }
+        let front = unsafe { GetForegroundWindow() } as usize;
+        if front == seen {
+            continue;
+        }
+        let Some(found) = recorder::inspect_window(front as HWND, false)
+            .and_then(|found| known.best(vec![found], None))
+        else {
+            continue;
+        };
+        seen = front;
+        let game = found.identity();
+        if last == Some(game) {
+            continue;
+        }
+        last = Some(game);
+        let exe = found.exe();
+        let line = format!(
+            "GAME {} {} {} {} {}\n",
+            game.0,
+            game.1,
+            game.2,
+            u8::from(priority.unwrap_or_else(|| lighter(exe))),
+            super::extras::game(exe)
+        );
+        let mut out = std::io::stdout();
+        if out
+            .write_all(line.as_bytes())
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return;
+        }
     }
 }
 

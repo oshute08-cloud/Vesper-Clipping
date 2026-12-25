@@ -37,7 +37,9 @@ public:
     }
 };
 
-static DWORD discordRoot() {
+// Zero without Discord. `several` tells an unclear answer from none.
+static DWORD discordRoot(bool* several=nullptr) {
+    if (several) *several=false;
     Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0),CloseHandle);
     PROCESSENTRY32W item{};
     item.dwSize=sizeof(item);
@@ -50,17 +52,18 @@ static DWORD discordRoot() {
         bool child=false;
         for (auto& parent:matches) if (parent.th32ProcessID==process.th32ParentProcessID) child=true;
         if (!child) {
-            if (root) return 0;
+            if (root) { if (several) *several=true; return 0; }
             root=process.th32ProcessID;
         }
     }
     return root;
 }
 
-static ComPtr<IAudioClient> loopback(DWORD pid) {
+static ComPtr<IAudioClient> loopback(DWORD pid,bool everythingElse=false) {
     AUDIOCLIENT_ACTIVATION_PARAMS params{};
     params.ActivationType=AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-    params.ProcessLoopbackParams={pid,PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE};
+    params.ProcessLoopbackParams={pid,everythingElse ? PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                                                     : PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE};
     PROPVARIANT value{};
     value.vt=VT_BLOB;
     value.blob={sizeof(params),reinterpret_cast<BYTE*>(&params)};
@@ -119,6 +122,10 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
     if (!host||!bridge||!event) throw E_FAIL;
     ComPtr<IAudioClient> client;
     const bool mic=!wcscmp(name,L"Mic");
+    // With no game open the Game route holds the sound of the PC. Discord has
+    // its own route and its own switch, so it is always left out here.
+    const bool everything=!wcscmp(name,L"Game") && !game;
+    DWORD left=0;
     DWORD flags=AUDCLNT_STREAMFLAGS_EVENTCALLBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|
                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     if (mic) {
@@ -136,6 +143,16 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
         if (flow!=eCapture) throw E_INVALIDARG;
         check(input->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,
                               reinterpret_cast<void**>(client.GetAddressOf())));
+    } else if (everything) {
+        bool several=false;
+        left=discordRoot(&several);
+        if (several) throw E_FAIL;
+        if (left) {
+            source.reset(OpenProcess(SYNCHRONIZE,FALSE,left));
+            if (!source) throw E_FAIL;
+        }
+        flags|=AUDCLNT_STREAMFLAGS_LOOPBACK;
+        client=loopback(left ? left : supervisor,true);
     } else {
         const bool discord=!wcscmp(name,L"Discord");
         if (!discord && wcscmp(name,L"Game")) throw E_INVALIDARG;
@@ -167,7 +184,14 @@ static void capture(const wchar_t* name,DWORD game,UINT64 birth,DWORD owner,DWOR
     AudioClock clock;
     check(client->Start());
     state(true);
+    auto looked=GetTickCount64();
     for (;;) {
+        if (everything && GetTickCount64()-looked>1000) {
+            looked=GetTickCount64();
+            bool several=false;
+            // Discord has just opened. Start again without it.
+            if (discordRoot(&several)!=left || several) throw E_FAIL;
+        }
         DWORD result=WaitForMultipleObjects(source?4:3,handles,FALSE,500);
         if (result==WAIT_TIMEOUT) {
             UINT32 padding{};
