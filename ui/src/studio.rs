@@ -4836,6 +4836,13 @@ mod tests {
         pump(&mut s, 0.8, "again");
         s.toggle();
         pump(&mut s, 4., "cut");
+        // A moment that is there twice. Half a second of its first showing.
+        s.toggle();
+        s.change(|e| e.set_spans(vec![[0, 360], [120, 360], [360, 900]]));
+        s.go(300);
+        pump(&mut s, 0.8, "again");
+        s.toggle();
+        pump(&mut s, 3.5, "twice");
         assert!(!s.plain, "the mixer failed");
         s.close();
         let _ = std::fs::remove_dir_all(home);

@@ -160,14 +160,17 @@ def listen(binary, source):
             track = audio.tracks[0]
             piece = lambda start, count: memoryview(track.cut(round(start*RATE), count)[0]).cast('h')[::2]
             tones = {label: {hz: round(magnitude(piece(ends[label]-.45, 14400), hz), 1) for hz in (440, 700)}
-                     for label in ('own', 'mixed', 'half', 'muted', 'Discord', 'cut')}
+                     for label in ('own', 'mixed', 'half', 'muted', 'Discord', 'cut', 'twice')}
             late = {}
-            for label in 'own', 'mixed', 'cut':
+            for label in 'own', 'mixed', 'cut', 'twice':
                 found = []
                 points = clocks[label]
                 for at in CLICKS:
                     at /= RATE
                     if label == 'cut' and not (2.1 < at < 2.9 or 8.3 < at < 13.5):
+                        continue
+                    # The second showing alone.
+                    if label == 'twice' and not 1.15 < at < 2.35:
                         continue
                     close = [now-(position-at) for now, position in points if abs(position-at) < .15]
                     if len(close) < 12:
@@ -188,16 +191,16 @@ def listen(binary, source):
     for label, found in late.items():
         print(f'{label:8} clicks heard after the clock, ms:', *(f'{v:.1f}' for v in found))
     close = lambda label, game, chat: abs(tones[label][440]-game) < 3 and abs(tones[label][700]-chat) < 3
-    timed = all(len(v) >= 3 for v in late.values())
+    timed = all(len(v) >= (1 if k == 'twice' else 3) for k, v in late.items())
     if timed:
         # Windows plays the encoder's lead-in, so its own sound is 1024 samples late.
         base = statistics.median(late['own'])-1024/48
-        for label in 'mixed', 'cut':
+        for label in 'mixed', 'cut', 'twice':
             print(f'{label} against the correct time: {statistics.median(late[label])-base:+.1f} ms')
             timed &= all(abs(v-base) < 30 for v in late[label])
     return (not player.returncode and timed and close('own', 40, 16) and close('mixed', 40, 16)
             and close('half', 20, 16) and close('muted', 0, 16) and close('Discord', 0, 40)
-            and close('cut', 40, 16))
+            and close('cut', 40, 16) and close('twice', 40, 16))
 
 
 if __name__ == '__main__':
