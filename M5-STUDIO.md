@@ -46,7 +46,7 @@ A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes th
 - **Text and pictures** (up to 24) lie over a finished video. They are drawn by `ui/src/layers.rs` for both the preview and the export, so both match. Each one covers a range of source frames, so it stays with its moment when something before it is cut.
 - **A song** can be any audio FFmpeg reads. Studio decodes it once to raw samples in `edits/songs` (the newest five are kept) and `listen.cpp` reads it from there while playing. The export mixes from the original file. Beats are estimated in `tune.rs`; *Cut on beats* moves the end of each piece to the nearest one.
 - **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black, flash or blend). A blend lets the piece before run on for half a second under the new one while it fades. The length of the video stays the same. A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
-- Playback pauses briefly at a cut to find the next frame, and the song pauses with it. The export has no such gap.
+- While playing, a second muted player waits on the first frame of the next piece from 2.5 seconds before a cut. The change takes about 12 ms, where one player needed up to 94 ms. It closes when playback stops. Very short pieces can still use the slower way.
 - Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
 
 ## Several clips on one timeline

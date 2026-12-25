@@ -491,6 +491,23 @@ impl Player {
         self.resume = true;
         self.show_frame(frame);
     }
+    /// Stay paused on a frame, also while the clip still loads.
+    pub fn wait_at(&mut self, frame: i64) {
+        if let Some(place) = &mut self.restore {
+            place.0 = frame;
+        } else if self.again.or(self.aim).unwrap_or(self.shown) != frame {
+            self.show_frame(frame);
+        }
+    }
+    /// Take over from another player of the same clip, which stops. This one
+    /// waits on `frame` and starts at once.
+    pub fn relieve(&mut self, other: &mut Player, frame: i64) {
+        other.pause();
+        self.picture = other.picture;
+        self.kept = other.kept;
+        self.last_move = other.last_move;
+        self.play_from(frame);
+    }
     pub fn listening(&self) -> Option<&str> {
         self.tracks.get(self.selected).map(String::as_str)
     }

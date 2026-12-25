@@ -2133,9 +2133,13 @@ impl App {
             }
         }
         movie.advance(self.cinema.as_mut());
-        if movie.failed() && editing {
+        let failed = movie.failed();
+        if editing {
+            self.desk.warm();
+        }
+        if failed && editing {
             self.desk.fail();
-        } else if movie.failed() {
+        } else if failed {
             lib.player = None;
             lib.error = library::UNPLAYABLE.into();
         }

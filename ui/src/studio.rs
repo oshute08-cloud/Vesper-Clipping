@@ -156,6 +156,8 @@ struct Adding {
     target: PathBuf,
     title: String,
 }
+/// Seconds before a cut at which the next piece is made ready.
+const AHEAD: f64 = 2.5;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Saved {
     clip: String,
@@ -222,6 +224,9 @@ pub struct Trial {
     end: i64,
     /// The pieces in the order they played.
     path: Vec<usize>,
+    /// When a piece last moved, and the longest stops between pieces in ms.
+    moved: Option<Instant>,
+    stops: Vec<u128>,
     report: String,
 }
 #[derive(Default)]
@@ -234,6 +239,9 @@ pub struct Studio {
     chosen: Option<(PathBuf, String)>,
     project: Option<Project>,
     pub movie: Option<player::Player>,
+    /// A second player of the clip, which waits where the next piece begins.
+    /// Exists only while a cut is coming up.
+    spare: Option<player::Player>,
     parked: Option<player::Parked>,
     waves: Vec<Vec<u8>>,
     loading: Option<Receiver<Loaded>>,
@@ -559,6 +567,7 @@ impl Studio {
             // Try the mixer again next time.
             movie.silence();
         }
+        self.spare = None;
         if let Some(movie) = self.movie.take() {
             self.parked = Some(movie.park());
         }
@@ -945,16 +954,57 @@ impl Studio {
             };
             if let Some(next) = next.filter(|&i| i < spans.len()) {
                 if here != Some(next) {
+                    let first = spans[next][0];
+                    let ready = |m: &player::Player| m.resting() == Some(first);
+                    if let Some(spare) = self.spare.as_mut().filter(|m| ready(m)) {
+                        spare.relieve(movie, first);
+                        std::mem::swap(spare, movie);
+                    }
                     let blend = p.edit.share && p.edit.shot(next).enter == Enter::Blend;
                     self.blending = blend.then_some(next);
                     movie.keep = blend;
-                    movie.show_frame(spans[next][0]);
+                    if movie.head() as i64 != first || !movie.playing() {
+                        movie.show_frame(first);
+                    }
                 }
                 self.on = Some(next);
             } else {
                 movie.pause();
                 movie.show_frame(p.edit.source(p.edit.len() - 1).1);
                 self.on = None;
+            }
+        }
+    }
+    /// Get the start of the next piece ready before playback reaches it.
+    fn prepare(&mut self) {
+        let next = self.on.map_or(0, |i| i + 1);
+        let (Some(p), Some(movie)) = (&self.project, &self.movie) else {
+            return;
+        };
+        let cut = self.on.is_some_and(|i| {
+            let [_, end] = p.edit.spans.get(i).copied().unwrap_or_default();
+            let left = (end as f64 - movie.head()) / f64::from(p.clip.fps) / p.edit.speed(i);
+            next < p.edit.spans.len() && !p.edit.joins(next) && left < AHEAD
+        });
+        if !movie.playing() || self.plain {
+            self.spare = None;
+        } else if cut {
+            let first = p.edit.spans[next][0];
+            if self.spare.is_none() {
+                self.spare = movie.park().wake();
+            }
+            if let Some(spare) = &mut self.spare {
+                spare.wait_at(first);
+                spare.pace(p.edit.speed(next));
+            }
+        }
+    }
+    /// Let the waiting player load and seek. It draws nothing.
+    pub fn warm(&mut self) {
+        if let Some(spare) = &mut self.spare {
+            spare.advance(None);
+            if spare.failed() {
+                self.spare = None;
             }
         }
     }
@@ -1004,6 +1054,7 @@ impl Studio {
         self.added();
         self.compose(ctx);
         self.follow();
+        self.prepare();
         self.listen();
     }
     /// How much of a blend is on screen now.
@@ -1156,8 +1207,12 @@ impl Studio {
                             trial.over = trial.over.max(head + 1 - edit.spans[i][1]);
                         }
                         if trial.path.last() != Some(&i) {
+                            if let Some(moved) = trial.moved {
+                                trial.stops.push(moved.elapsed().as_millis());
+                            }
                             trial.path.push(i);
                         }
+                        trial.moved = Some(Instant::now());
                     }
                 }
                 if movie.resting().is_some() && since > Duration::from_millis(1500) {
@@ -1168,10 +1223,11 @@ impl Studio {
             }
             3 if !self.queue.busy() => {
                 trial.report = format!(
-                    "over={}\nend={}\npath={:?}\nexport={}\n",
+                    "over={}\nend={}\npath={:?}\nstops={:?}\nexport={}\n",
                     trial.over,
                     trial.end,
                     trial.path,
+                    trial.stops,
                     self.queue.status()
                 );
                 // Writes beside the review clip, so only when asked for.
