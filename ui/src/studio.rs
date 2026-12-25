@@ -206,6 +206,17 @@ impl Sending {
         Self::Over(good, Instant::now())
     }
 }
+/// Where the input overlay lies in the edit of this clip, or where it was put
+/// last. Other shapes than the clip's own say little about a place in it.
+pub fn placed(home: &Path, clip: &Path) -> inputs::Place {
+    let edit = identity(clip)
+        .and_then(|(id, _)| library::read::<Saved>(&home.join(file_name(&id))))
+        .map(|s| s.edit.look)
+        .filter(|l| l.shape == "wide")
+        .and_then(|l| l.keys);
+    edit.or_else(|| library::read(&home.join("inputs.json")))
+        .unwrap_or_default()
+}
 /// Seconds before a cut at which the next piece is made ready.
 const AHEAD: f64 = 2.5;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -267,50 +278,6 @@ struct Face {
     layer: Layer,
     frame: [u32; 2],
     texture: Option<(TextureHandle, Vec2)>,
-}
-/// The input overlay as it was drawn last. Empty while Studio is closed.
-#[derive(Default)]
-struct Overlay {
-    track: Option<(PathBuf, Option<inputs::Track>)>,
-    board: Option<inputs::Board>,
-    pose: inputs::Pose,
-    picture: Option<TextureHandle>,
-}
-impl Overlay {
-    /// Its picture this many seconds into the clip, about this many pixels wide.
-    fn picture(
-        &mut self,
-        ctx: &Context,
-        file: &Path,
-        seconds: f64,
-        wide: f32,
-    ) -> Option<TextureId> {
-        if self.track.as_ref().is_none_or(|t| t.0 != file) {
-            self.track = Some((file.into(), inputs::Track::open(file)));
-        }
-        let pose = self.track.as_ref()?.1.as_ref()?.pose(seconds);
-        // Steps keep a drag from drawing every key again.
-        let wide = (wide / 80.).ceil() as usize * 80;
-        let fresh = self.board.as_ref().is_none_or(|b| b.width != wide);
-        if fresh {
-            self.board = inputs::Board::new(wide);
-        }
-        if fresh || self.picture.is_none() || pose != self.pose {
-            let board = self.board.as_mut()?;
-            let pixels = board.draw(&pose, 1.);
-            let size = [board.width, board.height];
-            let image = ColorImage::from_rgba_premultiplied(size, &pixels);
-            match &mut self.picture {
-                Some(p) => p.set(image, TextureOptions::LINEAR),
-                None => {
-                    let name = "studio-inputs";
-                    self.picture = Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
-                }
-            }
-            self.pose = pose;
-        }
-        self.picture.as_ref().map(TextureHandle::id)
-    }
 }
 /// Progress of a review run.
 #[derive(Default)]
@@ -374,7 +341,7 @@ pub struct Studio {
     faces: Vec<Face>,
     /// The clip's inputs, if it has any.
     pressed: Option<PathBuf>,
-    overlay: Overlay,
+    overlay: overlay::Overlay,
     /// The Motion page changes one piece instead of the whole video.
     single: bool,
     /// The tracks cannot be mixed, so the player's own sound is used.
@@ -743,7 +710,7 @@ impl Studio {
         self.tunes = vec![];
         self.tuning = None;
         self.faces = vec![];
-        self.overlay = Overlay::default();
+        self.overlay = overlay::Overlay::default();
         self.shift = None;
     }
     /// Reopen the clip when the page is visible again.
@@ -1357,27 +1324,11 @@ impl Studio {
             _ => return,
         };
         if name == "Studio-inputs" || name == "Studio-pad" {
-            // Made up, so a render never shows what someone pressed.
-            let pad = name == "Studio-pad";
             let file = self.home.join(format!("{name}.json"));
             if self.pressed.as_ref() == Some(&file) {
                 return;
             }
-            let step = inputs::Step {
-                who: if pad { inputs::PAD } else { inputs::KEYS },
-                held: if pad {
-                    1 << 12
-                } else {
-                    1 << 8 | 1 << 18 | 1 << 26
-                },
-                axes: if pad { [0, 80, -40, 72, 0, 0] } else { [0; 6] },
-                ..Default::default()
-            };
-            let track = inputs::Track {
-                clip: PathBuf::new(),
-                steps: vec![step],
-            };
-            let _ = track.store(&file);
+            overlay::demo(&file, name == "Studio-pad");
             self.pressed = Some(file.clone());
             self.pick = Pick::Inputs;
             self.touch(|e| {

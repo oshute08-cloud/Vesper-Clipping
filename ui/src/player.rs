@@ -199,6 +199,8 @@ pub struct Player {
     pub veil: f32,
     flight: motion::Flight,
     pub path: PathBuf,
+    /// What was pressed, once looked for. Studio has its own.
+    inputs: Option<Option<overlay::View>>,
     position: f64,
     /// When the position was read.
     read: Instant,
@@ -324,6 +326,7 @@ impl Player {
             tracks: audio_tracks(&path).unwrap_or_default(),
             selected: 0,
             path,
+            inputs: None,
             flight: motion::Flight::default(),
             position: 0.,
             read: Instant::now(),
@@ -383,6 +386,15 @@ impl Player {
         self.last_move = Instant::now() - Duration::from_secs(if clear { 5 } else { 0 });
         if clear {
             self.speeds = false;
+        }
+    }
+    /// Show these inputs, for review renders.
+    pub fn pose_inputs(&mut self, file: PathBuf) {
+        if self.inputs.is_none() {
+            overlay::demo(&file, false);
+            let mut view = overlay::View::of(file, Default::default());
+            view.iter_mut().for_each(|v| v.on = true);
+            self.inputs = Some(view);
         }
     }
     pub fn failed(&self) -> bool {
@@ -826,6 +838,13 @@ impl Player {
             self.speeds = false;
         }
         let video = self.stage(ui, area);
+        let seconds = self.shown as f64 / self.fps.max(1.);
+        let inputs = (self.inputs).get_or_insert_with(|| overlay::View::find(&self.path));
+        if let Some(inputs) = inputs.as_mut().filter(|_| self.fps > 0.) {
+            let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
+            let room = area.width().min(area.height() * 16. / 9.);
+            inputs.show(ui, global.inverse() * video, room, seconds);
+        }
         self.keys(ui, blocked);
         if hidden {
             ui.ctx().set_cursor_icon(CursorIcon::None);
@@ -885,6 +904,11 @@ impl Player {
         if press(Key::OpenBracket) {
             self.set_rate(self.rate.saturating_sub(1));
         }
+        if press(Key::I)
+            && let Some(Some(inputs)) = &mut self.inputs
+        {
+            inputs.toggle();
+        }
         if press(Key::CloseBracket) {
             self.set_rate((self.rate + 1).min(SPEEDS.len() - 1));
         }
@@ -941,6 +965,16 @@ impl Player {
             )
         {
             self.cycle_audio();
+        }
+        if let Some(Some(inputs)) = &mut self.inputs
+            && button(
+                ui,
+                rect(bar.right() - 224., y - 19., 96., 38.),
+                "Inputs",
+                inputs.on,
+            )
+        {
+            inputs.toggle();
         }
         let label = if self.muted { "Unmute" } else { "Mute" };
         let muted = self.muted;

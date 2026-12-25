@@ -6,6 +6,10 @@ Off until you turn it on in Settings. While no capture runs, Vesper reads text o
 
 Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. The rules were written from a small number of clips, so expect misses. Accuracy on a large set has not been measured.
 
+## Input overlay
+
+A clip that was recorded with **Settings → General → Input overlay** has an **Inputs** button in the player's bar. It shows or hides the keys and buttons that were pressed. `I` does the same, also in fullscreen. The choice stays for the next clip. The overlay lies where Studio has it for this clip, or where it was put last. Only Studio can move it, and the file itself stays clean.
+
 ## Moments and bookmarks
 
 The player marks loud moments, evidence from Smart Titles and your own bookmarks. Set a **Bookmark this moment** shortcut in Settings to mark a play while you play. The marks open in Studio with the clip.

@@ -53,6 +53,8 @@ mod mixer;
 mod moments;
 mod motion;
 mod optics;
+#[cfg(windows)]
+mod overlay;
 mod paper;
 #[cfg(windows)]
 mod player;

@@ -319,6 +319,7 @@ impl App {
         };
         movie.fullscreen = full;
         movie.review(name == "Player-clear");
+        movie.pose_inputs(dir.join("pressed.json"));
         self.draw(ctx);
         ctx.request_repaint();
     }
