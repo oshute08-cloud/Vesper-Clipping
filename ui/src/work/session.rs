@@ -440,8 +440,7 @@ impl Session {
     fn once(&self, id: &str, start: &str) -> Done<serde_json::Value> {
         let target = *self.target.lock().unwrap();
         let relaxed = save::GENTLE.load(Ordering::Relaxed);
-        // Frame numbers begin again with every capture process.
-        self.extras.covered(-1);
+        self.extras.restart();
         let mut child = Command::new(tool("wgc.exe"))
             .args([target.window.to_string(), target.pid.to_string()])
             .args(["0", "2", "20000"])
@@ -570,6 +569,9 @@ impl Session {
                     }
                 } else if message.starts_with("F8 #") {
                     let answer = message.split_whitespace().nth(2).unwrap_or("");
+                    if let Some(slot) = refused(message) {
+                        self.extras.refuse(slot);
+                    }
                     self.event(&format!("request {answer}"));
                 } else if message.starts_with("F8 unavailable")
                     || message.starts_with("Shortcut unavailable")
@@ -638,6 +640,13 @@ impl Session {
     }
 }
 
+/// The frame of a clip that was turned down, from `F8 #3 busy (slot 1200)`.
+fn refused(message: &str) -> Option<i64> {
+    let (answer, slot) = message.split_once(" (slot ")?;
+    let slot = slot.strip_suffix(')')?.parse().ok()?;
+    (!answer.ends_with(" accepted")).then_some(slot)
+}
+
 /// The encoder preset for this session. See `advanced.rs`.
 fn effort() -> String {
     var("VESPER_EFFORT")
@@ -649,6 +658,13 @@ fn effort() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refusal_names_its_frame() {
+        assert_eq!(refused("F8 #3 busy (slot 1200)"), Some(1200));
+        assert_eq!(refused("F8 #1 warming (slot -1)"), Some(-1));
+        assert_eq!(refused("F8 #4 accepted (slot 1300)"), None);
+        assert_eq!(refused("F8 #4"), None);
+    }
     #[test]
     fn the_snapshot_keeps_what_matters() {
         let mut state = State {

@@ -10,6 +10,9 @@ use std::{
 
 unsafe extern "C" {
     fn vesper_folder(owner: usize, pick: i32, out: *mut u16, count: usize) -> i32;
+    fn vesper_drag(owner: usize, files: *const u16) -> i32;
+    #[cfg(test)]
+    fn vesper_carried(files: *const u16, out: *mut u16, count: usize) -> i32;
     fn vesper_thumbnail(
         path: *const u16,
         pixels: *mut u8,
@@ -53,6 +56,16 @@ pub fn pick(owner: usize, mode: i32) -> Result<Option<PathBuf>, ()> {
         0 => Ok(None),
         _ => Ok(Some(PathBuf::from(OsString::from_wide(&buf[..n as usize])))),
     }
+}
+
+/// One path after the other, each with its own end, and one more at the end.
+fn listed(files: &[PathBuf]) -> Vec<u16> {
+    files.iter().flat_map(|f| wide(f)).chain([0]).collect()
+}
+/// Drag files to another program, as File Explorer does. Returns once they are
+/// dropped or the drag is cancelled. False when Windows did not take them.
+pub fn drag(owner: usize, files: &[PathBuf]) -> bool {
+    unsafe { vesper_drag(owner, listed(files).as_ptr()) != 0 }
 }
 
 pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
@@ -131,6 +144,47 @@ impl Scrub {
     }
 }
 
+/// How long one draw of the window takes. Often the display sets that, but the
+/// graphics driver does not always wait for it, so find out by drawing.
+struct Beat {
+    /// Draws left in this trial, and when its second half began.
+    left: u32,
+    half: Instant,
+    done: Instant,
+    each: Duration,
+}
+impl Beat {
+    /// The first few can be quicker, while Windows still has room for them.
+    const TRIAL: u32 = 8;
+    fn new() -> Self {
+        Self {
+            left: Self::TRIAL,
+            half: Instant::now(),
+            done: Instant::now(),
+            each: Duration::MAX,
+        }
+    }
+    /// Count this draw. True while the next one should follow at once.
+    fn trial(&mut self) -> bool {
+        let now = Instant::now();
+        if self.left == 0 {
+            // The window can move to another display at any time.
+            if now - self.done > Duration::from_secs(2) {
+                self.left = Self::TRIAL;
+            }
+        } else {
+            self.left -= 1;
+            if self.left == Self::TRIAL / 2 {
+                self.half = now;
+            } else if self.left == 0 {
+                self.each = (now - self.half) / (Self::TRIAL / 2);
+                self.done = now;
+            }
+        }
+        self.left > 0
+    }
+}
+
 pub struct Player {
     tracks: Vec<String>,
     selected: usize,
@@ -146,6 +200,11 @@ pub struct Player {
     flight: motion::Flight,
     pub path: PathBuf,
     position: f64,
+    /// When the position was read.
+    read: Instant,
+    beat: Beat,
+    /// Told to play, while the engine still says that it is paused.
+    starting: bool,
     duration: f64,
     fps: f64,
     /// The frame on screen, from its presentation time.
@@ -267,6 +326,9 @@ impl Player {
             path,
             flight: motion::Flight::default(),
             position: 0.,
+            read: Instant::now(),
+            beat: Beat::new(),
+            starting: false,
             duration: 0.,
             fps: 0.,
             shown: 0,
@@ -328,6 +390,9 @@ impl Player {
     }
     fn command(&mut self, action: i32, value: f64) -> bool {
         self.error = unsafe { vesper_control(self.handle.as_ptr(), action, value) } == 0;
+        if action < 2 {
+            self.starting = action == 1 && !self.error;
+        }
         !self.error
     }
     /// Collect the newest decoded frame. Runs before each draw, with OpenGL
@@ -344,6 +409,8 @@ impl Player {
                 &mut count,
             )
         };
+        self.read = Instant::now();
+        self.starting &= self.state == 3;
         if self.state <= 0 {
             return;
         }
@@ -641,22 +708,48 @@ impl Player {
             }
         }
     }
-    fn keep_awake(&self, ui: &Ui) {
-        // Follow the display while frames move. An idle clip needs no redraws.
+    /// Time until the next frame of the clip. None while draws have to follow
+    /// each other at once, to show every frame at the right moment.
+    fn until_next(&mut self) -> Option<Duration> {
+        let speed = SPEEDS[self.rate] * self.pace;
+        let frame = 1. / (self.fps.max(1.) * speed);
+        // A display that is not much faster than the clip sets the time itself.
+        if self.beat.trial() || self.beat.each.as_secs_f64() * 3. > frame {
+            return None;
+        }
+        let next = (self.shown + 1) as f64 / self.fps.max(1.);
+        // At least 60 a second, for a playhead that glides in slow motion too.
+        let left = ((next - self.position) / speed).clamp(0., 1. / 60.);
+        // Look every millisecond for a frame that is late.
+        let left = Duration::from_secs_f64(left);
+        Some(
+            left.saturating_sub(self.read.elapsed())
+                .max(Duration::from_millis(1)),
+        )
+    }
+    fn keep_awake(&mut self, ui: &Ui) {
+        let ctx = ui.ctx();
+        // Follow the clip while frames move. An idle clip needs no redraws.
         if self.state == 2 && ui.input(|i| i.focused) {
-            ui.ctx().request_repaint();
+            match self.until_next() {
+                // egui takes the length of a frame at 60 Hz off every wait.
+                Some(wait) => ctx.request_repaint_after(
+                    wait + Duration::from_secs_f32(ui.input(|i| i.predicted_dt)),
+                ),
+                None => ctx.request_repaint(),
+            }
         } else {
             let busy = self.state != 3 && self.state != 1 || self.sent.is_some() || self.resume;
             let wait = match self.state {
-                // Beside a game or another window, 30 pictures a second will do.
+                // Beside a game or another window, fewer pictures will do.
                 2 if self.sent.is_none() && self.aim.is_none() => 33,
                 _ if busy => 8,
                 _ => 120,
             };
-            ui.ctx().request_repaint_after(Duration::from_millis(wait));
+            ctx.request_repaint_after(Duration::from_millis(wait));
         }
-        if self.sent.is_some() || self.aim.is_some() {
-            ui.ctx().request_repaint();
+        if self.sent.is_some() || self.aim.is_some() || self.starting {
+            ctx.request_repaint();
         }
     }
     /// `side` is the width kept free at the right, for details about the clip.
@@ -1094,6 +1187,56 @@ mod tests {
             scrub.drag(x, 1000., 7200., 1. / 120.);
         }
         (scrub, 500. + speed * seconds)
+    }
+    #[test]
+    fn a_trial_measures_how_fast_the_window_draws() {
+        let mut beat = Beat::new();
+        let draw = |beat: &mut Beat| {
+            std::thread::sleep(Duration::from_millis(5));
+            beat.trial()
+        };
+        assert_eq!((0..Beat::TRIAL).filter(|_| draw(&mut beat)).count(), 7);
+        assert!((5..20).contains(&beat.each.as_millis()), "{:?}", beat.each);
+        // Then no more, until it is time to look again.
+        assert!(!draw(&mut beat));
+        beat.done -= Duration::from_secs(3);
+        assert!(draw(&mut beat) && beat.left == Beat::TRIAL);
+    }
+    /// The files that another program would get from a drag.
+    fn carried(files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = vec![0; 32768];
+        let n = unsafe { vesper_carried(listed(files).as_ptr(), out.as_mut_ptr(), out.len()) };
+        out.split(|c| *c == 0)
+            .take(n as usize)
+            .map(|p| PathBuf::from(OsString::from_wide(p)))
+            .collect()
+    }
+    #[test]
+    fn dragged_files_arrive_whatever_their_names() {
+        let root = std::env::temp_dir().join(format!("vesper drag {}", std::process::id()));
+        let other = root.join("Other folder, É");
+        std::fs::create_dir_all(&other).unwrap();
+        // Windows writes a short folder name such as TEMPAD~1 out in full.
+        let full = |files: &[PathBuf]| -> Vec<PathBuf> {
+            let full = files.iter().map(|f| f.canonicalize().unwrap());
+            full.collect()
+        };
+        let files = [
+            root.join("Vesper-1-2.mp4"),
+            root.join("It's a 'great' play, 100% & more; (1).mp4"),
+            root.join("Été 日本語 🎮.mp4"),
+            other.join("  two  spaces.mp4"),
+        ];
+        for file in &files {
+            std::fs::write(file, b"clip").unwrap();
+        }
+        assert_eq!(full(&carried(&files[1..2])), full(&files[1..2]));
+        // From several folders, in the order they were chosen.
+        assert_eq!(full(&carried(&files)), full(&files));
+        // A clip that is gone stops the drag, instead of leaving one out.
+        assert!(carried(&[files[0].clone(), root.join("gone.mp4")]).is_empty());
+        assert!(carried(&[]).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn slow_timeline_drag_moves_single_frames() {
