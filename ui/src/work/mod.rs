@@ -28,6 +28,7 @@ mod media;
 pub mod mp4;
 mod notice;
 mod pad;
+mod pressed;
 mod reel;
 mod rtmp;
 mod save;
@@ -242,6 +243,12 @@ pub fn credit(target: &Path) {
     let game = std::env::var("VESPER_GAME").unwrap_or_default();
     if let (Some(notes), Some(name)) = (std::env::var_os("VESPER_NOTES"), target.file_name()) {
         shortcuts::write_note(Path::new(&notes), &name.to_string_lossy(), &game, &[]);
+    }
+}
+/// The inputs of these clips now follow each other in this file.
+pub fn keep_inputs(target: &Path, clips: &[(PathBuf, [f64; 2])]) {
+    if let Some(notes) = std::env::var_os("VESPER_NOTES") {
+        let _ = crate::inputs::Track::joined(Path::new(&notes), target, clips);
     }
 }
 fn request<T: serde::de::DeserializeOwned>() -> Done<T> {

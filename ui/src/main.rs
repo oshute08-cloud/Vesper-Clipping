@@ -33,6 +33,7 @@ mod hotkey;
 #[cfg(test)]
 mod hover_tests;
 mod icons;
+mod inputs;
 #[cfg(windows)]
 mod join;
 #[cfg(test)]
@@ -1228,6 +1229,7 @@ impl App {
                 self.go(3);
                 self.desk.open(path, title);
                 self.desk.bookmarks = marks;
+                self.desk.saves_inputs = self.recorder.extras.inputs;
             }
             return;
         }

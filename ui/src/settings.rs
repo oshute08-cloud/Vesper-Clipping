@@ -268,6 +268,13 @@ impl App {
         ) {
             extras.lead = !extras.lead;
         }
+        if rows.switch(
+            "Input overlay",
+            "Remembers game keys and buttons beside each clip. Studio shows or hides them.",
+            extras.inputs,
+        ) {
+            extras.inputs = !extras.inputs;
+        }
         const LENGTHS: [(u32, &str); 4] = [
             (10, "10 seconds"),
             (15, "15 seconds"),

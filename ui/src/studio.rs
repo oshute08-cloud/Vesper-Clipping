@@ -248,6 +248,7 @@ enum Pick {
     Nothing,
     Song(usize),
     Layer(usize),
+    Inputs,
 }
 /// A bar being dragged on the timeline, or one of its ends.
 #[derive(Clone, Copy)]
@@ -266,6 +267,50 @@ struct Face {
     layer: Layer,
     frame: [u32; 2],
     texture: Option<(TextureHandle, Vec2)>,
+}
+/// The input overlay as it was drawn last. Empty while Studio is closed.
+#[derive(Default)]
+struct Overlay {
+    track: Option<(PathBuf, Option<inputs::Track>)>,
+    board: Option<inputs::Board>,
+    pose: inputs::Pose,
+    picture: Option<TextureHandle>,
+}
+impl Overlay {
+    /// Its picture this many seconds into the clip, about this many pixels wide.
+    fn picture(
+        &mut self,
+        ctx: &Context,
+        file: &Path,
+        seconds: f64,
+        wide: f32,
+    ) -> Option<TextureId> {
+        if self.track.as_ref().is_none_or(|t| t.0 != file) {
+            self.track = Some((file.into(), inputs::Track::open(file)));
+        }
+        let pose = self.track.as_ref()?.1.as_ref()?.pose(seconds);
+        // Steps keep a drag from drawing every key again.
+        let wide = (wide / 80.).ceil() as usize * 80;
+        let fresh = self.board.as_ref().is_none_or(|b| b.width != wide);
+        if fresh {
+            self.board = inputs::Board::new(wide);
+        }
+        if fresh || self.picture.is_none() || pose != self.pose {
+            let board = self.board.as_mut()?;
+            let pixels = board.draw(&pose, 1.);
+            let size = [board.width, board.height];
+            let image = ColorImage::from_rgba_premultiplied(size, &pixels);
+            match &mut self.picture {
+                Some(p) => p.set(image, TextureOptions::LINEAR),
+                None => {
+                    let name = "studio-inputs";
+                    self.picture = Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
+                }
+            }
+            self.pose = pose;
+        }
+        self.picture.as_ref().map(TextureHandle::id)
+    }
 }
 /// Progress of a review run.
 #[derive(Default)]
@@ -327,6 +372,9 @@ pub struct Studio {
     pick: Pick,
     shift: Option<Shift>,
     faces: Vec<Face>,
+    /// The clip's inputs, if it has any.
+    pressed: Option<PathBuf>,
+    overlay: Overlay,
     /// The Motion page changes one piece instead of the whole video.
     single: bool,
     /// The tracks cannot be mixed, so the player's own sound is used.
@@ -364,6 +412,8 @@ pub struct Studio {
     pub root: PathBuf,
     /// Seconds into the chosen clip, noted during capture.
     pub bookmarks: Vec<f64>,
+    /// New clips get their inputs.
+    pub saves_inputs: bool,
     /// The window that owns file pickers.
     pub owner: usize,
 }
@@ -693,6 +743,7 @@ impl Studio {
         self.tunes = vec![];
         self.tuning = None;
         self.faces = vec![];
+        self.overlay = Overlay::default();
         self.shift = None;
     }
     /// Reopen the clip when the page is visible again.
@@ -811,7 +862,9 @@ impl Studio {
             self.note = library::UNPLAYABLE.into();
             return;
         };
-        let edit = library::read::<Saved>(&self.home.join(file_name(&id)))
+        self.pressed = inputs::file(&details::notes_file(), &path)
+            .filter(|file| inputs::Track::open(file).is_some());
+        let mut edit = library::read::<Saved>(&self.home.join(file_name(&id)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
             .map_or_else(
                 || {
@@ -822,10 +875,17 @@ impl Studio {
                         .filter(|f| (0..clip.frames).contains(f))
                         .collect();
                     edit.markers.dedup();
+                    if self.pressed.is_some() {
+                        edit.share = true;
+                        edit.look.keys = Some(self.usual_place());
+                    }
                     edit
                 },
                 |s| s.edit.upgraded(),
             );
+        // The clip may have become a longer one with a file of its own.
+        edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
+            .map(|(place, file)| inputs::Place { file, ..place });
         if let Some(movie) = &mut self.movie {
             movie.show_frame(edit.spans[0][0]);
         }
@@ -840,6 +900,19 @@ impl Studio {
             undo: vec![],
             redo: vec![],
         });
+    }
+    /// Where the input overlay was put last, for this clip.
+    fn usual_place(&self) -> inputs::Place {
+        let last = library::read::<inputs::Place>(&self.home.join("inputs.json"));
+        let mut place = last.unwrap_or_default();
+        place.file = self.pressed.clone().unwrap_or_default();
+        if place.fits() {
+            return place;
+        }
+        inputs::Place {
+            file: place.file,
+            ..Default::default()
+        }
     }
     /// Keep the sound on the edit's levels and on the picture's clock.
     fn listen(&mut self) {
@@ -941,6 +1014,10 @@ impl Studio {
         };
         if library::store(&self.home.join(file_name(&p.id)), &saved).is_err() {
             self.note = "Could not save this edit".into();
+        }
+        // The next clip starts with the overlay in the same place.
+        if let Some(place) = &p.edit.look.keys {
+            let _ = library::store(&self.home.join("inputs.json"), place);
         }
     }
     /// Change the edit as one undo step.
@@ -1275,10 +1352,49 @@ impl Studio {
             "Studio-format" | "Studio-vertical" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
-            "Studio-layers" | "Studio-song" => Page::Layers,
+            "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" => Page::Layers,
             "Studio-piece" => Page::Picture,
             _ => return,
         };
+        if name == "Studio-inputs" || name == "Studio-pad" {
+            // Made up, so a render never shows what someone pressed.
+            let pad = name == "Studio-pad";
+            let file = self.home.join(format!("{name}.json"));
+            if self.pressed.as_ref() == Some(&file) {
+                return;
+            }
+            let step = inputs::Step {
+                who: if pad { inputs::PAD } else { inputs::KEYS },
+                held: if pad {
+                    1 << 12
+                } else {
+                    1 << 8 | 1 << 18 | 1 << 26
+                },
+                axes: if pad { [0, 80, -40, 72, 0, 0] } else { [0; 6] },
+                ..Default::default()
+            };
+            let track = inputs::Track {
+                clip: PathBuf::new(),
+                steps: vec![step],
+            };
+            let _ = track.store(&file);
+            self.pressed = Some(file.clone());
+            self.pick = Pick::Inputs;
+            self.touch(|e| {
+                e.share = true;
+                e.look.shape = "wide".into();
+                e.look.layers.clear();
+                e.look.keys = Some(inputs::Place {
+                    file,
+                    size: 38.,
+                    x: 22.,
+                    y: 78.,
+                    ..Default::default()
+                });
+            });
+            self.page = page;
+            return;
+        }
         if page == self.page && name != "Studio-vertical" && name != "Studio-song" {
             return;
         }
@@ -1650,6 +1766,8 @@ impl Studio {
             let shade = if enter == Enter::White { 255 } else { 0 };
             painter.rect_filled(out, 12, Color32::from_gray(shade).gamma_multiply(part));
         }
+        self.inputs(ui, out, at, blocked);
+        let p = self.project.as_ref().unwrap();
         let layers = p.edit.look.layers.clone();
         let dusk = p.edit.dusk(at, &pace);
         let spans = p.edit.spans.clone();
@@ -1765,6 +1883,77 @@ impl Studio {
                 });
                 self.finish();
             }
+        }
+    }
+    /// Draw the input overlay. Drag it to move it, and its corner to resize it.
+    fn inputs(&mut self, ui: &Ui, out: Rect, at: f64, blocked: bool) {
+        let p = self.project.as_ref().unwrap();
+        let Some(place) = p.edit.look.keys.clone() else {
+            return;
+        };
+        let seconds = p.edit.source(at as i64).1 as f64 / f64::from(p.clip.fps);
+        let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
+        let [x, y, w, h] = place.lies(out.width(), out.height());
+        let r = Rect::from_min_size(out.min + vec2(x, y), vec2(w, h));
+        let wide = w * ui.ctx().pixels_per_point() * global.scaling;
+        let picture = (self.overlay).picture(ui.ctx(), &place.file, seconds, wide);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        if let Some(id) = picture {
+            let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            let clear = Color32::WHITE.gamma_multiply(place.opacity as f32 / 100.);
+            painter.image(id, r, whole, clear);
+        }
+        let hit = ui
+            .interact(r, ui.id().with("studio-inputs"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::Move);
+        let picked = self.pick == Pick::Inputs && self.page == Page::Layers;
+        let corner = Rect::from_center_size(r.right_top(), Vec2::splat(22.));
+        let pull = ui
+            .interact(corner, ui.id().with("studio-inputs-size"), Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeNeSw);
+        if hit.hovered() || pull.hovered() || pull.dragged() || picked {
+            let ink = Color32::from_white_alpha(if hit.hovered() { 200 } else { 110 });
+            let edge = Stroke::new(1.2_f32, ink);
+            painter.rect_stroke(r, 6, edge, StrokeKind::Inside);
+            painter.circle(r.right_top(), 5., WHITE, Stroke::new(1_f32, Color32::BLACK));
+        }
+        if blocked {
+            return;
+        }
+        if hit.clicked() || hit.drag_started() || pull.drag_started() {
+            self.pick = Pick::Inputs;
+            self.page = Page::Layers;
+        }
+        let size = out.size();
+        let moved = |drag: Vec2| drag / global.scaling;
+        if pull.dragged() {
+            // The opposite corner stays where it is.
+            let by = moved(pull.drag_delta()).x;
+            self.touch(|e| {
+                let Some(place) = &mut e.look.keys else {
+                    return;
+                };
+                let (left, bottom) = (r.left() - out.left(), r.bottom() - out.top());
+                let new = (w + by) / size.max_elem() * 100.;
+                place.size = new.clamp(*inputs::SIZES.start(), *inputs::SIZES.end());
+                let [.., w, h] = place.lies(size.x, size.y);
+                place.x = ((left + w / 2.) / size.x * 100.).clamp(0., 100.);
+                place.y = ((bottom - h / 2.) / size.y * 100.).clamp(0., 100.);
+                place.settle(size.x, size.y);
+            });
+        } else if hit.dragged() {
+            let by = moved(hit.drag_delta()) / size * 100.;
+            self.touch(|e| {
+                if let Some(place) = &mut e.look.keys {
+                    place.settle(size.x, size.y);
+                    place.x = (place.x + by.x).clamp(0., 100.);
+                    place.y = (place.y + by.y).clamp(0., 100.);
+                    place.settle(size.x, size.y);
+                }
+            });
+        }
+        if hit.drag_stopped() || pull.drag_stopped() {
+            self.finish();
         }
     }
     /// A layer was let go in this frame.
@@ -2803,7 +2992,7 @@ impl Studio {
                     let (_, at) = staves(&p.edit, &self.tunes, pace.length())[i];
                     at.map(|t| (t * 1000.).round() as i64)
                 }
-                Pick::Nothing => [0; 2],
+                Pick::Nothing | Pick::Inputs => [0; 2],
             };
             let skip = match pick {
                 Pick::Song(i) => look.songs[i].from,
@@ -3443,6 +3632,7 @@ impl Studio {
                     e.look.layers.remove(i);
                 });
             }
+            Pick::Inputs if p.edit.look.keys.is_some() => self.change(|e| e.look.keys = None),
             _ => return false,
         }
         true
@@ -3718,11 +3908,33 @@ impl Studio {
             ..Layer::default()
         });
     }
+    /// Put the input overlay on the video, or take it off.
+    fn toggle_inputs(&mut self) {
+        let on = (self.project.as_ref()).is_some_and(|p| p.edit.look.keys.is_some());
+        if !on && self.pressed.is_none() {
+            self.note = if self.saves_inputs {
+                "This clip has no inputs. New ones will.".into()
+            } else {
+                "This clip has no inputs. Turn on Input overlay in Settings first.".into()
+            };
+            return;
+        }
+        let place = (!on).then(|| self.usual_place());
+        self.pick = if on { Pick::Nothing } else { Pick::Inputs };
+        self.change(|e| {
+            e.share |= !on;
+            e.look.keys = place;
+        });
+    }
     /// Words, pictures and a song over a finished video.
     fn layers_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
         let look = self.project.as_ref().unwrap().edit.look.clone();
         let third = |i: usize, y: f32| rect(x + i as f32 * (w + 6.) / 3., y, (w - 12.) / 3., 34.);
-        let part = |i: usize| rect(x + i as f32 * (w + 6.) / 4., 214., (w - 18.) / 4., 34.);
+        let part = |i: usize| rect(x + i as f32 * (w + 6.) / 5., 214., (w - 24.) / 5., 34.);
+        if button(ui, part(4), "Inputs", look.keys.is_some()) {
+            self.toggle_inputs();
+            return;
+        }
         if button(ui, part(0), "+ Text", false) {
             self.add_layer(Layer {
                 text: "Your text".into(),
@@ -3868,6 +4080,49 @@ impl Studio {
                     set(self, &|l| l.motion = (l.motion + 1) % layers::MOTIONS.len());
                 }
                 if button(ui, quarter(3, 330.), "Remove", false) {
+                    self.discard();
+                }
+            }
+            Pick::Inputs if look.keys.is_some() => {
+                let place = look.keys.clone().unwrap();
+                text(ui, x, 270., "Keys and buttons you pressed", 16., WHITE);
+                let set = |s: &mut Self, change: &dyn Fn(&mut inputs::Place)| {
+                    s.touch(|e| e.look.keys.iter_mut().for_each(change));
+                };
+                let sizes = inputs::SIZES;
+                if let Some(v) =
+                    Self::slide(ui, cell(0, 293.), "Size %", place.size, sizes, (1., 25.))
+                {
+                    set(self, &|p| p.size = v);
+                }
+                let now = place.opacity as f32;
+                if let Some(v) =
+                    Self::slide(ui, cell(1, 293.), "Opacity", now, 10.0..=100., (5., 100.))
+                {
+                    set(self, &|p| p.opacity = v as u32);
+                }
+                let corners = [
+                    ("Left", 0., 100.),
+                    ("Middle", 50., 100.),
+                    ("Right", 100., 100.),
+                ];
+                for (i, (name, px, py)) in corners.into_iter().enumerate() {
+                    let quarter = rect(x + i as f32 * (w + 6.) / 4., 330., (w - 18.) / 4., 34.);
+                    if button(ui, quarter, name, false) {
+                        let ratio = look.ratio();
+                        self.change(|e| {
+                            if let Some(place) = &mut e.look.keys {
+                                (place.x, place.y) = (px, py);
+                                // A little away from the edges.
+                                place.settle(ratio, 1.);
+                                place.x += (50. - place.x).signum() * 1.5 * f32::from(px != 50.);
+                                place.y -= 2.;
+                            }
+                        });
+                    }
+                }
+                let last = rect(x + 3. * (w + 6.) / 4., 330., (w - 18.) / 4., 34.);
+                if button(ui, last, "Remove", false) {
                     self.discard();
                 }
             }
@@ -4173,6 +4428,9 @@ impl Studio {
                     "These belong to the piece under the playhead.".into()
                 }
                 Page::Picture => "Blur and sharpening show in the exported file.".into(),
+                Page::Layers if self.pick == Pick::Inputs => {
+                    "Drag the overlay to move it, or its corner to resize it.".into()
+                }
                 Page::Layers => "Hold Alt to place a layer without snapping.".into(),
                 Page::Color => "Drag a wheel towards a colour. Double-click resets.".into(),
                 _ => String::new(),

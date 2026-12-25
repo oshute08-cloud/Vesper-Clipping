@@ -248,6 +248,11 @@ pub fn main(wish: &Wish) -> Done {
     }
     finish(&output, &wish.target)?;
     credit(&wish.target);
+    let lengths = (sources.iter()).map(|s| [0., s.frames as f64 / fps as f64]);
+    let clips: Vec<_> = (sources.iter().map(|s| s.path.clone()))
+        .zip(lengths)
+        .collect();
+    keep_inputs(&wish.target, &clips);
     Ok(())
 }
 

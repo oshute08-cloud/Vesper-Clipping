@@ -35,6 +35,8 @@ pub struct Extras {
     pub fresh: bool,
     /// Save the replay when a recording starts.
     pub lead: bool,
+    /// Remember keys and buttons for the input overlay.
+    pub inputs: bool,
 }
 impl Default for Extras {
     fn default() -> Self {
@@ -46,6 +48,7 @@ impl Default for Extras {
             notice: false,
             fresh: false,
             lead: false,
+            inputs: false,
         }
     }
 }
@@ -88,6 +91,7 @@ impl Extras {
             .env("VESPER_NOTICE", if self.notice { "1" } else { "0" })
             .env("VESPER_NO_OVERLAP", if self.fresh { "1" } else { "0" })
             .env("VESPER_LEAD", if self.lead { "1" } else { "0" })
+            .env("VESPER_INPUTS", if self.inputs { "1" } else { "0" })
             .env("VESPER_GAME", game(exe))
             .env("VESPER_NOTES", super::details::notes_file());
     }

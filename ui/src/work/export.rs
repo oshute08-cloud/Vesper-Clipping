@@ -483,7 +483,14 @@ fn finished(
         }
     }
     graph.push(format!("{first}{}[made]", look::backdrop(size, inner)));
-    let over = look::over(look, job.parts, &pace, (size, rate), ("[made]", next), work)?;
+    let over = look::over(
+        look,
+        job.parts,
+        (&pace, fps),
+        (size, rate),
+        ("[made]", next),
+        work,
+    )?;
     next += over.inputs.iter().filter(|a| *a == "-i").count();
     inputs.extend(over.inputs);
     graph.extend(over.graph);
@@ -781,6 +788,11 @@ pub fn main(order: &Order) -> Done {
     finish(&output, &target)?;
     if gif.is_none() {
         credit(&target);
+        if look.is_none() {
+            // Still a clip to edit again, so its inputs go along.
+            let one = |span: &Span| (source.clone(), span.map(|f| f as f64 / fps as f64));
+            keep_inputs(&target, &spans.iter().map(one).collect::<Vec<_>>());
+        }
     }
     tell();
     let name = target.strip_prefix(folder).unwrap_or(&target);

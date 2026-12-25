@@ -256,7 +256,7 @@ pub struct Over {
 pub fn over(
     look: &Look,
     parts: &[Part],
-    pace: &edit::Pace,
+    (pace, fps): (&edit::Pace, i64),
     ((width, height), rate): ((i64, i64), i64),
     (from, mut next): (&str, usize),
     work: &Path,
@@ -296,6 +296,19 @@ pub fn over(
             let start = pace.start(i) - before;
             cover(&mut made.graph, &mut at, color, start, before, after);
         }
+    }
+    if let Some(place) = &look.keys {
+        let frame = (width as f32, height as f32);
+        let ([x, y], made_of) = pressed(place, parts, (pace, fps), frame, rate, work)?;
+        made.inputs.extend(["-i".into(), made_of.into()]);
+        made.graph.push(format!(
+            "[{next}:v:0]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[keys]"
+        ));
+        made.graph.push(format!(
+            "{at}[keys]overlay=x={x}:y={y}:eof_action=repeat[under]"
+        ));
+        at = "[under]".into();
+        next += 1;
     }
     let spans = || parts.iter().map(|p| p.span);
     for (i, layer) in look.layers.iter().enumerate() {
@@ -376,6 +389,74 @@ pub fn over(
     }
     made.graph.push(format!("{at}format=yuv420p[out]"));
     Ok(made)
+}
+/// The input overlay as a video of its own, with a clear background, and where
+/// it lies.
+fn pressed(
+    place: &inputs::Place,
+    parts: &[Part],
+    (pace, fps): (&edit::Pace, i64),
+    (width, height): (f32, f32),
+    rate: i64,
+    work: &Path,
+) -> Done<([i64; 2], PathBuf)> {
+    use std::io::Write;
+    const LOST: Fail = Fail::Bad("The inputs of this clip are missing");
+    let track = inputs::Track::open(&place.file).ok_or(LOST)?;
+    let [x, y, w, _] = place.lies(width, height);
+    let mut board = inputs::Board::new(w.round() as usize).ok_or(Fail::Bad("No font"))?;
+    let output = work.join("keys.mov");
+    let mut args = words(&format!(
+        "-v error -xerror -nostdin -n -f rawvideo -pix_fmt rgba -s {}x{} -r {rate} -i pipe:0 \
+         -c:v qtrle -f mov",
+        board.width, board.height
+    ));
+    args.push(output.clone().into());
+    let mut child = Command::new(ffmpeg())
+        .args(args)
+        .creation_flags(QUIET)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut pipe = child.stdin.take().unwrap();
+    let count = ((pace.length() * rate as f64).round_ties_even() as i64).max(1);
+    let last = parts.iter().map(|p| p.span[1] - p.span[0]).sum::<i64>() - 1;
+    let (mut shown, mut pixels) = (None, vec![]);
+    let mut result = Ok(());
+    for n in 0..count {
+        // The frame that is on screen, not one between two frames.
+        let at = pace.frame((n as f64 + 0.01) / rate as f64) as i64;
+        let mut left = at.clamp(0, last);
+        let source = (parts.iter())
+            .find_map(|p| {
+                let long = p.span[1] - p.span[0];
+                let here = (left < long).then_some(p.span[0] + left);
+                left -= long;
+                here
+            })
+            .unwrap_or(0);
+        let pose = track.pose(source as f64 / fps as f64);
+        if shown.as_ref() != Some(&pose) {
+            board.plain(&pose, place.opacity as f32 / 100., &mut pixels);
+            shown = Some(pose);
+        }
+        result = pipe.write_all(&pixels);
+        if result.is_err() || CANCELLED.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    drop(pipe);
+    if CANCELLED.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Fail::Cancelled);
+    }
+    require(
+        child.wait()?.success() && result.is_ok(),
+        "Could not draw the inputs",
+    )?;
+    Ok(([x, y].map(|v| v.round() as i64), output))
 }
 /// A soft copy of the picture around one that keeps its full width.
 pub fn backdrop((width, height): (i64, i64), inner: (i64, i64)) -> String {

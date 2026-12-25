@@ -150,6 +150,10 @@ pub fn main(folder: &Path, request: Vec<(String, u64)>) -> Done {
     }
     finish(&output, &target)?;
     credit(&target);
+    let whole = |(path, first, last, _): &(PathBuf, i64, i64, _)| {
+        (path.clone(), [0., (last - first + 1) as f64 / fps as f64])
+    };
+    keep_inputs(&target, &parts.iter().map(whole).collect::<Vec<_>>());
     Ok(())
 }
 

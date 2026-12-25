@@ -534,6 +534,8 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             recent.pop_front();
         }
         job.extras.note(&name, kept, last, origin, clock, fps);
+        let clip = folder.join(&name);
+        (job.extras).keep_inputs(&clip, kept, last, origin, clock, fps);
         if !part {
             job.extras.covered(last);
         }

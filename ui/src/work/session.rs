@@ -305,6 +305,10 @@ impl Session {
             let event = |message: &str| self.event(message);
             scope.spawn(move || self.extras.listen(&event));
             scope.spawn(|| self.extras.hold_pad());
+            scope.spawn(|| {
+                let game = || self.target.lock().unwrap().pid;
+                self.extras.hold_inputs(game);
+            });
             scope.spawn(|| self.air.watch());
             let result = self.attempts(digits);
             self.extras.close();

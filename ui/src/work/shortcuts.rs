@@ -127,6 +127,8 @@ pub struct Extras {
     notes: Option<PathBuf>,
     marks: Mutex<VecDeque<i64>>,
     pub muted: Arc<AtomicBool>,
+    /// For the input overlay, when it was asked for.
+    inputs: Option<pressed::Pressed>,
     short: AtomicBool,
     listener: AtomicU32,
     /// Counts sounds. Only the newest one that waits is played.
@@ -159,6 +161,7 @@ impl Extras {
             notes: std::env::var_os("VESPER_NOTES").map(PathBuf::from),
             marks: Mutex::default(),
             muted: Arc::default(),
+            inputs: (read("VESPER_INPUTS") == "1").then(Default::default),
             short: AtomicBool::new(false),
             listener: AtomicU32::new(0),
             sounds: AtomicU64::new(0),
@@ -246,6 +249,13 @@ impl Extras {
                 self.play("refused");
             }
         });
+    }
+    /// Remember what is pressed while this process is in front.
+    pub fn hold_inputs(&self, game: impl Fn() -> u32) {
+        if let (Some(inputs), Some(notes)) = (&self.inputs, &self.notes) {
+            inputs.watch(&self.over, game);
+            pressed::tidy(notes);
+        }
     }
     pub fn close(&self) {
         self.over.open();
@@ -380,6 +390,23 @@ impl Extras {
     /// A clip up to this frame is safe on disk.
     pub fn covered(&self, last: i64) {
         self.covered.store(last, Ordering::Relaxed);
+    }
+    /// Keep what was pressed during a saved clip.
+    pub fn keep_inputs(
+        &self,
+        clip: &Path,
+        first: i64,
+        last: i64,
+        origin: i64,
+        clock: i64,
+        fps: i64,
+    ) {
+        if let (Some(inputs), Some(notes)) = (&self.inputs, &self.notes) {
+            let when = |slot: i64| {
+                origin + (i128::from(slot) * i128::from(clock) / i128::from(fps)) as i64
+            };
+            inputs.save(notes, clip, when(first), when(last + 1));
+        }
     }
     /// Remember the game and the bookmarks of a saved file.
     pub fn note(&self, file: &str, first: i64, last: i64, origin: i64, clock: i64, fps: i64) {

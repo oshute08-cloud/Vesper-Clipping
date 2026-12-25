@@ -450,6 +450,44 @@ class Export(unittest.TestCase):
             want = max(.02, 1-math.exp(-14*min(t, .45))*math.cos(20*min(t, .45)))
             self.assertAlmostEqual(tall(frames[1], k)/whole, want, delta=.09, msg=k)
 
+    def test_inputs_follow_cuts_and_speeds(self):
+        # W is held for source frames 60 to 89, and from 300 on. Then a controller.
+        w, a = 1 << 8, 1 << 12
+        times = [(0, 1, 0), (60, 1, w), (90, 1, 0), (300, 1, w), (420, 2, a)]
+        steps = [[round(f*1000/FPS), who, held, [0]*6] for f, who, held in times]
+        file = self.folder/'inputs of a clip.json'
+        file.write_text(json.dumps(dict(clip=str(self.source), steps=steps)))
+        keys = dict(file=str(file), size=25, x=50, y=50, opacity=100)
+        parts = [dict(span=[30, 150], fades=[[0, 0]]*3),
+                 dict(span=[270, 330], fades=[[0, 0]]*3, shot=dict(speed=50)),
+                 dict(span=[400, 480], fades=[[0, 0]]*3, shot=dict(hold=5))]
+        out = export(self.order([p['span'] for p in parts], parts=parts) | dict(look=dict(keys=keys)))
+        # The middle of W and of A on the controller, in a frame of 1920 by 1080.
+        unit = 480/9.9
+        left, top = 960-240, 540-480*5.2/9.9/2
+        spots = dict(w=(2.7, 1.35), a=(7.14, 2.74))
+        crops = ';'.join(f'[s{n}]crop=4:4:{int(left+x*unit)}:{int(top+y*unit)},scale=1:1:flags=area[{n}]'
+                         for n, (x, y) in spots.items())
+        raw = run_bytes([FF, '-v', 'error', '-i', out, '-filter_complex',
+                         f'[0:v]format=rgb24,split[sw][sa];{crops};[w][a]hstack[o]', '-map', '[o]', '-f', 'rawvideo', 'pipe:1'])
+        frames = [(raw[i:i+3], raw[i+3:i+6]) for i in range(0, len(raw), 6)]
+        self.assertEqual(len(frames), 60+60+30+40)
+        # The source frame of each finished one: normal, half speed, still, normal.
+        source = [30+2*n for n in range(60)]+[270+n for n in range(60)]+[400]*30+[400+2*n for n in range(40)]
+        for n, (f, (key, button)) in enumerate(zip(source, frames)):
+            if 60 <= f < 90 or 300 <= f < 420:
+                self.assertGreater(min(key), 200, (n, f))
+            elif f < 60 or 108 <= f < 300:
+                self.assertLess(max(key), 150, (n, f))
+            if f >= 446:
+                r, g, b = button
+                self.assertTrue(g > 180 and g > r+40 and g > b+60, (n, f, r, g, b))
+        out.unlink()
+        # Without its file there is a clear failure, never a video that lacks it.
+        file.unlink()
+        with self.assertRaises(Exception):
+            export(self.order([[0, 60]]) | dict(look=dict(keys=keys)))
+
     def test_a_frame_stands_still(self):
         plain = self.without_tool()
         for vesper in (VESPER, plain):
