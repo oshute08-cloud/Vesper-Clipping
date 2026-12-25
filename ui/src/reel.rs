@@ -43,11 +43,13 @@ pub struct Reel {
     held: bool,
     pointer: Option<Pos2>,
     switches: Option<Switches>,
+    film: Option<Film>,
     trial: studio::Trial,
 }
 impl Reel {
-    pub fn is_switching(&self) -> bool {
-        self.switches.is_some()
+    /// Whether pages should move as they do in use.
+    pub fn is_moving(&self) -> bool {
+        self.switches.is_some() || self.film.is_some()
     }
     /// Count tab switches and memory instead of rendering images.
     pub fn switching() -> Self {
@@ -57,6 +59,10 @@ impl Reel {
         }
     }
     pub fn point(&mut self, input: &mut RawInput) {
+        if let Some(film) = &self.film {
+            input.time = Some(film.clock);
+            return;
+        }
         if self.switches.is_some() {
             return;
         }
@@ -119,6 +125,10 @@ impl App {
                 s.draws += 1;
             }
             self.measure_switches(ctx);
+            return;
+        }
+        if self.reel.is_some() && std::env::var_os("VESPER_REVIEW_FILM").is_some() {
+            self.film(ctx);
             return;
         }
         let (Some(reel), Some(dir)) = (&mut self.reel, &self.review) else {
@@ -262,6 +272,88 @@ impl App {
         };
         movie.fullscreen = full;
         movie.review(name == "Player-clear");
+        self.draw(ctx);
+        ctx.request_repaint();
+    }
+}
+
+/// Renders animations one step at a time, on a clock of its own.
+struct Film {
+    clock: f64,
+    step: usize,
+    pending: bool,
+    drawn: usize,
+}
+/// Frames of each scene, and the time between two of them.
+const FRAMES: usize = 9;
+const PACE: f64 = 0.045;
+const SCENES: [&str; 6] = [
+    "settings-open",
+    "settings-close",
+    "mixer-open",
+    "mixer-close",
+    "dialog-open",
+    "dialog-close",
+];
+impl App {
+    fn film(&mut self, ctx: &Context) {
+        let dir = self.review.clone().unwrap();
+        let film = self.reel.as_mut().unwrap().film.get_or_insert(Film {
+            clock: 10.,
+            step: 0,
+            pending: false,
+            drawn: 0,
+        });
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        film.drawn += 1;
+        ctx.style_mut(|s| s.animation_time = 0.16);
+        let (scene, frame) = (film.step / FRAMES, film.step % FRAMES);
+        if let Some(image) = shot {
+            let bytes: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let (w, h) = (image.width() as u32, image.height() as u32);
+            let name = format!("{}-{frame}.png", SCENES[scene]);
+            image::save_buffer(dir.join(name), &bytes, w, h, image::ColorType::Rgba8)
+                .expect("write film frame");
+            film.step += 1;
+            film.pending = false;
+            // Let one scene settle before the next.
+            if frame + 1 == FRAMES {
+                film.clock += 2.;
+                film.drawn = 35;
+            } else {
+                film.clock += PACE;
+            }
+        } else if film.drawn > 40 && !film.pending && scene < SCENES.len() {
+            if frame == 0 {
+                let press = |ctx: &Context, r: Rect| bloom::pressed_at(ctx, r);
+                match SCENES[scene] {
+                    "settings-open" => self.settings = true,
+                    "settings-close" => self.settings = false,
+                    "mixer-open" => {
+                        self.tab = 2;
+                        press(ctx, rect(1100., 620., 190., 40.));
+                        self.recorder.mixer.open = true;
+                    }
+                    "mixer-close" => self.recorder.mixer.open = false,
+                    "dialog-open" => {
+                        press(ctx, rect(44., 720., 212., 42.));
+                        self.confirm_stop = true;
+                    }
+                    _ => self.confirm_stop = false,
+                }
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            self.reel.as_mut().unwrap().film.as_mut().unwrap().pending = true;
+        } else if scene == SCENES.len() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.quit = true;
+            return;
+        }
         self.draw(ctx);
         ctx.request_repaint();
     }

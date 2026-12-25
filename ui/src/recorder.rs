@@ -1257,16 +1257,12 @@ impl Recorder {
             let mut audio = widgets::section(ui, 4);
             let mut zone = widgets::section(ui, 0);
             let ui = &mut zone;
-            panel(
-                ui,
-                rect(
-                    24.,
-                    86.,
-                    872. + dx,
-                    if self.open { 694. + dy } else { 495. + dy },
-                ),
-            );
+            if !self.open || self.active {
+                panel(ui, rect(24., 86., 872. + dx, 495. + dy));
+            }
             if self.open && !self.active {
+                let area = rect(24., 86., 872. + dx, 694. + dy);
+                let ui = &mut bloom::unfold(ui, "windows", area);
                 self.hide_preview();
                 text(ui, 54., 134., "Choose a game window", 27., WHITE);
                 if button(ui, rect(538. + dx, 112., 152., 42.), "Back", false) {
@@ -1981,84 +1977,75 @@ impl Recorder {
         self.feedback = Some((Instant::now(), message));
     }
     pub fn dialog(&mut self, ctx: &Context) {
-        let dialog = Modal::new(Id::new("window-controls"))
-            .frame(
-                Frame::popup(&ctx.style())
-                    .corner_radius(18)
-                    .inner_margin(24)
-                    .fill(Color32::from_gray(25)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(360.);
-                ui.heading("Capture controls");
-                ui.label(self.audio_label());
-                ui.add_space(8.);
-                ui.label(self.message());
-                ui.add_space(12.);
-                let action = |ui: &mut Ui, label: &str| {
-                    ui.add_sized(
-                        [360., 40.],
-                        Button::new(RichText::new(label).size(16.)).corner_radius(15),
-                    )
-                    .clicked()
-                };
-                if self.buffering()
-                    && action(ui, &format!("Save replay    {}", self.hotkey.label()))
-                {
-                    self.command(false);
-                    self.controls = false;
+        let away = bloom::dialog(ctx, "window-controls", |ui| {
+            ui.set_width(360.);
+            ui.heading("Capture controls");
+            ui.label(self.audio_label());
+            ui.add_space(8.);
+            ui.label(self.message());
+            ui.add_space(12.);
+            let action = |ui: &mut Ui, label: &str| {
+                ui.add_sized(
+                    [360., 40.],
+                    Button::new(RichText::new(label).size(16.)).corner_radius(15),
+                )
+                .clicked()
+            };
+            if self.buffering() && action(ui, &format!("Save replay    {}", self.hotkey.label())) {
+                self.command(false);
+                self.controls = false;
+            }
+            if self.saved > 0 {
+                if action(ui, "Play latest clip") {
+                    self.open_file(true);
                 }
-                if self.saved > 0 {
-                    if action(ui, "Play latest clip") {
-                        self.open_file(true);
-                    }
-                    if action(ui, "Open clip folder") {
-                        self.open_file(false);
-                    }
+                if action(ui, "Open clip folder") {
+                    self.open_file(false);
                 }
-                if self.recording
-                    && action(
-                        ui,
-                        if self.paused {
-                            "Resume recording"
-                        } else {
-                            "Pause recording"
-                        },
-                    )
-                {
-                    self.toggle_pause();
-                    self.controls = false;
-                }
-                if self.recording && !self.paused && action(ui, "Split recording") {
-                    self.split_file();
-                    self.controls = false;
-                }
-                if self.recording && action(ui, self.stop_file_label()) {
-                    self.set_recording(false);
-                    self.controls = false;
-                }
-                if self.recording
-                    && action(
-                        ui,
-                        if self.replay_off {
-                            "Start replay"
-                        } else {
-                            "Stop replay · Keep recording"
-                        },
-                    )
-                {
-                    self.set_replay(self.replay_off);
-                    self.controls = false;
-                }
-                if self.active && action(ui, "Stop capture") {
-                    self.command(true);
-                    self.controls = false;
-                }
-                if action(ui, "Close") {
-                    self.controls = false;
-                }
-            });
-        if dialog.should_close() {
+            }
+            if self.recording
+                && action(
+                    ui,
+                    if self.paused {
+                        "Resume recording"
+                    } else {
+                        "Pause recording"
+                    },
+                )
+            {
+                self.toggle_pause();
+                self.controls = false;
+            }
+            if self.recording && !self.paused && action(ui, "Split recording") {
+                self.split_file();
+                self.controls = false;
+            }
+            if self.recording && action(ui, self.stop_file_label()) {
+                self.set_recording(false);
+                self.controls = false;
+            }
+            if self.recording
+                && action(
+                    ui,
+                    if self.replay_off {
+                        "Start replay"
+                    } else {
+                        "Stop replay · Keep recording"
+                    },
+                )
+            {
+                self.set_replay(self.replay_off);
+                self.controls = false;
+            }
+            if self.active && action(ui, "Stop capture") {
+                self.command(true);
+                self.controls = false;
+            }
+            if action(ui, "Close") {
+                self.controls = false;
+            }
+        });
+        if away {
             self.controls = false;
         }
     }

@@ -163,6 +163,9 @@ fn interaction(ui: &Ui, r: Rect, label: &str) -> Response {
         .interact(r, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    if response.clicked() {
+        bloom::pressed(ui, r);
+    }
     response
 }
 fn tween(ui: &Ui, id: Id, on: bool) -> f32 {
@@ -284,7 +287,9 @@ fn draw_button(ui: &mut Ui, r: Rect, label: String, lit: bool, shortcut: Option<
             ink,
         );
     } else if label == "Settings" {
-        icons::gear(p, r.left_center() + vec2(23., 0.), WHITE);
+        // The cog turns as Settings comes out of it.
+        let turn = 2.36 * active + 0.3 * hover;
+        icons::gear(p, r.left_center() + vec2(23., 0.), WHITE, turn);
         p.text(
             r.center() + vec2(12., 0.),
             Align2::CENTER_CENTER,
@@ -720,7 +725,7 @@ impl App {
         }
         surface(ui, rect(376. + dx * 0.5, 12., 648., 56.), 28, Surface::Bar);
         let tab_rect = |i: f32| rect(382. + dx * 0.5 + 129. * i, 18., 120., 44.);
-        let indicator = if self.review.is_some()
+        let indicator = if self.posed()
             || ui.style().animation_time == 0.
             || optics::Frame::get(ui.ctx()).light
             || !self.motion.initialized()
@@ -1742,41 +1747,39 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
     fn stop_dialog(&mut self, ctx: &Context) {
-        let frame = Frame::popup(&ctx.style())
-            .corner_radius(18)
-            .inner_margin(24)
-            .fill(Color32::from_gray(25));
-        let dialog = Modal::new(Id::new("confirm-stop"))
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(160))
-            .show(ctx, |ui| {
-                ui.set_width(385.);
-                ui.label(RichText::new("Stop recording and quit?").size(23.).color(WHITE));
-                ui.add_space(10.);
-                let warning = if self.window_active() {
-                    "Quitting stops window capture and any live stream, and discards unsaved history. Saved MP4 files stay on disk."
-                } else {
-                    "Quitting stops the simulated recording and clears all demo clips, edits and queued samples."
-                };
-                ui.label(RichText::new(warning).size(16.).color(MUTED));
-                ui.add_space(22.);
-                ui.horizontal(|ui| {
-                    let keep = Button::new(RichText::new("Keep open").size(17.)).corner_radius(14);
-                    let cancel = ui.add_sized([175.,42.], keep);
-                    if ui.memory(|m| m.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    if cancel.clicked() {
-                        self.confirm_stop = false;
-                    }
-                    let stop = Button::new(RichText::new("Stop and quit").size(17.))
-                        .fill(Color32::from_gray(64)).corner_radius(14);
-                    if ui.add_sized([198.,42.], stop).clicked() {
-                        self.quit_demo(ctx);
-                    }
-                });
+        let away = bloom::dialog(ctx, "confirm-stop", |ui| {
+            ui.set_width(385.);
+            ui.label(
+                RichText::new("Stop recording and quit?")
+                    .size(23.)
+                    .color(WHITE),
+            );
+            ui.add_space(10.);
+            let warning = if self.window_active() {
+                "Quitting stops window capture and any live stream, and discards unsaved history. Saved MP4 files stay on disk."
+            } else {
+                "Quitting stops the simulated recording and clears all demo clips, edits and queued samples."
+            };
+            ui.label(RichText::new(warning).size(16.).color(MUTED));
+            ui.add_space(22.);
+            ui.horizontal(|ui| {
+                let keep = Button::new(RichText::new("Keep open").size(17.)).corner_radius(14);
+                let cancel = ui.add_sized([175., 42.], keep);
+                if ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    self.confirm_stop = false;
+                }
+                let stop = Button::new(RichText::new("Stop and quit").size(17.))
+                    .fill(Color32::from_gray(64))
+                    .corner_radius(14);
+                if ui.add_sized([198., 42.], stop).clicked() {
+                    self.quit_demo(ctx);
+                }
             });
-        if dialog.should_close() {
+        });
+        if away {
             self.confirm_stop = false;
         }
     }
@@ -2259,11 +2262,7 @@ impl App {
                 let mut shell = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(design));
                 shell.set_clip_rect(design);
                 let time = ctx.input(|i| i.time);
-                #[cfg(windows)]
-                let moving = self.reel.as_ref().is_some_and(|r| r.is_switching());
-                #[cfg(not(windows))]
-                let moving = false;
-                let animated = (self.review.is_none() || moving)
+                let animated = !self.posed()
                     && shell.style().animation_time > 0.
                     && !optics::Frame::get(ctx).light;
                 let editing = self.draft.is_some();
@@ -2310,7 +2309,12 @@ impl App {
                         .layer_id(body)
                         .max_rect(page_rect),
                 );
-                content.set_clip_rect(page_rect);
+                // Settings comes out of a button in the header.
+                content.set_clip_rect(if page == motion::Page::Settings {
+                    design
+                } else {
+                    page_rect
+                });
                 #[cfg(windows)]
                 let picker = self.tab == 2
                     && (self.recorder.open
@@ -2345,6 +2349,7 @@ impl App {
                 });
                 if animated {
                     self.motion.remember(&content, time);
+                    self.motion.fold(&shell, time);
                 }
                 if !editing {
                     accessible_layer(ctx, layer, "footer", || self.footer(&mut shell));
@@ -2393,6 +2398,15 @@ impl App {
         if self.recorder.controls && !self.confirm_stop {
             self.recorder.dialog(ctx);
         }
+        bloom::ghosts(ctx);
+    }
+    /// Renders are taken from still pages, except when motion itself is reviewed.
+    fn posed(&self) -> bool {
+        #[cfg(windows)]
+        let moving = self.reel.as_ref().is_some_and(|r| r.is_moving());
+        #[cfg(not(windows))]
+        let moving = false;
+        self.review.is_some() && !moving
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {

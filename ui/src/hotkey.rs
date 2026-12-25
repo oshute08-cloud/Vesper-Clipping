@@ -133,44 +133,37 @@ impl Editor {
             None => ("Press a new clip shortcut", Some(*clip), Hotkey::default()),
             Some(i) => (extras::ACTIONS[i].0, extras.keys[i], extras::ACTIONS[i].2),
         };
-        let modal = Modal::new(Id::new("clip-key"))
-            .frame(
-                Frame::popup(&ctx.style())
-                    .corner_radius(18)
-                    .inner_margin(24)
-                    .fill(Color32::from_gray(25)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(394.);
-                ui.heading(heading);
-                ui.add_space(12.);
-                ui.label("Use F1–F10, or hold Ctrl or Alt with a letter or number.");
-                ui.label("You can also add Shift. Press Esc to cancel.");
-                ui.add_space(12.);
-                let now = now.map_or("None".into(), Hotkey::label);
-                ui.label(format!("Current shortcut    {now}"));
-                if !self.message.is_empty() {
-                    ui.colored_label(Color32::LIGHT_RED, &self.message);
+        let away = bloom::dialog(ctx, "clip-key", |ui| {
+            ui.set_width(394.);
+            ui.heading(heading);
+            ui.add_space(12.);
+            ui.label("Use F1–F10, or hold Ctrl or Alt with a letter or number.");
+            ui.label("You can also add Shift. Press Esc to cancel.");
+            ui.add_space(12.);
+            let now = now.map_or("None".into(), Hotkey::label);
+            ui.label(format!("Current shortcut    {now}"));
+            if !self.message.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.message);
+            }
+            ui.add_space(16.);
+            ui.horizontal(|ui| {
+                let label = if slot == 0 {
+                    "Reset to F8".into()
+                } else {
+                    format!("Use {}", usual.label())
+                };
+                if ui.button(label).clicked() {
+                    next = Some(usual);
                 }
-                ui.add_space(16.);
-                ui.horizontal(|ui| {
-                    let label = if slot == 0 {
-                        "Reset to F8".into()
-                    } else {
-                        format!("Use {}", usual.label())
-                    };
-                    if ui.button(label).clicked() {
-                        next = Some(usual);
-                    }
-                    if slot > 0 && ui.button("Turn off").clicked() {
-                        clear = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.open = false;
-                    }
-                });
+                if slot > 0 && ui.button("Turn off").clicked() {
+                    clear = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.open = false;
+                }
             });
-        if modal.should_close() {
+        });
+        if away {
             self.open = false;
         }
         if !self.open {

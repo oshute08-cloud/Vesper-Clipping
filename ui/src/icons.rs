@@ -122,13 +122,13 @@ pub fn section(p: &Painter, i: usize, c: Pos2, color: Color32) {
     }
 }
 
-pub fn gear(p: &Painter, c: Pos2, color: Color32) {
+pub fn gear(p: &Painter, c: Pos2, color: Color32, turn: f32) {
     let stroke = Stroke::new(1.55_f32, color);
     p.circle_stroke(c, 2.7, stroke);
     p.add(Shape::closed_line(
         (0..32)
             .map(|i| {
-                let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 32.);
+                let dir = Vec2::angled(turn + i as f32 * std::f32::consts::TAU / 32.);
                 c + dir * if i % 4 < 2 { 8.6 } else { 6.7 }
             })
             .collect(),

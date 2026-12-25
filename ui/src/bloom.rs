@@ -1,5 +1,7 @@
 //! Menus that grow out of the control that opened them and fold back into it.
 use super::*;
+use eframe::egui::epaint::ClippedShape;
+use std::sync::Arc;
 
 /// Seconds until a panel has settled, and until it is gone again.
 const OPENING: f32 = 0.38;
@@ -256,6 +258,199 @@ fn short(s: &str, n: usize) -> String {
     } else {
         s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
     }
+}
+
+/// Remember which control was pressed, so what it opens can grow out of it.
+pub fn pressed(ui: &Ui, r: Rect) {
+    let ctx = ui.ctx();
+    let map = ctx
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    pressed_at(ctx, map * r);
+}
+pub fn pressed_at(ctx: &Context, r: Rect) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(Id::new("pressed"), (r, now)));
+}
+fn source(ctx: &Context) -> Option<Rect> {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<(Rect, f64)>(Id::new("pressed")))
+        .filter(|(_, at)| now - at < 0.6)
+        .map(|(r, _)| r)
+}
+
+#[derive(Clone)]
+struct Dialog {
+    from: Rect,
+    goal: Rect,
+    at: f64,
+    /// When it was last on screen, and what was on it.
+    seen: u64,
+    shapes: Arc<Vec<ClippedShape>>,
+    leaving: Option<f64>,
+}
+impl Dialog {
+    /// Shrinks the whole dialog towards the control it came from.
+    fn place(&self, amount: f32) -> emath::TSTransform {
+        let small = (self.from.width() / self.goal.width().max(1.)).clamp(0.1, 1.);
+        let scale = lerp(small..=1., amount);
+        let at = self.from.center().lerp(self.goal.center(), amount);
+        emath::TSTransform::new(at.to_vec2() - self.goal.center().to_vec2() * scale, scale)
+    }
+}
+const DIALOGS: [&str; 3] = ["confirm-stop", "clip-key", "window-controls"];
+fn key(name: &str) -> Id {
+    Id::new(("dialog", name))
+}
+const EDGE: f32 = 26.;
+
+/// A question on glass, over a dimmed page. It grows out of the control that
+/// was pressed. Returns true when the user wants it gone.
+pub fn dialog(ctx: &Context, name: &'static str, add: impl FnOnce(&mut Ui)) -> bool {
+    let (now, screen, pass) = (
+        ctx.input(|i| i.time),
+        ctx.screen_rect(),
+        ctx.cumulative_pass_nr(),
+    );
+    let old = ctx
+        .data(|d| d.get_temp::<Dialog>(key(name)))
+        .filter(|d| d.leaving.is_none());
+    let first = old.is_none();
+    let mut state = old.unwrap_or_else(|| Dialog {
+        from: source(ctx)
+            .unwrap_or_else(|| Rect::from_center_size(screen.center(), vec2(300., 60.))),
+        goal: Rect::NOTHING,
+        at: now,
+        seen: 0,
+        shapes: Arc::default(),
+        leaving: None,
+    });
+    let amount = if still(ctx) {
+        1.
+    } else {
+        spring((now - state.at) as f32 / OPENING)
+    };
+    let id = Id::new(name);
+    let layer = LayerId::new(Order::Foreground, id);
+    let map = if state.goal.is_positive() {
+        state.place(amount)
+    } else {
+        emath::TSTransform::IDENTITY
+    };
+    ctx.set_transform_layer(layer, map);
+    if amount < 1. {
+        ctx.request_repaint();
+    }
+    let modal = Modal::new(id)
+        .frame(Frame::NONE)
+        .backdrop_color(Color32::TRANSPARENT)
+        .show(ctx, |ui| {
+            // Larger than the page, whatever the dialog's own movement is.
+            let all = (map.inverse() * screen).expand(screen.width() * 9.);
+            let mut dim = ui.painter().clone();
+            dim.set_clip_rect(all);
+            dim.rect_filled(
+                all,
+                0,
+                Color32::from_black_alpha((150. * amount.min(1.)) as u8),
+            );
+            ui.multiply_opacity((amount * 4.).min(1.));
+            if state.goal.is_positive() {
+                surface(ui, state.goal, 24, Surface::Panel);
+                let fill = Color32::from_black_alpha(96);
+                ui.painter().rect_filled(state.goal, 24, fill);
+            } else {
+                ui.set_opacity(0.);
+            }
+            Frame::NONE.inner_margin(EDGE).show(ui, add);
+        });
+    if state.goal != modal.response.rect {
+        state.goal = modal.response.rect;
+        ctx.request_repaint();
+    }
+    if first {
+        state.at = now;
+    }
+    state.seen = pass;
+    if !still(ctx) {
+        let mut shapes = vec![];
+        ctx.layer_painter(layer).for_each_shape(|s| {
+            let page = s.shape.visual_bounding_rect().width() >= state.goal.width() + 40.;
+            if !page && !matches!(s.shape, Shape::Callback(_)) {
+                shapes.push(s.clone());
+            }
+        });
+        state.shapes = Arc::new(shapes);
+    }
+    ctx.data_mut(|d| d.insert_temp(key(name), state));
+    modal.should_close()
+}
+/// Dialogs that were closed fold back into the control they came from.
+/// Call this after the dialogs of a frame.
+pub fn ghosts(ctx: &Context) {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    for name in DIALOGS {
+        let Some(mut state) = ctx.data(|d| d.get_temp::<Dialog>(key(name))) else {
+            continue;
+        };
+        if state.leaving.is_none() && state.seen >= pass {
+            continue;
+        }
+        let at = *state.leaving.get_or_insert(now);
+        let t = (now - at) as f32 / CLOSING;
+        if t >= 1. || still(ctx) {
+            ctx.data_mut(|d| d.remove::<Dialog>(key(name)));
+            continue;
+        }
+        ctx.request_repaint();
+        let layer = LayerId::new(Order::Foreground, Id::new(("ghost", name)));
+        ctx.set_transform_layer(layer, state.place((1. - t).powi(2)));
+        let mut painter = ctx.layer_painter(layer);
+        painter.set_opacity((1. - t).powf(1.4));
+        for s in state.shapes.iter() {
+            painter.set_clip_rect(s.clip_rect);
+            painter.add(s.shape.clone());
+        }
+        ctx.data_mut(|d| d.insert_temp(key(name), state));
+    }
+}
+
+/// A panel over part of the page which grows out of the control that was
+/// pressed. Returns the place for what is on it.
+pub fn unfold(ui: &mut Ui, name: &str, goal: Rect) -> Ui {
+    let ctx = ui.ctx().clone();
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let id = Id::new(("unfold", name));
+    let map = ctx
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    // (button, since, last pass)
+    let (from, at, _) = ctx
+        .data(|d| d.get_temp::<(Rect, f64, u64)>(id))
+        .filter(|s| s.2 + 2 >= pass)
+        .unwrap_or_else(|| {
+            let from = source(&ctx).map(|r| map.inverse() * r);
+            (from.unwrap_or(goal.shrink(goal.height() * 0.04)), now, pass)
+        });
+    ctx.data_mut(|d| d.insert_temp(id, (from, at, pass)));
+    let t = if still(&ctx) {
+        1.
+    } else {
+        ((now - at) as f32 / 0.42).clamp(0., 1.)
+    };
+    let shown = between(from, goal, spring(t));
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(ui.max_rect()));
+    child.scope(|ui| {
+        ui.multiply_opacity((t * 8.).min(1.));
+        let radius = lerp(from.height().min(60.) * 0.5..=20., (t * 2.).min(1.));
+        surface(ui, shown, radius as u8, Surface::Panel);
+    });
+    if t < 1. {
+        ctx.request_repaint();
+        child.set_clip_rect(shown.shrink(3.).intersect(ui.clip_rect()));
+        child.multiply_opacity(((t - 0.16) / 0.5).clamp(0., 1.));
+    }
+    child
 }
 
 /// A button that shows the current choice and opens its menu.

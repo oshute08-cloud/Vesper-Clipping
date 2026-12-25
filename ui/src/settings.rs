@@ -84,7 +84,14 @@ impl App {
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
         let (dx, dy) = extra(ui);
         let area = rect(24., 86., 1352. + dx, 694. + dy);
-        panel(ui, area);
+        let cog = rect(1250. + dx, 19., 123., 42.);
+        let still =
+            ui.style().animation_time == 0. || self.posed() || optics::Frame::get(ui.ctx()).light;
+        if still {
+            panel(ui, area);
+        } else {
+            self.motion.unfold(ui, area, cog);
+        }
         text(ui, 54., 128., "Settings", 27., WHITE);
         self.sections(ui, area);
     }
@@ -152,7 +159,7 @@ impl App {
                 .id_salt(("settings", self.section))
                 .max_rect(ui.max_rect()),
         );
-        child.set_opacity(p);
+        child.multiply_opacity(p);
         let lift = 14. * (1. - p);
         text(&child, x, 128. + lift, SECTIONS[self.section], 24., WHITE);
         text(&child, x, 156. + lift, ABOUT[self.section], 16., MUTED);

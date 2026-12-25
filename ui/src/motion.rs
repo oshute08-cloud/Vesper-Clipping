@@ -1,4 +1,8 @@
 //! Paint the previous page briefly, without running its widgets a second time.
+use super::{
+    bloom,
+    glass::{Surface, surface},
+};
 use eframe::egui::{epaint::ClippedShape, *};
 
 const DURATION: f64 = 0.21;
@@ -73,7 +77,24 @@ pub struct Motion {
     direction: f32,
     previous: Vec<ClippedShape>,
     interrupted: bool,
+    /// Settings: the panel, the button it grows out of, and how many shapes
+    /// of the page belong to the panel itself.
+    panel: Option<(Rect, Rect)>,
+    base: usize,
+    /// The page that `previous` was taken from.
+    kept: Option<Page>,
+    fold: Option<Fold>,
 }
+
+/// Settings on its way back into the button.
+struct Fold {
+    from: Rect,
+    to: Rect,
+    at: f64,
+    shapes: Vec<ClippedShape>,
+}
+const GROWING: f64 = 0.44;
+const FOLDING: f64 = 0.24;
 
 fn ease(t: f32) -> f32 {
     1. - (1. - t).powi(3)
@@ -85,7 +106,12 @@ impl Motion {
     }
 
     fn progress(&self, now: f64) -> f32 {
-        ((now - self.started) / DURATION).clamp(0., 1.) as f32
+        let duration = if self.page == Some(Page::Settings) {
+            GROWING
+        } else {
+            DURATION
+        };
+        ((now - self.started) / duration).clamp(0., 1.) as f32
     }
 
     pub fn settled(&self, now: f64) -> bool {
@@ -106,6 +132,27 @@ impl Motion {
             return;
         }
         let animate = enabled && self.page.is_some();
+        self.fold = None;
+        if self.page == Some(Page::Settings) {
+            let shown = self.unfolded(now);
+            let shapes = std::mem::take(&mut self.previous);
+            if let Some((area, button)) = self.panel.take()
+                && animate
+            {
+                self.fold = Some(Fold {
+                    from: shown,
+                    to: button,
+                    at: now,
+                    // Until Settings has settled these belong to the page before.
+                    shapes: if self.kept == self.page {
+                        shapes.into_iter().skip(self.base).collect()
+                    } else {
+                        vec![]
+                    },
+                });
+                debug_assert!(area.is_positive());
+            }
+        }
         let position = self.indicator(now);
         self.interrupted = animate && self.progress(now) < 1.;
         self.direction = match (self.page, page) {
@@ -126,7 +173,10 @@ impl Motion {
         }
         ui.ctx().request_repaint();
         let p = ease(t);
-        let offset = if self.direction == 0. {
+        let grows = page == Page::Settings;
+        let offset = if grows {
+            Vec2::ZERO
+        } else if self.direction == 0. {
             vec2(0., 13.)
         } else {
             vec2(23. * self.direction, 0.)
@@ -144,6 +194,9 @@ impl Motion {
                     .with_clip_rect(entry.clip_rect.translate(delta))
                     .add(shape);
             }
+        }
+        if grows {
+            return;
         }
         let zoom = 1. - 0.012 * (1. - p);
         let offset = offset + ui.max_rect().center().to_vec2() * (1. - zoom);
@@ -164,9 +217,74 @@ impl Motion {
         ));
     }
 
+    /// Where the Settings panel is now, on its way out of the button.
+    fn unfolded(&self, now: f64) -> Rect {
+        let Some((area, button)) = self.panel else {
+            return Rect::NOTHING;
+        };
+        bloom::between(button, area, bloom::spring(self.progress(now)))
+    }
+    /// Draw the glass of Settings and return a place for what is on it.
+    pub fn unfold(&mut self, ui: &mut Ui, area: Rect, button: Rect) {
+        let now = ui.input(|i| i.time);
+        let button = self.panel.map_or(button, |p| p.1);
+        self.panel = Some((area, button));
+        let shown = self.unfolded(now);
+        let t = self.progress(now);
+        let radius = lerp(button.height() * 0.5..=20., (t * 2.).min(1.));
+        ui.scope(|ui| {
+            ui.set_opacity((t * 9.).min(1.));
+            surface(ui, shown, radius as u8, Surface::Panel);
+        });
+        self.base = 0;
+        ui.painter().for_each_shape(|s| {
+            self.base += usize::from(!matches!(s.shape, Shape::Callback(_)));
+        });
+        if t < 1. {
+            ui.set_clip_rect(shown.shrink(3.).intersect(ui.clip_rect()));
+            ui.multiply_opacity(((t - 0.16) / 0.5).clamp(0., 1.));
+        }
+    }
+    /// Draw Settings folding back into its button, over the next page.
+    pub fn fold(&mut self, ui: &Ui, now: f64) {
+        let Some(fold) = &self.fold else {
+            return;
+        };
+        let t = ((now - fold.at) / FOLDING) as f32;
+        if t >= 1. {
+            self.fold = None;
+            return;
+        }
+        let ctx = ui.ctx();
+        ctx.request_repaint();
+        let layer = LayerId::new(Order::Foreground, Id::new("fold"));
+        let base = ctx
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        ctx.set_transform_layer(layer, base);
+        let mut top = Ui::new(
+            ctx.clone(),
+            Id::new("fold"),
+            UiBuilder::new().layer_id(layer).max_rect(ui.max_rect()),
+        );
+        let p = t * t * (3. - 2. * t);
+        let shown = bloom::between(fold.from, fold.to, p);
+        top.set_opacity(((1. - t) * 2.5).min(1.));
+        let radius = lerp(20.0..=fold.to.height() * 0.5, p);
+        surface(&top, shown, radius as u8, Surface::Panel);
+        let mut painter = top.painter().clone();
+        painter.set_opacity((1. - t * 2.4).max(0.).powi(2));
+        for entry in &fold.shapes {
+            painter
+                .with_clip_rect(entry.clip_rect.intersect(shown.shrink(3.)))
+                .add(entry.shape.clone());
+        }
+    }
+
     pub fn remember(&mut self, ui: &Ui, now: f64) {
         if self.progress(now) >= 1. {
             self.previous.clear();
+            self.kept = self.page;
             // Never retain private camera frames for an outgoing transition.
             if self.page == Some(Page::Tab(4)) {
                 return;

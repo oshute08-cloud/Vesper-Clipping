@@ -98,7 +98,7 @@ impl Editor {
         let x = area.left() + 24.;
         let end = area.right() - 24.;
         let y = area.top() + 22.;
-        panel(ui, area);
+        let ui = &mut bloom::unfold(ui, "mixer", area);
         text(ui, x, y + 20., "Audio mixer", 24., WHITE);
         if button(ui, rect(end - 126., y, 126., 40.), "Done", true) {
             self.open = false;
