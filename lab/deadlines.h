@@ -95,7 +95,7 @@ public:
         dest = replay::Pending{stamp, acquired, sample};
     }
 
-    void wake(Conversion& gpu, StripeReader* stripes, NvEncoder* encoder) {
+    void wake(Conversion& gpu, StripeReader* stripes, Encoder* encoder) {
         if (done()) return;
         const Tick t = now();
         if (t < deadline(next)) {

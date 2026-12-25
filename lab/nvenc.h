@@ -1,6 +1,6 @@
 #pragma once
 #include <nvEncodeAPI.h>
-#include "replay_pipe.h"
+#include "encoder.h"
 #include <algorithm>
 #include <semaphore>
 #include <thread>
@@ -8,7 +8,7 @@
 
 // Disposable P19/P20/P21 probe. The owner serializes all D3D and driver calls.
 // A waiter only observes registered completion events, in submission order.
-class NvEncoder {
+class NvEncoder final : public Encoder {
     struct Slot {
         winrt::handle event;
         NV_ENC_REGISTERED_PTR registered{};
@@ -216,8 +216,8 @@ class NvEncoder {
     }
 public:
     void open(ID3D11Device* device, Conversion& gpu, unsigned slots, unsigned level, int seconds,
-              unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output = nullptr,
-              unsigned bitrate = 40) {
+              unsigned resetInterval, const std::filesystem::path& dir, replay::Pipe* output,
+              unsigned bitrate) override {
         if (output) hz = output->rate;
         mbps = bitrate;
         sink = output;
@@ -285,8 +285,8 @@ public:
         if (!signal) winrt::throw_last_error();
         waiter = std::thread(&NvEncoder::observe,this);
     }
-    HANDLE event() const { return signal.get(); }
-    void collect() {
+    HANDLE event() const override { return signal.get(); }
+    void collect() override {
         if (waitFailed) throw std::runtime_error("NVENC completion event timeout");
         while (completed < submitted) {
             auto& s = ring[completed%count];
@@ -295,16 +295,16 @@ public:
             if (!reclaim(s.generation,completed,ready)) throw std::runtime_error("Invalid completion");
         }
     }
-    bool available() {
+    bool available() override {
         collect();
         if (restartEvery && submitted && submitted%restartEvery == 0) reconfigure();
         if (submitted-completed < count) return true;
         ++starved;
         return false;
     }
-    unsigned index() const { return submitted%count; }
-    bool marked(Tick slot) const { return sink && sink->marked(slot); }
-    void encode(Tick slot) {
+    unsigned index() const override { return submitted%count; }
+    bool marked(Tick slot) const override { return sink && sink->marked(slot); }
+    void encode(Tick slot) override {
         auto& s = ring[index()];
         if (s.mapped || s.ready.load()) throw std::runtime_error("Slot still busy");
         s.beforeMap = now();
@@ -350,7 +350,7 @@ public:
         peak = std::max(peak,submitted-completed);
         queued.release();
     }
-    void finish(const std::filesystem::path& dir) {
+    void finish(const std::filesystem::path& dir) override {
         flush();
         auto file = std::exchange(stream,nullptr);
         if (file && fclose(file)) throw std::runtime_error("Encoded output flush failed");
@@ -363,7 +363,7 @@ public:
                     p.index,p.bytes,p.slot,p.beforeMap,p.submit,p.returned,p.ready,p.released);
         if (fclose(out)) throw std::runtime_error("Encode trace flush failed");
     }
-    void report() const {
+    void report() const override {
         if (restartEvery) {
             printf("\"reconfigure_handles\":[");
             for (size_t i=0; i<handles.size(); ++i) printf("%s%lu",i ? "," : "",handles[i]);
@@ -378,7 +378,7 @@ public:
     }
     // Normal runs report failed destruction. During exception unwinding
     // continue releasing every resource without masking the original error.
-    unsigned close() noexcept {
+    unsigned close() noexcept override {
         unsigned failures = 0;
         if (waiter.joinable()) {
             if (!eos) {
@@ -413,5 +413,5 @@ public:
         if (driver && !FreeLibrary(std::exchange(driver,nullptr))) ++failures;
         return failures;
     }
-    ~NvEncoder() { close(); }
+    ~NvEncoder() override { close(); }
 };

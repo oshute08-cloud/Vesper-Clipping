@@ -27,6 +27,7 @@ static Tick now() {
 }
 #include "stripes.h"
 #include "nvenc.h"
+#include "windows_encoder.h"
 #include "replay_keys.h"
 struct Signal {
     winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
@@ -253,10 +254,26 @@ int wmain(int argc, wchar_t** argv) try {
     }
     std::unique_ptr<replay::Pipe> sink;
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
-    std::unique_ptr<NvEncoder> encoder;
+    std::unique_ptr<Encoder> encoder;
     if (native) {
-        encoder = std::make_unique<NvEncoder>();
-        encoder->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get(),mbps);
+        // NVENC first. Other cards are used through Windows.
+        wchar_t choice[16]{};
+        GetEnvironmentVariableW(L"VESPER_ENCODER",choice,16);
+        const auto start = [&](std::unique_ptr<Encoder> made) {
+            made->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get(),mbps);
+            encoder = std::move(made);
+        };
+        if (!continuous || wcscmp(choice,L"windows")) {
+            try { start(std::make_unique<NvEncoder>()); }
+            catch (const std::exception& e) {
+                if (!continuous) throw;
+                fprintf(stderr,"NVENC_MISSING %s\n",e.what());
+            } catch (const winrt::hresult_error&) {
+                if (!continuous) throw;
+                fprintf(stderr,"NVENC_MISSING\n");
+            }
+        }
+        if (!encoder) start(std::make_unique<WindowsEncoder>());
     }
     std::unique_ptr<StripeReader> stripes;
     if (inspect) stripes = std::make_unique<StripeReader>(d3d, seconds);
@@ -450,7 +467,7 @@ int wmain(int argc, wchar_t** argv) try {
     if (geometry && converted == 0) throw std::runtime_error("No converted geometry sample");
     if (session) session.Close();
     if (pool) pool.Close();
-    if (encoder && encoder->close()) throw std::runtime_error("NVENC teardown failed");
+    if (encoder && encoder->close()) throw std::runtime_error("Encoder teardown failed");
     if (stripes) stripes->write(std::filesystem::path(argv[6]).parent_path());
     if (!continuous) {
         if (samples.empty()) throw std::runtime_error("No frames");
