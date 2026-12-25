@@ -226,6 +226,20 @@ fn usual() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map_or("C:/".into(), PathBuf::from);
     base.join("Programs").join("Vesper")
 }
+impl Wish {
+    /// The same choices as before, for an update of the Vesper in a folder.
+    pub fn again(folder: PathBuf) -> Self {
+        let there = |i: usize| links().get(i).is_some_and(|l| l.is_file());
+        Self {
+            desktop: there(0),
+            menu: there(1),
+            // A copy that was only unpacked stays unknown to Windows.
+            known: installed().is_some_and(|i| i == folder),
+            folder,
+            ..Self::default()
+        }
+    }
+}
 /// Whether a folder can be used: empty, new, or an older Vesper.
 pub fn fits(folder: &Path) -> Result<(), &'static str> {
     if !folder.is_absolute() {

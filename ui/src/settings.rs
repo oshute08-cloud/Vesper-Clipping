@@ -715,6 +715,44 @@ impl App {
             return;
         };
         let folder = lib.root.clone();
+        // Vesper only goes online for this when it is asked.
+        use update::State;
+        let state = self.updates.state();
+        let version = env!("CARGO_PKG_VERSION");
+        let (hint, label) = match &state {
+            State::Idle => (
+                format!("This is version {version}. Asks GitHub once."),
+                "Check for updates",
+            ),
+            State::Checking => ("Asking GitHub…".into(), "Checking…"),
+            State::Newest => (format!("Version {version} is the newest."), "Check again"),
+            State::Found(r) => (format!("Version {} is there.", r.version), "Download"),
+            State::Loading(part) => (format!("Downloading {:.0}%", part * 100.), "Downloading…"),
+            State::Ready(_) if self.recorder.active => (
+                "Stop capture first. Vesper has to close for a moment.".into(),
+                "Update",
+            ),
+            State::Ready(_) => (
+                "Vesper closes for a moment and opens again.".into(),
+                "Update",
+            ),
+            State::Failed(why) => (why.clone(), "Try again"),
+        };
+        let lit = matches!(state, State::Found(_) | State::Ready(_));
+        if rows.button("Updates", &hint, label, lit) {
+            let ctx = rows.ui.ctx().clone();
+            let wake = move || ctx.request_repaint();
+            match state {
+                State::Checking | State::Loading(_) => {}
+                State::Found(release) => self.updates.load(release, wake),
+                State::Ready(setup) => {
+                    if !self.recorder.active && self.updates.apply(&setup).is_err() {
+                        self.notice = "The setup did not start".into();
+                    }
+                }
+                _ => self.updates.check(wake),
+            }
+        }
         let care = self.care.as_ref().map(|(task, job)| (*task, job.report()));
         for (name, hint, label, task) in [
             (

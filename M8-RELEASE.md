@@ -48,3 +48,11 @@ Capture and rendering stay in C++. Everything else that ran in Python is now par
 | Zip | 195 MB | 94 MB |
 
 Helpers pass raw pictures to each other through a plain pipe (`work::link`). The pipes of Rust's standard library would copy every picture through Vesper, which cost 40% of a core during a stream before it was found.
+
+## The installer and updates
+
+`lab\package.ps1` also makes `dist\VesperSetup.exe`, one file of about 105 MB. It is Vesper itself with everything else packed behind it (`ui/src/setup`), so it has the same glass and needs nothing else. It installs for one Windows account without administrator rights. The options are the folder, a desktop icon, the Start menu, starting with Windows and opening Vesper at the end. It unpacks a complete copy first and checks every file, so a failure leaves the old version in place. Windows lists it under installed apps, and removing it asks whether the settings should go too. Clips always stay.
+
+`VesperSetup.exe --quiet [--folder FOLDER] [--no-shortcuts]` installs without a window. The program is not signed, so Windows may warn about it the first time on another PC.
+
+**Settings → This PC → Check for updates** asks GitHub for the newest release, only when it is pressed. A release needs a tag such as `v0.9.1` and `VesperSetup.exe` as a file. The download has to match the size and SHA-256 that GitHub lists. The setup then replaces the program and opens it again. This works once the repository, or its releases, are public.

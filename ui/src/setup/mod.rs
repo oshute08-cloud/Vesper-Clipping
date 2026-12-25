@@ -44,6 +44,8 @@ struct Setup {
     glass: Option<optics::Program>,
     owner: usize,
     rounded: bool,
+    /// Started by Vesper itself: begins at once and opens it again.
+    update: bool,
     /// Pictures of every page go here, for review.
     review: Option<(PathBuf, usize, bool)>,
 }
@@ -83,6 +85,7 @@ pub fn main(args: &[std::ffi::OsString]) -> Option<i32> {
         return None;
     }
     let known = !has("--no-shortcuts");
+    let update = after("--update");
     if quiet {
         // For scripts and checks: no window, no questions.
         return Some(say(match (&leaving, &package) {
@@ -112,15 +115,19 @@ pub fn main(args: &[std::ffi::OsString]) -> Option<i32> {
         centered: true,
         ..Default::default()
     };
+    let updating = update.is_some();
     let made = eframe::run_native(
         "Vesper Setup",
         options,
         Box::new(move |cc| {
             // The same letters and colours as the app.
             let _ = App::new(&cc.egui_ctx);
-            let wish = Wish {
-                known,
-                ..Wish::default()
+            let wish = match update {
+                Some(folder) => Wish::again(folder),
+                None => Wish {
+                    known,
+                    ..Wish::default()
+                },
             };
             let page = if leaving.is_some() {
                 Page::Leave
@@ -142,6 +149,7 @@ pub fn main(args: &[std::ffi::OsString]) -> Option<i32> {
                 glass: (cc.gl.as_deref()).and_then(|gl| optics::Program::create(gl).ok()),
                 owner: 0,
                 rounded: false,
+                update: updating,
                 review: review.map(|to| (to, 0, false)),
             }))
         }),
@@ -416,6 +424,10 @@ impl Setup {
         ui.ctx().request_repaint();
         match result {
             Some(Ok(())) if self.leaving.is_some() => self.go(ui, Page::Gone),
+            Some(Ok(())) if self.update => {
+                self.open();
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
             Some(Ok(())) => self.go(ui, Page::Done),
             Some(Err(why)) => {
                 self.error = why;
@@ -466,6 +478,12 @@ impl Setup {
             ui.ctx().request_repaint();
         }
     }
+    fn open(&self) {
+        let exe = self.wish.folder.join("Vesper.exe");
+        let _ = std::process::Command::new(exe)
+            .current_dir(&self.wish.folder)
+            .spawn();
+    }
     fn done(&mut self, ui: &mut Ui, age: f32) {
         Self::seal(ui, age, true);
         middle(ui, 334., "Vesper is ready", 34., WHITE);
@@ -482,10 +500,7 @@ impl Setup {
         };
         if button(ui, rect(330., 428., 240., 54.), name, true) {
             if self.wish.open {
-                let exe = self.wish.folder.join("Vesper.exe");
-                let _ = std::process::Command::new(exe)
-                    .current_dir(&self.wish.folder)
-                    .spawn();
+                self.open();
             }
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
@@ -630,6 +645,9 @@ impl eframe::App for Setup {
                     ui.multiply_opacity(come);
                 }
                 let ui = &mut ui;
+                if self.update && self.page == Page::Welcome {
+                    self.begin(ui);
+                }
                 match self.page {
                     Page::Welcome => {
                         if age < 1.2 {
