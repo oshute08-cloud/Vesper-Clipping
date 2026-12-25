@@ -42,19 +42,6 @@ fn outcome(code: i32) -> &'static str {
         _ => "Export unavailable · Check the media tools",
     }
 }
-/// What the worker reads. It gets the finished colour table, so the preview's
-/// arithmetic exists only once.
-fn request(order: &Order) -> Vec<u8> {
-    let mut value = serde_json::to_value(order).expect("serialize export");
-    if let (Some(look), Some(fields)) = (
-        &order.look,
-        value.get_mut("look").and_then(|l| l.as_object_mut()),
-    ) {
-        fields.remove("grade");
-        fields.insert("lut".into(), look.grade.hex().into());
-    }
-    serde_json::to_vec(&value).expect("serialize export")
-}
 impl Queue {
     pub fn load(file: PathBuf) -> Self {
         Self {
@@ -108,11 +95,11 @@ impl Queue {
             && !capturing
             && let Some(order) = self.waiting.first()
         {
-            let input = request(order);
+            let input = serde_json::to_vec(order).expect("serialize export");
             self.note.clear();
             self.job = Some(join::Job::launch(
                 ctx,
-                "lab/export_edit.py",
+                "export",
                 vec![],
                 input,
                 "Preparing export".into(),

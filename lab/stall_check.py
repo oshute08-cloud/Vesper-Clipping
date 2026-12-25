@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from extras_check import seconds, wait
-from focus_check import BIN, HIDDEN, born
+from focus_check import SESSION, BIN, HIDDEN, born
 from live_check import signal
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +46,7 @@ def main():
         env = dict(os.environ, VESPER_CLIP_DIR=str(out), VESPER_PROFILE='120,40,30', VESPER_AUDIO='none',
                    VESPER_CLIP_KEY=str(0x779), VESPER_CLIP_IMAGE='0', VESPER_LIMIT='0', VESPER_START='replay',
                    VESPER_AUTO_SWITCH='0')
-        worker = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session.name, str(hwnd), str(counter.pid),
+        worker = sp.Popen([*SESSION, session.name, str(hwnd), str(counter.pid),
                            str(born(counter.pid)), '--owner', str(os.getpid())], env=env, cwd=ROOT, creationflags=HIDDEN)
         wait(lambda: 'armed' in text(), 20, 'capture')
         start = time.monotonic()

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Steps for each of red, green and blue. The same as GRID in lab/looks.py.
+/// Steps for each of red, green and blue.
 pub const GRID: usize = 33;
 
 /// Everything runs from -100 to 100 and does nothing at zero.
@@ -291,20 +291,6 @@ impl Grade {
         }
         out
     }
-    /// The table for the export worker, or nothing when it would do nothing.
-    pub fn hex(&self) -> String {
-        use std::fmt::Write;
-        if self.plain() {
-            return String::new();
-        }
-        let cube = self.file.as_deref().and_then(Cube::load);
-        let mut out = String::with_capacity(GRID * GRID * GRID * 12);
-        for v in self.table(cube.as_ref()).iter().flatten() {
-            let [a, b] = ((v * 65535.).round() as u16).to_le_bytes();
-            let _ = write!(out, "{a:02x}{b:02x}");
-        }
-        out
-    }
 }
 
 /// The table on the graphics card, made again only after a change.
@@ -345,7 +331,7 @@ mod tests {
     #[test]
     fn a_plain_grade_changes_nothing() {
         let g = style("Original");
-        assert!(g.plain() && g.fits() && g.hex().is_empty());
+        assert!(g.plain() && g.fits());
         for c in [[0.; 3], [1.; 3], [0.2, 0.5, 0.9]] {
             assert!(near(g.apply(c, None), c, 1e-4));
         }
@@ -428,6 +414,5 @@ mod tests {
         assert!(near(g.apply([0., 0.5, 1.], Some(&cube)), [0.5; 3], 1e-3));
         assert!(Cube::parse("LUT_3D_SIZE 2\n0 0 0\n").is_none());
         assert!(Cube::parse("LUT_3D_SIZE 99999999\n").is_none());
-        assert_eq!(style("Vivid").hex().len(), GRID.pow(3) * 12);
     }
 }

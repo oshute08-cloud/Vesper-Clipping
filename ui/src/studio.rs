@@ -237,68 +237,41 @@ fn tool(name: &str) -> Command {
 }
 /// Read the layout of a Vesper recording. Other files return None.
 fn inspect(path: &Path) -> Option<Clip> {
-    let read = |select: &str, entries: &str, format: &str| {
-        let mut probe = tool("ffprobe.exe");
-        if !select.is_empty() {
-            probe.args(["-select_streams", select]);
-        }
-        probe
-            .args(["-show_entries", entries, "-of", format])
-            .arg(path);
-        let output = probe.output().ok()?;
-        output.status.success().then_some(output.stdout)
-    };
-    let data = read(
-        "",
-        "stream=codec_type,codec_name,width,height,has_b_frames,avg_frame_rate,initial_padding:stream_tags=handler_name",
-        "json",
-    )?;
-    let data: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    let (video, audio) = data["streams"].as_array()?.split_first()?;
-    let fps = video["avg_frame_rate"]
-        .as_str()?
-        .strip_suffix("/1")?
-        .parse()
-        .ok()?;
-    if video["codec_name"] != "h264"
-        || video["width"] != 1920
-        || video["height"] != 1080
-        || video["has_b_frames"] != 0
-        || ![30, 60, 120, 144, 240].contains(&fps)
+    let streams = work::mp4::read(path).ok()?;
+    let (video, sounds) = streams.split_first()?;
+    let fps = video.fps()?;
+    if video.codec != "avc1"
+        || (video.width, video.height) != (1920, 1080)
+        || video.reordered
+        || !work::RATES.contains(&fps)
     {
         return None;
     }
     let mut names = vec![];
-    let mut streams = vec![];
-    for (i, stream) in audio.iter().enumerate() {
-        let name = stream["tags"]["handler_name"].as_str()?;
-        if stream["codec_type"] != "audio" || !(TRACKS.contains(&name) || (i == 0 && name == "Mix"))
-        {
+    let mut tracks = vec![];
+    for (i, sound) in sounds.iter().enumerate() {
+        let name = sound.name.as_str();
+        if sound.video || !(TRACKS.contains(&name) || (i == 0 && name == "Mix")) {
             return None;
         }
         if name != "Mix" {
             names.push(name.to_owned());
-            streams.push(listen::Source {
+            tracks.push(listen::Source {
                 stream: i as u32,
-                padding: stream["initial_padding"].as_u64().unwrap_or(0) as u32,
+                padding: sound.lead as u32,
             });
         }
     }
-    let packets = read("v:0", "packet=flags", "csv=p=0")?;
-    let mut frames = 0;
-    let mut keys = vec![];
-    for line in packets.split(|b| *b == b'\n').filter(|l| l.len() > 1) {
-        if line[0] == b'K' {
-            keys.push(frames);
-        }
-        frames += 1;
-    }
+    let frames = video.packets.len() as i64;
+    let keys: Vec<i64> = (0..frames)
+        .filter(|i| video.packets[*i as usize].key)
+        .collect();
     (frames > 0 && keys.first() == Some(&0)).then_some(Clip {
-        fps,
+        fps: fps as u32,
         frames,
         keys,
         names,
-        streams,
+        streams: tracks,
     })
 }
 /// The loudest sample in each short window, from 0 to 255.
@@ -359,10 +332,9 @@ fn usual_weights(names: &[String]) -> Vec<f32> {
 /// Ask the exporter how loud each track is in the recorded Mix.
 fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>> {
     use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
-    let mut child = Command::new(recorder::python())
+    let mut child = Command::new(std::env::current_exe().ok()?)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .current_dir(recorder::root())
-        .args(["-B", "lab/export_edit.py", "--weights"])
+        .args(["--work", "weights"])
         .arg(path)
         .args(names)
         .stdin(Stdio::piped())
@@ -1914,9 +1886,7 @@ impl Studio {
             self.change(|e| e.look.av1 = !e.look.av1);
         }
         if look.megabytes > 0 {
-            // The same budget as lab/looks.py.
-            let rate = f64::from(look.megabytes) * 8000. * 0.955 / seconds - 128.;
-            if rate < 350. {
+            if work::budget(look.megabytes, seconds).is_none() {
                 self.note = "Too long for this file size".into();
             } else if self.note == "Too long for this file size" {
                 self.note.clear();

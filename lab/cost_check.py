@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from extras_check import wait
-from focus_check import BIN, HIDDEN, born
+from focus_check import SESSION, BIN, HIDDEN, born
 from live_check import signal
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,7 +45,7 @@ def family(root):
         rows.append((entry.pid, entry.parent, entry.exe))
         more = kernel.Process32NextW(snap, ct.byref(entry))
     kernel.CloseHandle(snap)
-    found = {root: 'python.exe'}
+    found = {root: 'Vesper.exe'}
     for _ in range(4):
         found |= {pid: exe for pid, parent, exe in rows if parent in found}
     return found
@@ -105,7 +105,7 @@ def main():
         spans.append(measure('Nothing', 0))
         env = dict(os.environ, VESPER_CLIP_DIR=str(out), VESPER_PROFILE='120,40,60', VESPER_AUDIO='none',
                    VESPER_CLIP_KEY=str(0x779), VESPER_CLIP_IMAGE='0', VESPER_LIMIT='0', VESPER_START='replay')
-        worker = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session.name, str(hwnd), str(counter.pid),
+        worker = sp.Popen([*SESSION, session.name, str(hwnd), str(counter.pid),
                            str(born(counter.pid)), '--owner', str(os.getpid())], env=env, cwd=ROOT, creationflags=HIDDEN)
         wait(lambda: 'armed' in text(), 20, 'capture')
         time.sleep(2)

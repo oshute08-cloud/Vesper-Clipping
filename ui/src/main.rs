@@ -67,6 +67,8 @@ mod tray;
 mod walkthrough_tests;
 mod widgets;
 #[cfg(windows)]
+mod work;
+#[cfg(windows)]
 mod worker;
 use eframe::egui::*;
 use glass::{Surface, surface};
@@ -2035,13 +2037,11 @@ impl App {
                 let args = vec![task.into(), folder.clone().into()];
                 let message = "Working…".into();
                 let job =
-                    join::Job::launch(ui.ctx(), "lab/care.py", args, vec![], message, |code| {
-                        match code {
-                            0 => "",
-                            2 => "No backup found",
-                            4 => "Could not write to the clip folder",
-                            _ => "Did not finish",
-                        }
+                    join::Job::launch(ui.ctx(), "care", args, vec![], message, |code| match code {
+                        0 => "",
+                        2 => "No backup found",
+                        4 => "Could not write to the clip folder",
+                        _ => "Did not finish",
                     });
                 self.care = Some((task, job));
             }
@@ -2762,17 +2762,13 @@ impl App {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--watch-games")) {
-        let number = |i| std::env::args().nth(i).and_then(|v| v.parse::<u32>().ok());
-        if let Some(parent) = number(2) {
-            let lighter = match std::env::var("VESPER_PRIORITY").as_deref() {
-                Ok("game") => Some(true),
-                Ok("standard") => Some(false),
-                _ => None,
-            };
-            detect::watch(parent, lighter);
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.first().is_some_and(|a| a == "--work")
+            && let Some(name) = args.get(1).and_then(|a| a.to_str())
+        {
+            std::process::exit(work::main(name, &args[2..]));
         }
-        return Ok(());
     }
     #[cfg(windows)]
     let session = if std::env::var_os("VESPER_REVIEW_DIR").is_some() {

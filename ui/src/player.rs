@@ -87,48 +87,11 @@ pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
 // Only apply Vesper's stream layout to files with a verified Mix followed
 // by known isolated audio tracks. Leave ordinary imported videos alone.
 fn audio_tracks(path: &Path) -> Option<Vec<String>> {
-    use std::os::windows::process::CommandExt;
-    let output = std::process::Command::new(recorder::root().join(".tools/ffprobe.exe"))
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "mov",
-            "-show_entries",
-            "stream=index,codec_type:stream_tags=handler_name",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let data: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let streams = data["streams"].as_array()?;
-    if !(4..=5).contains(&streams.len()) || streams[0]["codec_type"] != "video" {
-        return None;
-    }
-    let mut tracks = Vec::new();
-    for (i, s) in streams.iter().enumerate().skip(1) {
-        let label = s["tags"]["handler_name"].as_str()?;
-        if s["index"] != i
-            || s["codec_type"] != "audio"
-            || !(if i == 1 {
-                label == "Mix"
-            } else {
-                TRACKS.contains(&label)
-            })
-        {
-            return None;
-        }
-        tracks.push(label.to_owned());
-    }
-    Some(tracks)
+    let streams = work::mp4::read(path).ok()?;
+    let (video, sounds) = streams.split_first()?;
+    let names: Vec<_> = sounds.iter().map(|s| s.name.clone()).collect();
+    let known = names.first()? == "Mix" && names[1..].iter().all(|n| TRACKS.contains(&n.as_str()));
+    (video.video && names.len() > 2 && known && sounds.iter().all(|s| !s.video)).then_some(names)
 }
 
 /// Return freed memory to Windows after a large release.

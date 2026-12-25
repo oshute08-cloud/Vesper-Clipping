@@ -52,7 +52,7 @@ pub fn check_folder(path: &Path) -> io::Result<()> {
     fs::remove_file(probe)
 }
 
-fn date(time: SystemTime) -> String {
+pub(super) fn date(time: SystemTime) -> String {
     use windows_sys::Win32::{
         Storage::FileSystem::FileTimeToLocalFileTime, System::Time::FileTimeToSystemTime,
     };
@@ -428,13 +428,15 @@ impl Library {
         let ctx = ctx.clone();
         let root = self.root.clone();
         std::thread::spawn(move || {
-            let result = std::process::Command::new(recorder::python())
-                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-                .current_dir(recorder::root())
-                .args(["-B", "lab/recover.py"])
-                .arg(root)
-                .stderr(std::process::Stdio::null())
-                .output()
+            let result = std::env::current_exe()
+                .and_then(|app| {
+                    std::process::Command::new(app)
+                        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                        .args(["--work", "recover"])
+                        .arg(root)
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                })
                 .ok()
                 .filter(|v| v.status.success())
                 .and_then(|v| {
@@ -1146,7 +1148,7 @@ impl Library {
         self.error.clear();
         self.joining = Some(join::Job::launch(
             ctx,
-            "lab/reel.py",
+            "reel",
             vec![self.root.clone().into()],
             input.into_bytes(),
             "Making a highlight reel…".into(),

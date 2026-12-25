@@ -6,7 +6,7 @@ The current executable is `target/release/Vesper.exe`. See [M3 audio and playbac
 
 The preview header shows the chosen window title immediately. Select the title to switch windows while stopped. Back and Esc cancel the picker. Disable preview releases the Windows compositor thumbnail without stopping replay. The UI checks the original window handle, PID and process creation time before displaying its current title. With **Find games** off, no window is ever selected for you. Only the numeric identity is retained for tray restore.
 
-Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo build --release --workspace`. Launch `target\release\Vesper.exe`. This development build needs the checkout at build time and runtime, the local Python 3.12 installation under LocalAppData, the pinned FFmpeg tools and an NVENC GPU. Leave the native executables in target/release.
+Build the native tools with `.\lab\build-counter.ps1` and the UI with `cargo build --release --workspace`. Launch `target\release\Vesper.exe`. This development build needs the checkout at build time and runtime, the pinned FFmpeg tools and an NVENC GPU. Leave the native executables in target/release.
 
 1. Open **Capture → Select game window**. The picker lists visible application windows, including non-games. Refresh after launching your game. Choose the intended window by process ID, executable and title.
 2. Select **Start replay** to capture the whole selected window, including any visible in-window overlays. With **Record desktop** off, keep it visible and at a fixed size, and nothing outside that window is recorded. Home, Library and Studio use actual clips. Live still shows demo content.

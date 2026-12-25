@@ -1,10 +1,9 @@
-<# Builds dist\Vesper, a folder that runs on a PC without Rust, Python or a
+<# Builds dist\Vesper, a folder that runs on a PC without Rust or a
    compiler, and a zip of it. Nothing is downloaded, signed or installed. #>
 param([switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $out = Join-Path $root 'dist\Vesper'
-$python = if (Test-Path "$root\.tools\python") { "$root\.tools\python" } else { "$env:LOCALAPPDATA\Python\pythoncore-3.12-64" }
 
 if (-not $NoBuild) {
     & "$PSScriptRoot\build-counter.ps1" | Select-String 'error|failed'
@@ -22,26 +21,11 @@ if (Test-Path $out) {
     if (-not (Test-Path "$out\package.json")) { throw "$out was not made by this script" }
     Remove-Item $out -Recurse -Force
 }
-$null = New-Item -ItemType Directory -Force "$out\lab", "$out\target\release", "$out\.tools\python", "$out\Licences"
+$null = New-Item -ItemType Directory -Force "$out\target\release", "$out\.tools", "$out\Licences"
 Copy-Item "$root\target\package\release\Vesper.exe" $out
 foreach ($n in 'wgc', 'audio', 'enhance', 'stream', 'read_text') { Copy-Item "$root\target\release\$n.exe" "$out\target\release" }
-foreach ($n in 'ffmpeg', 'ffprobe') { Copy-Item "$root\.tools\$n.exe" "$out\.tools" }
-$scripts = 'care', 'export_edit', 'extras', 'join_parts', 'live_stream', 'looks', 'measure', 'recover', 'reel', 'replay', 'rtmp',
-    'selected', 'smart_cut', 'sound', 'titles'
-foreach ($n in $scripts) { Copy-Item "$root\lab\$n.py" "$out\lab" }
+Copy-Item "$root\.tools\ffmpeg.exe" "$out\.tools"
 
-# The parts of Python that the scripts use.
-foreach ($n in 'python.exe', 'python3.dll', 'python312.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item "$python\$n" "$out\.tools\python" }
-$skip = 'site-packages', 'test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', '__pycache__', 'venv'
-robocopy "$python\Lib" "$out\.tools\python\Lib" /E /XD $skip /NFL /NDL /NJH /NJS /NP | Out-Null
-if ($LASTEXITCODE -ge 8) { throw 'Could not copy Python' }
-robocopy "$python\DLLs" "$out\.tools\python\DLLs" /E /XF '_test*' '_tk*' 'tcl*' 'tk*' '*.ico' '*.cat' /NFL /NDL /NJH /NJS /NP | Out-Null
-if ($LASTEXITCODE -ge 8) { throw 'Could not copy Python' }
-$global:LASTEXITCODE = 0
-# Compiled once here, so that the first start is quick and nothing is written later.
-& "$out\.tools\python\python.exe" -m compileall -q --invalidation-mode unchecked-hash "$out\.tools\python\Lib" "$out\lab"
-
-Copy-Item "$python\LICENSE.txt" "$out\Licences\Python.txt"
 & "$out\.tools\ffmpeg.exe" -hide_banner -L | Set-Content "$out\Licences\FFmpeg.txt" -Encoding utf8
 & "$out\.tools\ffmpeg.exe" -version | Add-Content "$out\Licences\FFmpeg.txt" -Encoding utf8
 Push-Location $root
@@ -61,7 +45,7 @@ Copy-Item "$PSScriptRoot\Install.cmd" $out
 
 $version = (Get-Item "$out\Vesper.exe").VersionInfo.ProductVersion
 $hashes = [ordered]@{}
-Get-ChildItem $out -Recurse -File | Where-Object { $_.FullName -notlike "*\python\Lib\*" } | Sort-Object FullName |
+Get-ChildItem $out -Recurse -File | Sort-Object FullName |
     ForEach-Object { $hashes[$_.FullName.Substring($out.Length + 1)] = (Get-FileHash $_.FullName).Hash }
 [ordered]@{ version = $version; files = $hashes } | ConvertTo-Json | Set-Content "$out\package.json" -Encoding utf8
 

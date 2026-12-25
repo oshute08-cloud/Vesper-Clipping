@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from focus_check import BIN, HIDDEN, born
+from focus_check import SESSION, BIN, HIDDEN, born
 from replay import FF, PROBE
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +75,7 @@ def main():
                    VESPER_CHIME='0', VESPER_GAME='Test Game', VESPER_NOTES=str(clips/'notes.jsonl'),
                    VESPER_CLIP_DIR=str(clips), VESPER_PROFILE='120,25,30', VESPER_AUDIO='none',
                    VESPER_CLIP_KEY=str(CLIP), VESPER_CLIP_IMAGE='0', VESPER_LIMIT='0', VESPER_START='replay')
-        worker = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session.name, str(hwnd), str(counter.pid),
+        worker = sp.Popen([*SESSION, session.name, str(hwnd), str(counter.pid),
                            str(born(counter.pid)), '--owner', str(os.getpid())], env=env, cwd=ROOT,
                           creationflags=HIDDEN)
 

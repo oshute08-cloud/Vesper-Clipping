@@ -1,0 +1,661 @@
+//! Exports one Studio edit to a new file. The source is only ever read.
+//!
+//! Spans are half-open ranges of source frames, in order. Exact mode encodes
+//! the picture again only where a cut falls between keyframes, and everywhere
+//! if that is not possible. Copy mode keeps the recorded packets, so every
+//! span must start on a keyframe. Sound is cut on the sample grid and encoded
+//! once in both modes. A look renders one finished video for sharing instead.
+use super::{media::*, *};
+use crate::export::Order;
+use edit::{Fade, Look, Sound};
+use std::{ffi::OsString, io::Write};
+
+const RATE: i64 = sound::RATE;
+type Span = [i64; 2];
+/// A range, and the fades of each track inside it.
+struct Part {
+    span: Span,
+    fades: Vec<Fade>,
+}
+
+fn sample(frame: i64, fps: i64) -> i64 {
+    (frame as f64 * RATE as f64 / fps as f64).round_ties_even() as i64
+}
+
+/// Measure how loud each separate track is in the recorded Mix. The mixer's
+/// levels are not stored in the clip. Without them a rebuilt Mix would change
+/// tracks that the edit left alone.
+pub fn recorded_mix(path: &Path, names: &[&str]) -> Done<Vec<f64>> {
+    let game = names.contains(&"Game");
+    let usual = |name: &&str| {
+        if game && sound::quieter(name) {
+            0.5
+        } else {
+            1.
+        }
+    };
+    let mut weights: Vec<f64> = names.iter().map(usual).collect();
+    let mut tracks = vec![];
+    for i in 0..=names.len() {
+        // Average both sides explicitly. FFmpeg's own way changes the level.
+        let mono = if i > 0 && names[i - 1] == "Mic" {
+            "anull"
+        } else {
+            "pan=mono|c0=.5*c0+.5*c1"
+        };
+        tracks.push(samples(path, i, mono)?);
+    }
+    let count = tracks.iter().map(Vec::len).min().unwrap_or(0);
+    if count == 0 {
+        return Ok(weights);
+    }
+    let dot = |a: &[i16], b: &[i16]| -> f64 {
+        let all = a[..count].iter().zip(&b[..count]);
+        all.map(|(a, b)| i64::from(*a) * i64::from(*b)).sum::<i64>() as f64
+    };
+    let (mix, tracks) = tracks.split_first().unwrap();
+    // A track that is practically silent says nothing about its level.
+    let heard: Vec<usize> = (0..tracks.len())
+        .filter(|i| dot(&tracks[*i], &tracks[*i]) / count as f64 > 100.)
+        .collect();
+    let mut rows: Vec<Vec<f64>> = heard
+        .iter()
+        .map(|i| {
+            let others = heard.iter().map(|j| dot(&tracks[*i], &tracks[*j]));
+            others.chain([dot(&tracks[*i], mix)]).collect()
+        })
+        .collect();
+    for c in 0..rows.len() {
+        let size = |r: &usize| rows[*r][c].abs();
+        let pivot = (c..rows.len())
+            .max_by(|a, b| size(a).total_cmp(&size(b)))
+            .unwrap();
+        rows.swap(c, pivot);
+        let lead = rows[c][c];
+        if lead.abs() < 1. {
+            return Ok(weights);
+        }
+        rows[c].iter_mut().for_each(|v| *v /= lead);
+        let base = rows[c].clone();
+        for (r, row) in rows.iter_mut().enumerate() {
+            let factor = row[c];
+            if r != c {
+                row.iter_mut()
+                    .zip(&base)
+                    .for_each(|(a, b)| *a -= factor * b);
+            }
+        }
+    }
+    for (i, row) in heard.iter().zip(&rows) {
+        let level = row[row.len() - 1];
+        weights[*i] = ((level * 100.).round() / 100.).clamp(0., 2.);
+    }
+    Ok(weights)
+}
+
+/// The filters for the sound, and the tracks they produce with their labels.
+struct Heard {
+    graph: Vec<String>,
+    tracks: Vec<(String, String)>,
+}
+/// What the sound of an edit is made from.
+struct Job<'a> {
+    source: &'a Path,
+    names: &'a [String],
+    sounds: &'a [Sound],
+    parts: &'a [Part],
+    fps: i64,
+    frames: i64,
+}
+impl Job<'_> {
+    fn sound(&self, name: &str) -> &Sound {
+        self.sounds.iter().find(|s| s.name == name).unwrap()
+    }
+    /// `input` is the number of FFmpeg's input with the recording. The parts
+    /// cover the same frames as the picture, but neighbours stay separate so
+    /// that each keeps its own fades.
+    fn graph(&self, input: usize) -> Done<Heard> {
+        let (fps, parts) = (self.fps, self.parts);
+        let routes: Vec<&str> = self
+            .names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| *n != "Mix")
+            .collect();
+        let kept: Vec<&str> = routes
+            .iter()
+            .copied()
+            .filter(|n| !self.sound(n).muted)
+            .collect();
+        let changed = kept.len() != routes.len()
+            || routes.iter().any(|n| self.sound(n).level != 100)
+            || parts.iter().any(|p| p.fades.iter().any(|f| *f != [0, 0]));
+        let mut graph = vec![];
+        let cut = |graph: &mut Vec<String>, name: &str, label: &str| {
+            let track = self.names.iter().position(|n| n == name).unwrap();
+            let pads: String = (0..parts.len()).map(|k| format!("[{label}{k}]")).collect();
+            graph.push(format!(
+                "[{input}:a:{track}]apad,atrim=end_sample={},asplit={}{pads}",
+                sample(self.frames, fps),
+                parts.len()
+            ));
+            let fades = self.sounds.iter().position(|s| s.name == name);
+            for (k, part) in parts.iter().enumerate() {
+                let [a, b] = part.span;
+                let (start, end) = (sample(a, fps), sample(b, fps));
+                let [rise, fall] = fades
+                    .and_then(|i| part.fades.get(i))
+                    .copied()
+                    .unwrap_or_default();
+                let mut shape = String::new();
+                if rise > 0 {
+                    let length = sample(a + rise, fps) - start;
+                    shape += &format!(",afade=t=in:ss=0:ns={length}");
+                }
+                if fall > 0 {
+                    let at = sample(b - fall, fps);
+                    shape += &format!(",afade=t=out:ss={}:ns={}", at - start, end - at);
+                }
+                graph.push(format!(
+                    "[{label}{k}]atrim=start_sample={start}:end_sample={end},\
+                     asetpts=PTS-STARTPTS{shape}[{label}{k}c]"
+                ));
+            }
+            let pads: String = (0..parts.len()).map(|k| format!("[{label}{k}c]")).collect();
+            graph.push(format!("{pads}concat=n={}:v=0:a=1[{label}]", parts.len()));
+        };
+        let has_mix = self.names.iter().any(|n| n == "Mix");
+        let rebuilt = has_mix && changed && kept.len() > 1;
+        let weights = if rebuilt {
+            recorded_mix(self.source, &routes)?
+        } else {
+            vec![1.; routes.len()]
+        };
+        let mut tracks = vec![];
+        for (i, name) in kept.iter().enumerate() {
+            cut(&mut graph, name, &format!("t{i}x"));
+            let level = f64::from(self.sound(name).level) / 100.;
+            let limit = if level > 1. {
+                ",alimiter=latency=1"
+            } else {
+                ""
+            };
+            let gain = format!("volume={level}:precision=float{limit}");
+            tracks.push((name.to_string(), format!("[t{i}]")));
+            if rebuilt {
+                let wide = if *name == "Mic" {
+                    "pan=stereo|c0=c0|c1=c0,"
+                } else {
+                    ""
+                };
+                let at = routes.iter().position(|r| r == name).unwrap();
+                graph.push(format!("[t{i}x]asplit=2[t{i}y][t{i}z]"));
+                graph.push(format!("[t{i}y]{gain}[t{i}]"));
+                graph.push(format!(
+                    "[t{i}z]{wide}volume={}:precision=float[m{i}]",
+                    weights[at] * level
+                ));
+            } else {
+                graph.push(format!("[t{i}x]{gain}[t{i}]"));
+            }
+        }
+        if kept.len() > 1 {
+            if rebuilt {
+                let all: String = (0..kept.len()).map(|i| format!("[m{i}]")).collect();
+                graph.push(format!(
+                    "{all}amix=inputs={}:normalize=0,alimiter=latency=1[mix]",
+                    kept.len()
+                ));
+            } else {
+                cut(&mut graph, "Mix", "mix");
+            }
+            tracks.insert(0, ("Mix".into(), "[mix]".into()));
+        }
+        Ok(Heard { graph, tracks })
+    }
+}
+
+/// Filters that join exact frame ranges as [v], and their inputs.
+fn cut_video(source: &Path, spans: &[Span], fps: i64) -> (Vec<String>, Args) {
+    let (mut graph, mut inputs, mut all) = (vec![], vec![], String::new());
+    for (i, [a, b]) in spans.iter().enumerate() {
+        if *a > 0 {
+            let at = (*a as f64 - 0.5) / fps as f64;
+            inputs.extend(words(&format!("-ss {at:.6}")));
+        }
+        let length = (b - a + 2) as f64 / fps as f64;
+        inputs.extend(words(&format!("-t {length:.6}")));
+        inputs.extend(input(source));
+        graph.push(format!(
+            "[{i}:v:0]trim=end_frame={},setpts=N/({fps}*TB)[v{i}]",
+            b - a
+        ));
+        all += &format!("[v{i}]");
+    }
+    // Number frames after joining. A one-frame span has no known duration, so
+    // the next one would otherwise replace it.
+    graph.push(format!(
+        "{all}concat=n={}:v=1:a=0,setpts=N/({fps}*TB),fps={fps}[v]",
+        spans.len()
+    ));
+    (graph, inputs)
+}
+
+/// Decoded frames through the graphics tool, as a pipe for the encoder.
+struct Finisher {
+    children: Vec<Child>,
+}
+impl Finisher {
+    fn start(inputs: &Args, graph: &[String], args: &Args) -> Done<(Self, Stdio)> {
+        let (frames, raw) = link()?;
+        let decoder = Command::new(ffmpeg())
+            .args(words("-v error -xerror -nostdin -n -filter_threads 4"))
+            .args(inputs)
+            .arg("-filter_complex")
+            .arg(format!("{};[v]format=nv12[raw]", graph.join(";")))
+            .args(words("-map [raw] -f rawvideo pipe:1"))
+            .creation_flags(QUIET)
+            .stdin(Stdio::null())
+            .stdout(raw)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut all = Self {
+            children: vec![decoder],
+        };
+        let (pictures, output) = link()?;
+        let made = Command::new(tool("enhance.exe"))
+            .args(args)
+            .creation_flags(QUIET)
+            .stdin(frames)
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Fail::Tool)?;
+        all.children.push(made);
+        Ok((all, pictures))
+    }
+    /// Whether the tool made every frame it was asked for.
+    fn finish(&mut self) -> Done {
+        if ended(&self.children[1], Duration::from_secs(30)) && self.children[1].wait()?.success() {
+            Ok(())
+        } else {
+            Err(Fail::Tool)
+        }
+    }
+}
+impl Drop for Finisher {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// One finished video with a single sound track.
+fn finished(
+    job: &Job,
+    look: &Look,
+    spans: &[Span],
+    work: &Path,
+    output: &Path,
+    simple: bool,
+) -> Done {
+    let (fps, source) = (job.fps, job.source);
+    let count: i64 = spans.iter().map(|[a, b]| b - a).sum();
+    let speed = f64::from(look.speed) / 100.;
+    let seconds = count as f64 / fps as f64 / speed;
+    let timeout = 180 + (count as f64 / fps as f64) as i64 * 20;
+    let (mut kilobits, mut short) = (0, i64::from(look.height));
+    let mut rate = fps.min(look.rate.into());
+    if look.megabytes > 0 {
+        let (most, side, best) = look::budget(look.megabytes, seconds).ok_or(Fail::TooLong)?;
+        (kilobits, short, rate) = (most, short.min(side), rate.min(best));
+    }
+    let size = look::canvas(&look.shape, short);
+    let total = ((seconds * rate as f64).round_ties_even() as i64).max(1);
+    let plan = look::plan(look, size, spans, fps, rate, total);
+    let (pictures, cuts) = cut_video(source, spans, fps);
+    let inner = plan.as_ref().map_or(size, |p| p.size);
+    let tool = match &plan {
+        Some(plan) if !simple => Some(plan.arguments(work)?),
+        _ => None,
+    };
+    let (mut graph, mut inputs, first, mut next);
+    if tool.is_some() {
+        graph = vec![];
+        inputs = words(&format!(
+            "-f rawvideo -pix_fmt nv12 -s {}x{} -r {rate} -color_range tv -colorspace bt709 \
+             -i pipe:0",
+            inner.0, inner.1
+        ));
+        first = "[0:v]".to_string();
+        next = 1;
+    } else {
+        let stand_in = match &plan {
+            Some(plan) => plan.stand_in(work)? + ",",
+            None => String::new(),
+        };
+        first = format!("[v]{stand_in}setpts=PTS/{speed},fps={rate},");
+        (graph, inputs, next) = (pictures.clone(), cuts.clone(), spans.len());
+    }
+    let last = look::frame_filters(look, size, inner, work)?;
+    graph.push(format!("{first}{last}[out]"));
+    let mut heard = false;
+    if !job.names.is_empty() {
+        inputs.extend(input(source));
+        let sound = job.graph(next)?;
+        next += 1;
+        graph.extend(sound.graph);
+        if let Some(((name, label), rest)) = sound.tracks.split_first() {
+            let pace = if look.speed == 100 {
+                String::new()
+            } else {
+                look::tempo(speed) + ","
+            };
+            let right = i32::from(name != "Mic");
+            graph.push(format!("{label}{pace}pan=stereo|c0=c0|c1=c{right}[heard]"));
+            graph.extend(rest.iter().map(|(_, l)| format!("{l}anullsink")));
+            heard = true;
+        }
+    }
+    let mut label = "[heard]";
+    if let Some(song) = &look.song {
+        require(song.fits() && song.file.is_file(), "The song is missing")?;
+        inputs.extend(words("-vn -protocol_whitelist file"));
+        if song.from > 0. {
+            inputs.extend(words(&format!("-ss {:.3}", song.from)));
+        }
+        inputs.extend(["-i".into(), song.file.clone().into_os_string()]);
+        let start = f64::from(song.at).min(seconds);
+        let length = seconds - start;
+        let rise = if song.at > 0. { 0.15 } else { 0.02 };
+        let fall = f64::from(song.fade).min(length);
+        let delay = (start * 1000.) as i64;
+        graph.push(format!(
+            "[{next}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=duration={length:.3},afade=t=in:d={rise},\
+             afade=t=out:st={:.3}:d={:.3},volume={}:precision=float,adelay={delay}:all=1[song]",
+            length - fall,
+            fall.max(0.001),
+            f64::from(song.level) / 100.
+        ));
+        if heard {
+            let clip = f64::from(song.clip) / 100.;
+            graph.push(format!(
+                "[heard]volume={clip}:precision=float[under];[under][song]amix=inputs=2:\
+                 normalize=0:duration=first,alimiter=limit=0.95:latency=1[both]"
+            ));
+        } else {
+            graph.push(format!(
+                "[song]apad=whole_dur={seconds:.3},alimiter=limit=0.95:latency=1[both]"
+            ));
+            heard = true;
+        }
+        label = "[both]";
+    }
+    let sound = if heard {
+        let rate = if kilobits > 0 { look::AUDIO } else { 192 };
+        words(&format!("-map {label} -c:a aac -b:a {rate}k -ar {RATE}"))
+    } else {
+        words("-an")
+    };
+    let limit = u64::from(look.megabytes) * 1_000_000;
+    for _ in 0..3 {
+        // Filters may use more threads here. Capture is off during exports.
+        let mut args = words("-v error -xerror -nostdin -n -filter_threads 6");
+        args.extend(inputs.iter().cloned());
+        args.extend(["-filter_complex".into(), graph.join(";").into()]);
+        args.extend(words("-map [out]"));
+        args.extend(sound.iter().cloned());
+        args.extend(look::encoder(kilobits, rate, short, look.av1));
+        args.extend(words(&format!("{COLOURS} -movflags +faststart -f mp4")));
+        args.push(output.into());
+        if let Some(tool) = &tool {
+            let (mut frames, pictures) = Finisher::start(&cuts, &pictures, tool)?;
+            let result = encode(args, (total, rate), timeout, Pictures::Pipe(pictures), work);
+            if matches!(result, Err(Fail::Bad(_))) {
+                // Without pictures the encoder fails too. Blame the first.
+                frames.finish()?;
+            }
+            result?;
+            frames.finish()?;
+        } else {
+            encode(args, (total, rate), timeout, Pictures::Files, work)?;
+        }
+        let made = fs::metadata(output)?.len();
+        if limit == 0 || made <= limit {
+            say("Checking export");
+            return look::check(output, size, rate, total, heard, look.av1);
+        }
+        kilobits = (kilobits as f64 * limit as f64 / made as f64 * 0.95) as i64;
+        fs::remove_file(output)?;
+    }
+    Err(Fail::TooLong)
+}
+
+/// Check that the parts cover exactly the picture's spans.
+fn check_parts(order: &Order) -> Done<Vec<Part>> {
+    if order.parts.is_empty() {
+        let whole = |span: &Span| Part {
+            span: *span,
+            fades: vec![],
+        };
+        return Ok(order.spans.iter().map(whole).collect());
+    }
+    let mut joined: Vec<Span> = vec![];
+    for part in &order.parts {
+        let [a, b] = part.span;
+        let fits = |f: &Fade| f[0] >= 0 && f[1] >= 0 && f[0] + f[1] <= b - a;
+        require(
+            a < b && part.fades.len() == order.sounds.len() && part.fades.iter().all(fits),
+            "Invalid fades",
+        )?;
+        match joined.last_mut() {
+            Some(last) if last[1] == a => last[1] = b,
+            _ => joined.push(part.span),
+        }
+    }
+    require(
+        joined == order.spans && order.parts.len() <= edit::MOST_PIECES,
+        "The fades do not match the picture",
+    )?;
+    Ok(order
+        .parts
+        .iter()
+        .map(|p| Part {
+            span: p.span,
+            fades: p.fades.clone(),
+        })
+        .collect())
+}
+
+pub fn main(order: &Order) -> Done {
+    let (source, folder) = (&order.source, &order.folder);
+    let (fps, frames, spans) = (i64::from(order.fps), order.frames, &order.spans);
+    require(
+        source.is_absolute() && folder.is_absolute() && folder.is_dir(),
+        "Unknown folder",
+    )?;
+    require(
+        (1..=edit::MOST_PIECES).contains(&spans.len()) && frames > 0,
+        "Nothing to export",
+    )?;
+    let mut end = 0;
+    for [a, b] in spans {
+        require(end <= *a && a < b && *b <= frames, "Invalid cuts")?;
+        end = *b;
+    }
+    let key = stamp(source)?;
+    require(key.size == order.bytes, "The clip has changed")?;
+    let found = layout(source, frames)?;
+    require(found.fps == fps, "The clip has changed")?;
+    for name in found.names.iter().filter(|n| *n != "Mix") {
+        let sound = order.sounds.iter().find(|s| s.name == *name);
+        require(sound.is_some_and(|s| s.level <= 200), "Unknown sound")?;
+    }
+    let parts = check_parts(order)?;
+    if let Some(look) = &order.look {
+        require(!order.copy && look.fits(), "Invalid look")?;
+    }
+    // The same edit always gets the same name, so a repeat cannot duplicate it.
+    let choices = serde_json::json!([
+        source.file_name().map(|n| n.to_string_lossy()),
+        key.size,
+        key.written,
+        fps,
+        spans,
+        order.copy,
+        order.sounds,
+        order.parts,
+        order.look
+    ]);
+    let kind = match &order.look {
+        None => "Edit",
+        Some(look) if look.shape == "tall" => "Vertical",
+        Some(_) => "Share",
+    };
+    let name = fingerprint(&choices.to_string());
+    let target = folder.join(format!("{kind}-{name}.mp4"));
+    if target.exists() {
+        return Err(Fail::Exists);
+    }
+    let count: i64 = spans.iter().map(|[a, b]| b - a).sum();
+    let seconds = count as f64 / fps as f64;
+    // Room for a copy, or for the encoder's ceiling.
+    let room = if order.copy {
+        key.size
+    } else {
+        (seconds * 110e6 / 8.) as u64
+    };
+    if free_space(folder)? < room + (256 << 20) {
+        return Err(Fail::Space);
+    }
+    say("Preparing export");
+    let work = Scratch::new(folder, "edit")?;
+    let output = work.0.join("edit.partial");
+    let job = Job {
+        source,
+        names: &found.names,
+        sounds: &order.sounds,
+        parts: &parts,
+        fps,
+        frames,
+    };
+    if let Some(look) = &order.look {
+        let result = finished(&job, look, spans, &work.0, &output, false);
+        if matches!(result, Err(Fail::Tool)) {
+            checkpoint()?;
+            say("Finishing without the GPU tool");
+            let _ = fs::remove_file(&output);
+            finished(&job, look, spans, &work.0, &output, true)?;
+        } else {
+            result?;
+        }
+    } else {
+        editable(&job, order, count, folder, &output)?;
+    }
+    require(stamp(source)? == key, "The clip has changed")?;
+    finish(&output, &target)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    say(&format!("Saved {name}"));
+    Ok(())
+}
+/// A clip like the recording, with its separate sound tracks.
+fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) -> Done {
+    let (fps, source, spans) = (job.fps, job.source, &order.spans);
+    let listing = Passing(folder.join(format!(".edit-{}.ffconcat", unique())));
+    let mut starts = vec![0];
+    let (mut graph, mut used) = (vec![], 1);
+    let (mut inputs, mut video);
+    let mut cutter = None;
+    if order.copy {
+        let streams = mp4::read(source)?;
+        let mut list = fs::File::create_new(&listing.0)?;
+        // Only this absolute path enters the list. Escape its quotes.
+        let name = source.to_str().ok_or(Fail::Bad("Unusual path"))?;
+        let name = name.replace('\\', "/").replace('\'', r"'\''");
+        list.write_all(b"ffconcat version 1.0\n")?;
+        let mut at = 0;
+        for [a, b] in spans {
+            let key = streams[0].packets.get(*a as usize).is_some_and(|p| p.key);
+            require(key, "A cut is between keyframes")?;
+            let time = |frame: f64| frame / fps as f64;
+            write!(
+                list,
+                "file '{name}'\ninpoint {:.6}\noutpoint {:.6}\n",
+                time(*a as f64 + 0.25),
+                time(*b as f64 - 0.25)
+            )?;
+            starts.push(at);
+            at += b - a;
+        }
+        inputs = words("-protocol_whitelist file -f concat -safe 0 -auto_convert 0 -i");
+        inputs.push(listing.0.clone().into());
+        let step = format!("N/({fps}*TB)");
+        video = words(&format!(
+            "-map 0:v:0 -c:v copy -bsf:v setts=pts={step}:dts={step}:duration=1/({fps}*TB)"
+        ));
+    } else {
+        match cut::Cutter::new(source, fps, spans) {
+            Ok(made) => {
+                starts = made.starts();
+                inputs = words(&format!("-f h264 -r {fps} -i pipe:0"));
+                video = words("-map 0:v:0 -c:v copy");
+                cutter = Some(made);
+            }
+            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+            Err(_) => {
+                (graph, inputs) = cut_video(source, spans, fps);
+                used = spans.len();
+                video = words(&format!(
+                    "-map [v] -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 21 -b:v 0 \
+                     -maxrate 100M -bufsize 200M -bf 0 -g {fps} -profile:v high \
+                     -pix_fmt yuv420p {COLOURS}"
+                ));
+            }
+        }
+    }
+    let mut made: Vec<String> = vec![];
+    if !job.names.is_empty() {
+        inputs.extend(input(source));
+        let sound = job.graph(used)?;
+        graph.extend(sound.graph);
+        for (name, label) in sound.tracks {
+            video.extend([OsString::from("-map"), label.into()]);
+            made.push(name);
+        }
+    }
+    if made.is_empty() {
+        video.push("-an".into());
+    } else {
+        let names: Vec<_> = made.iter().map(String::as_str).collect();
+        video.extend(sound::describe(&names).into_iter().map(Into::into));
+        video.extend(words(&format!("-c:a aac -ar {RATE}")));
+    }
+    let mut args = words("-v error -xerror -nostdin -n -filter_threads 1");
+    args.extend(inputs);
+    if !graph.is_empty() {
+        args.extend(["-filter_complex".into(), graph.join(";").into()]);
+    }
+    args.extend(video);
+    args.extend(words(&format!(
+        "-video_track_timescale {} -f mp4",
+        fps * 1000
+    )));
+    args.push(output.into());
+    let timeout = 180 + count / fps * 20;
+    let mut feed = cutter.map(|mut c| move |pipe: &mut _| c.feed(pipe));
+    let from = match &mut feed {
+        Some(feed) => Pictures::Feed(feed),
+        None => Pictures::Files,
+    };
+    encode(args, (count, fps), timeout, from, folder)?;
+    say("Checking export");
+    let result = layout(output, count)?;
+    require(
+        (result.fps, &result.names) == (fps, &made),
+        "The result does not match",
+    )?;
+    check_frames(output, fps, count, &starts)
+}

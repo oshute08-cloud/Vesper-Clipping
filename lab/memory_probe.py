@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from independent_check import created
-from replay import HIDDEN, ROOT
+from replay import BIN, HIDDEN, ROOT
 
 kernel, user = ct.WinDLL('kernel32', use_last_error=True), ct.WinDLL('user32')
 kernel.OpenEventW.restype = kernel.OpenProcess.restype = kernel.CreateToolhelp32Snapshot.restype = ct.c_void_p
@@ -108,7 +108,7 @@ def run(clip, profile, audio, extra, settle, quick):
             folder.mkdir()
             env = dict(os.environ, VESPER_PROFILE=profile, VESPER_AUDIO=audio, VESPER_CLIP_DIR=work,
                        VESPER_CLIP_KEY=str(3 << 8 | ord('J')), **extra)
-            bridge = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', name, str(hwnd), str(player.pid),
+            bridge = sp.Popen([BIN/'Vesper.exe', '--work', 'session', name, str(hwnd), str(player.pid),
                                str(created(player.pid)), '--owner', str(os.getpid())],
                               env=env, creationflags=HIDDEN, stderr=sp.PIPE, text=True)
 

@@ -1,6 +1,6 @@
 # Audio and playback
 
-Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1` and keep `audio.exe` alongside `wgc.exe`. The checkout, Python and pinned FFmpeg tools are still required.
+Use `target/release/Vesper.exe`. Build the helpers with `.\lab\build-counter.ps1` and keep `audio.exe` alongside `wgc.exe`. The checkout and the pinned FFmpeg tools are still required.
 
 ## Recording
 
@@ -17,7 +17,7 @@ Scroll through one continuous grid. Search and favourites stay above it. Open a 
 
 ## Implementation and evidence
 
-Each active source has a WASAPI helper tied to both the capture worker and Python bridge. Windows supplies 48 kHz signed stereo PCM and QPC timestamps in 100 ns units. The bridge keeps the requested history plus 40 seconds, bounded at 200 packets and 192,000 PCM bytes per retained second per source, separate from the compressed video arena. A snapshot uses the actual first and last video slots, including the preceding keyframe. Each slot covers 400 samples. Untrusted timestamps are rejected. Short gaps are padded and overlaps trimmed. Named pipes feed FFmpeg on save without writing raw audio files. Video stays stream copied. The writer checks track order, codec, sample rate, channel count, start, duration and the 120 Hz video grid before publishing.
+Each active source has a WASAPI helper tied to both the capture worker and session process (`Vesper.exe --work session`). Windows supplies 48 kHz signed stereo PCM and QPC timestamps in 100 ns units. The bridge keeps the requested history plus 40 seconds, bounded at 200 packets and 192,000 PCM bytes per retained second per source, separate from the compressed video arena. A snapshot uses the actual first and last video slots, including the preceding keyframe. Each slot covers 400 samples. Untrusted timestamps are rejected. Short gaps are padded and overlaps trimmed. Named pipes feed FFmpeg on save without writing raw audio files. Video stays stream copied. The writer checks track order, codec, sample rate, channel count, start, duration and the 120 Hz video grid before publishing.
 
 - Run the regular verify command for synthetic tone isolation, clock alignment, wrap, the video grid and scrolling. A separate 60 s fixture produced 7,200 video frames with zero grid errors and all four AAC streams in about 1.38 s of writer time. This is a synthetic measurement.
 - `py -3.12 -B lab/audio_probe.py` plays a quiet three-second synthetic tone and captures only its own player tree. The 600 Hz component measured 40.61 against 0.04 at 900 Hz. The sampled second needed zero padding.

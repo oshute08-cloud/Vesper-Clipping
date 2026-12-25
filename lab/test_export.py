@@ -1,20 +1,54 @@
 """Export numbered frames and timed clicks, then read both back."""
 from array import array
 import hashlib
+import json
 import math
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
 import tempfile
+import time
 import unittest
-from unittest import mock
 
-import export_edit
-import looks
-import smart_cut
-from export_edit import export
-from join_parts import streams
-from replay import FF, PROBE
+from replay import BIN, FF, PROBE, ROOT
+
+VESPER = BIN/'Vesper.exe'
+GRID = 33
+FAILURES = {2: FileExistsError, 4: OSError, 5: ValueError, 6: InterruptedError, 7: OverflowError}
+
+
+def export(order, vesper=VESPER, cancel=None):
+    """Run the export worker as the window does."""
+    child = sp.Popen([vesper, '--work', 'export'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+    child.stdin.write(json.dumps(order).encode()+b'\n')
+    child.stdin.flush()
+    if cancel is not None:
+        time.sleep(cancel)
+        child.stdin.close()
+    out = child.stdout.read().decode().split('\n')
+    error = child.stderr.read().decode()
+    code = child.wait()
+    child.stdin.close()
+    child.stdout.close()
+    child.stderr.close()
+    if code:
+        raise FAILURES.get(code, RuntimeError)(error)
+    return Path(order['folder'])/next(line[6:] for line in out if line.startswith('Saved '))
+
+
+def streams(path, frames):
+    names = run_text([PROBE, '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream_tags=handler_name',
+                      '-of', 'csv=p=0', path]).split()
+    return FPS, names
+
+
+def cube(folder, colour):
+    """A colour table file. `colour` maps red, green and blue from 0 to 1."""
+    rows = [colour(r/(GRID-1), g/(GRID-1), b/(GRID-1)) for b in range(GRID) for g in range(GRID) for r in range(GRID)]
+    path = folder/f'{abs(hash(str(rows[1:9])))}.cube'
+    path.write_text(f'LUT_3D_SIZE {GRID}\n'+'\n'.join('%f %f %f' % row for row in rows))
+    return dict(file=str(path), amount=100)
 
 FPS, FRAMES = 120, 480
 CLICKS = [12000*k+3000 for k in range(16)]
@@ -101,7 +135,7 @@ class Export(unittest.TestCase):
     def order(self, spans, copy=False, parts=(), **sounds):
         full = [dict(name=n, muted=False, level=100) | sounds.get(n, {}) for n in ('Game', 'Mic', 'Discord')]
         return dict(source=str(self.source), folder=str(self.folder), bytes=self.source.stat().st_size,
-                    fps=FPS, frames=FRAMES, spans=spans, copy=copy, sounds=full, parts=list(parts))
+                    title='', fps=FPS, frames=FRAMES, spans=spans, copy=copy, sounds=full, parts=list(parts))
 
     def check(self, spans, copy):
         out = export(self.order(spans, copy))
@@ -138,31 +172,21 @@ class Export(unittest.TestCase):
         return [line.split(',')[-1].strip() for line in out.splitlines() if line[0] != '#']
 
     def test_exact_cuts_copy_everything_after_the_next_keyframe(self):
-        spans = [(37, 151), (203, 204), (239, 480)]
-        with mock.patch.object(smart_cut, 'encode_head', wraps=smart_cut.encode_head) as heads:
-            out = self.check(spans, False)
-        self.assertEqual(sorted(c.args[2:4] for c in heads.call_args_list), [(37, 120), (203, 204), (239, 240)])
+        out = self.check([(37, 151), (203, 204), (239, 480)], False)
         before, after = self.packets(self.source), self.packets(out)
         self.assertEqual(after[83:114], before[120:151])
         self.assertEqual(after[116:], before[240:])
+        # The others were encoded again.
+        self.assertFalse(set(after[:83]+after[114:116]) & set(before))
 
     def test_exact_cuts_fall_back_to_a_full_encode(self):
-        with mock.patch.object(smart_cut, 'encode_head', side_effect=smart_cut.Unsupported):
-            self.check([(38, 151), (299, 480)], False)
+        # Most of these frames come before a keyframe.
+        out = self.check([(5, 119), (125, 239), (362, 479)], False)
+        self.assertFalse(set(self.packets(out)) & set(self.packets(self.source)))
 
-    def test_picture_rules_ignore_display_hints_only(self):
-        plain = bytes.fromhex('67640033ac2b200f0044fcb80b5010101400000fa0000ea60210')
-        timed = bytes.fromhex('67640033ac2b200f0044fcb80b5010101400000fa0000ea60380000009896800000303938702ef288f8e1524')
-        self.assertEqual(smart_cut.picture_rules(plain), smart_cut.picture_rules(timed))
-        other = bytearray(plain)
-        other[6] ^= 0x10
-        self.assertNotEqual(smart_cut.picture_rules(plain), smart_cut.picture_rules(bytes(other)))
-        with self.assertRaises(smart_cut.Unsupported):
-            smart_cut.picture_rules(plain[:6])
-
-    def look(self, spans=((0, 240),), **choices):
-        out = export(self.order([list(s) for s in spans]) | dict(look=choices))
-        info = run_text([looks.PROBE, '-v', 'error', '-count_packets', '-show_entries',
+    def look(self, spans=((0, 240),), vesper=VESPER, **choices):
+        out = export(self.order([list(s) for s in spans]) | dict(look=choices), vesper)
+        info = run_text([PROBE, '-v', 'error', '-count_packets', '-show_entries',
                          'stream=width,height,avg_frame_rate,nb_read_packets', '-of', 'csv=p=0', out]).split()
         return out, info
 
@@ -207,7 +231,7 @@ class Export(unittest.TestCase):
         size = w*h
         neutral = bytes([128])*(size//2)
         video = b''.join(gray[i*size:(i+1)*size]+neutral for i in range(n))
-        made = sp.run([looks.TOOL, 'in', '1920,1080', 'out', '1920,1080', 'step', '2', 'shutter', '2'],
+        made = sp.run([BIN/'enhance.exe', 'in', '1920,1080', 'out', '1920,1080', 'step', '2', 'shutter', '2'],
                       input=video, stdout=sp.PIPE, check=True, timeout=60).stdout
         self.assertEqual(len(made), 6*size*3//2)
         middle = range(size//2+400, size//2+1500, 4)
@@ -232,13 +256,11 @@ class Export(unittest.TestCase):
 
     def test_grade_table_and_enlarging(self):
         # A table that swaps black and white, red fastest.
-        steps = range(looks.GRID)
-        table = array('H', (round(65535*(1-c/(looks.GRID-1))) for b in steps for g in steps for r in steps
-                            for c in (r, g, b)))
+        swap = cube(self.folder, lambda r, g, b: (1-r, 1-g, 1-b))
         shade = lambda path: run_bytes([FF, '-v', 'error', '-i', path, '-frames:v', '1', '-vf',
                                         'scale=16:1:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1'])
         plain = shade(self.look()[0])
-        out, info = self.look(height=2160, lut=table.tobytes().hex())
+        out, info = self.look(height=2160, grade=swap)
         self.assertEqual(info[0], '3840,2160,60/1,120')
         for a, b in zip(plain, shade(out)):
             self.assertAlmostEqual(a, 255-b, delta=14)
@@ -246,10 +268,8 @@ class Export(unittest.TestCase):
     def test_size_limit_holds(self):
         out, _ = self.look(((0, 480),), megabytes=1)
         self.assertLessEqual(out.stat().st_size, 1_000_000)
-        self.assertEqual(looks.budget(10, 60), (1145, 480, 30))
-        self.assertEqual(looks.budget(50, 60)[1:], (1080, 60))
-        with self.assertRaises(looks.TooLong):
-            looks.budget(10, 300)
+        with self.assertRaises(OverflowError):
+            self.look(((0, 480),), megabytes=1, speed=25)
 
     def test_modern_codec_keeps_the_limit(self):
         out, _ = self.look(((0, 480),), megabytes=1, av1=True)
@@ -257,43 +277,73 @@ class Export(unittest.TestCase):
         self.assertEqual(sp.check_output([PROBE, '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=codec_name,pix_fmt',
                               '-of', 'csv=p=0', out], timeout=30).split(), [b'av1,yuv420p10le'])
 
+    def without_tool(self):
+        """Another copy of Vesper, whose graphics tool is missing."""
+        temp = tempfile.TemporaryDirectory(dir=ROOT/'runs', prefix='NoTool-')
+        self.addCleanup(temp.cleanup)
+        # Laid out like an installed copy.
+        (Path(temp.name)/'.tools').mkdir()
+        os.link(FF, Path(temp.name)/'.tools/ffmpeg.exe')
+        os.link(VESPER, Path(temp.name)/'Vesper.exe')
+        return Path(temp.name)/'Vesper.exe'
+
     def test_exports_finish_without_the_gpu_tool(self):
+        plain = self.without_tool()
         for wish in (dict(shape='square', sharpen=20), dict(height=1440), dict(blur=100, speed=50)):
             out, info = self.look(**wish)
             out.unlink()
-            for tool in (Path('missing.exe'), Path(sys.executable)):
-                with mock.patch.object(looks, 'TOOL', tool):
-                    out, again = self.look(**wish)
-                self.assertEqual(info, again)
-                out.unlink()
+            out, again = self.look(vesper=plain, **wish)
+            self.assertEqual(info, again)
+            out.unlink()
 
     def test_both_ways_give_the_same_colours(self):
         # A table that swaps channels, so the order of its axes shows.
-        n = looks.GRID
-        table = array('H', (v for b in range(n) for g in range(n) for r in range(n)
-                            for v in (b*65535//(n-1), r*65535//(n-1), g*32768//(n-1))))
-        look = looks.read(dict(shape='square', lut=table.tobytes().hex()))
-        make = [FF, '-v', 'error', '-f', 'lavfi', '-i', 'smptebars=s=1920x1080:r=60:d=0.1', '-vf']
-        raw = run_bytes([*make, 'scale=out_color_matrix=bt709:out_range=tv,format=nv12', '-f', 'rawvideo', 'pipe:1'])
-        shape = ['-f', 'rawvideo', '-pix_fmt', 'nv12', '-colorspace', 'bt709', '-color_range', 'tv']
-        end = 'scale=12:12:flags=area:in_color_matrix=bt709:in_range=tv,format=rgb24'
-        with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
-            args, _ = looks.finisher(look, (1080, 1080), [(0, 6)], 60, 60, 6, work)
-            done = sp.run(args, input=raw, capture_output=True, check=True).stdout
-            first = sp.run([FF, '-v', 'error', *shape, '-s', '1080x1080', '-i', 'pipe:0', '-frames:v', '1', '-vf', end,
-                            '-f', 'rawvideo', 'pipe:1'], input=done, capture_output=True).stdout
-            second = sp.run([FF, '-v', 'error', *shape, '-s', '1920x1080', '-i', 'pipe:0', '-frames:v', '1', '-vf',
-                             looks.plain(args, work)+','+end, '-f', 'rawvideo', 'pipe:1'],
-                            input=raw, capture_output=True, cwd=work).stdout
-        self.assertEqual((len(first), len(second)), (432, 432))
-        self.assertGreater(max(first)-min(first), 100)
-        self.assertLess(max(abs(a-b) for a, b in zip(first, second)), 8)
+        wish = dict(shape='square', grade=cube(self.folder, lambda r, g, b: (b, r, g/2)))
+        shade = lambda path: run_bytes([FF, '-v', 'error', '-i', path, '-frames:v', '1', '-vf',
+                                        'scale=12:12:flags=area:in_color_matrix=bt709:in_range=tv,format=rgb24',
+                                        '-f', 'rawvideo', 'pipe:1'])
+        kept, self.__class__.source = self.source, self.folder/'colours.mp4'
+        try:
+            sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', f'smptehdbars=s=1920x1080:r={FPS}:d=4', '-vf',
+                    'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p', '-c:v', 'h264_nvenc', '-bf', '0',
+                    '-g', str(FPS), '-profile:v', 'high', '-video_track_timescale', str(FPS*1000), self.source], check=True)
+            first = self.look(**wish)[0]
+            colours = shade(first)
+            first.unlink()
+            second = self.look(vesper=self.without_tool(), **wish)[0]
+            other = shade(second)
+            second.unlink()
+        finally:
+            self.source.unlink(missing_ok=True)
+            self.__class__.source = kept
+        self.assertGreater(max(colours)-min(colours), 100)
+        self.assertLess(max(abs(a-b) for a, b in zip(colours, other)), 8)
+
+    def test_a_song_plays_over_the_clip(self):
+        song = self.folder/'song.mp3'
+        # Silence, then a tone that starts after one second.
+        sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=700:r=44100:d=6', '-af',
+                "volume='if(lt(t,1),0,1)':eval=frame", song], check=True)
+        wish = dict(file=str(song), at=1., level=100, clip=50, fade=.5)
+        out, _ = self.look(((0, 480),), song=wish | {'from': .5})
+        pcm = sound(out, 0)
+        part = lambda a, b, hz: level(array('f', bytes(4*4800))+pcm[int(a*48000):int(b*48000)], hz)
+        # It comes in at one second, half a second before its own tone.
+        self.assertLess(part(.2, .9, 700), .004)
+        self.assertLess(part(1.05, 1.4, 700), .004)
+        self.assertGreater(part(1.8, 2.8, 700), .03)
+        self.assertLess(max(map(abs, pcm[-600:])), .16)
+        # The clip is at half its level under it.
+        self.assertAlmostEqual(part(.2, 1.2, 440), .1, delta=.02)
+        self.assertAlmostEqual(len(pcm)/48000, 4, delta=.05)
+        with self.assertRaises(ValueError):
+            self.look(((0, 480),), song=wish | dict(file=str(self.folder/'gone.mp3'), **{'from': 0}))
+        song.unlink()
 
     def test_looks_reject_unknown_or_extreme_settings(self):
-        for bad in (dict(zoom=900), dict(shape='round'), dict(filter='x'), dict(height=1079), dict(speed=float('nan'))):
+        for bad in (dict(zoom=900), dict(shape='round'), dict(height=1079), dict(speed=-1), dict(caption=5)):
             with self.assertRaises(ValueError):
-                looks.read(bad)
+                self.look(**bad)
 
     def test_copy_refuses_a_start_between_keyframes(self):
         with self.assertRaises(ValueError):
@@ -362,13 +412,10 @@ class Export(unittest.TestCase):
 
     def test_cancel_leaves_nothing(self):
         before = set(self.folder.iterdir())
-        export_edit.cancelled.set()
-        try:
+        for moment in (0, .3, .8):
             with self.assertRaises(InterruptedError):
-                export(self.order([(1, 300)]))
-        finally:
-            export_edit.cancelled.clear()
-        self.assertEqual(set(self.folder.iterdir()), before)
+                export(self.order([(0, 480)]) | dict(look=dict(speed=25, blur=100, height=2160)), cancel=moment)
+            self.assertEqual(set(self.folder.iterdir()), before)
 
 
 if __name__ == '__main__':

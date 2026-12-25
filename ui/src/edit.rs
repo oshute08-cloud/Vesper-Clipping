@@ -18,8 +18,40 @@ pub struct Part {
     pub span: [i64; 2],
     pub fades: Vec<Fade>,
 }
-/// How a finished video for sharing differs from the recording. The worker in
-/// lab/looks.py uses the same names and limits.
+/// A song or any other sound file over a finished video.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Song {
+    pub file: std::path::PathBuf,
+    /// Seconds: where the song starts, and where it comes in.
+    pub from: f32,
+    pub at: f32,
+    /// Percent, for the song and for the clip under it.
+    pub level: u32,
+    pub clip: u32,
+    /// Seconds of fade at the end.
+    pub fade: f32,
+}
+impl Song {
+    pub fn new(file: std::path::PathBuf) -> Self {
+        Self {
+            file,
+            from: 0.,
+            at: 0.,
+            level: 80,
+            clip: 60,
+            fade: 1.,
+        }
+    }
+    pub fn fits(&self) -> bool {
+        self.file.is_absolute()
+            && (0.0..=36000.).contains(&self.from)
+            && (0.0..=36000.).contains(&self.at)
+            && self.level <= 200
+            && self.clip <= 200
+            && (0.0..=10.).contains(&self.fade)
+    }
+}
+/// How a finished video for sharing differs from the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Look {
@@ -48,6 +80,7 @@ pub struct Look {
     pub av1: bool,
     pub caption: String,
     pub place: u32,
+    pub song: Option<Song>,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -68,6 +101,7 @@ impl Default for Look {
             av1: false,
             caption: String::new(),
             place: 88,
+            song: None,
         }
     }
 }
@@ -105,7 +139,7 @@ impl Look {
         };
         (self.x, self.y) = (moved(self.x, x, w), moved(self.y, y, h));
     }
-    fn fits(&self) -> bool {
+    pub fn fits(&self) -> bool {
         ["wide", "tall", "square", "portrait"].contains(&self.shape.as_str())
             && [720, 1080, 1440, 2160].contains(&self.height)
             && [30, 60, 120].contains(&self.rate)
@@ -118,6 +152,7 @@ impl Look {
             && (0..=100).contains(&self.sharpen)
             && (25..=200).contains(&self.speed)
             && self.place <= 100
+            && self.song.as_ref().is_none_or(Song::fits)
     }
 }
 

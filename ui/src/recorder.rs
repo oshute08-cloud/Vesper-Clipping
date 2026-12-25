@@ -170,19 +170,10 @@ pub(super) fn root() -> PathBuf {
         std::env::current_exe()
             .ok()
             .and_then(|exe| Some(exe.parent()?.to_owned()))
-            .filter(|dir| dir.join("lab/selected.py").is_file())
+            .filter(|dir| dir.join(".tools/ffmpeg.exe").is_file())
             .unwrap_or_else(|| source.to_owned())
     })
     .clone()
-}
-/// The Python runtime for the local helpers.
-pub(super) fn python() -> PathBuf {
-    let bundled = root().join(".tools").join("python").join("python.exe");
-    if bundled.is_file() {
-        return bundled;
-    }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join(r"Python\pythoncore-3.12-64\python.exe")
 }
 fn nonce() -> u128 {
     SystemTime::now()
@@ -588,11 +579,10 @@ impl Recorder {
             Priority::Standard => false,
             Priority::Auto => detect::lighter(exe),
         };
-        let python = python();
         let base = root();
         let id = nonce();
         let name = format!("window-{id}");
-        let mut command = Command::new(python);
+        let mut command = Command::new(std::env::current_exe()?);
         self.mix.configure(&mut command);
         self.extras.configure(&mut command, self.hotkey, exe);
         self.muted = false;
@@ -601,20 +591,16 @@ impl Recorder {
             "VESPER_AUTO_SWITCH",
             if self.automation.follow { "1" } else { "0" },
         );
-        command.env_remove("VESPER_APP");
-        if self.automation.follow
-            && self.automation.detect
-            && let Ok(app) = std::env::current_exe()
-        {
-            command.env("VESPER_APP", app).env(
-                "VESPER_PRIORITY",
-                match self.priority {
-                    Priority::Auto => "auto",
-                    Priority::Game => "game",
-                    Priority::Standard => "standard",
-                },
-            );
-        }
+        let detect = self.automation.follow && self.automation.detect;
+        command.env("VESPER_DETECT", if detect { "1" } else { "0" });
+        command.env(
+            "VESPER_PRIORITY",
+            match self.priority {
+                Priority::Auto => "auto",
+                Priority::Game => "game",
+                Priority::Standard => "standard",
+            },
+        );
         command.env("VESPER_FRAMING", self.layouts.current().profile());
         command.env(
             "VESPER_START",
@@ -645,8 +631,8 @@ impl Recorder {
             .current_dir(&base)
             .creation_flags(DETACHED_PROCESS)
             .args([
-                "-B",
-                "lab/selected.py",
+                "--work",
+                "session",
                 &name,
                 &handle.to_string(),
                 &pid.to_string(),

@@ -96,7 +96,7 @@ impl Job {
     pub fn start(ctx: &Context, dir: PathBuf, parts: Parts) -> Self {
         Self::launch(
             ctx,
-            "lab/join_parts.py",
+            "join",
             vec![dir.into()],
             serde_json::to_vec(&parts).expect("serialize parts"),
             format!("Preparing {} recording parts…", parts.len()),
@@ -111,11 +111,11 @@ impl Job {
             },
         )
     }
-    /// Start a Python worker which reads one line of JSON, prints its progress
+    /// Start another Vesper process which reads one line of JSON, prints its progress
     /// and reports the result through its exit code.
     pub fn launch(
         ctx: &Context,
-        script: &'static str,
+        work: &'static str,
         args: Vec<OsString>,
         mut input: Vec<u8>,
         message: String,
@@ -133,13 +133,13 @@ impl Job {
         std::thread::spawn(move || {
             let run = || -> io::Result<i32> {
                 input.push(b'\n');
-                let mut child = Command::new(recorder::python())
+                let mut child = Command::new(std::env::current_exe()?)
                     .creation_flags(
                         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
                             | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,
                     )
                     .current_dir(recorder::root())
-                    .args(["-B", script])
+                    .args(["--work", work])
                     .args(args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())

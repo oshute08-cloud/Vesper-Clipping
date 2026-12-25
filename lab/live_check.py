@@ -16,9 +16,8 @@ import sys
 import tempfile
 import time
 
-from focus_check import BIN, HIDDEN, born, signal
-from live_stream import FFMPEG
-from replay import PROBE
+from focus_check import SESSION, BIN, HIDDEN, born, signal
+from replay import FF as FFMPEG, PROBE
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = 'live_test:with\\odd=characters&x'
@@ -92,7 +91,7 @@ def main():
         hwnd = next(int(m[1]) for line in counter.stdout if (m := re.match(r'hwnd=(\d+)', line)))
         env = dict(os.environ, VESPER_CLIP_DIR=str(out), VESPER_PROFILE='120,40,30', VESPER_AUDIO='none',
                    VESPER_CLIP_KEY=str(0x779), VESPER_CLIP_IMAGE='0', VESPER_LIMIT='0', VESPER_START='replay')
-        worker = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session.name, str(hwnd), str(counter.pid),
+        worker = sp.Popen([*SESSION, session.name, str(hwnd), str(counter.pid),
                            str(born(counter.pid)), '--owner', str(os.getpid())], env=env, cwd=ROOT, creationflags=HIDDEN)
         events = lambda: (session/'events').read_text() if (session/'events').exists() else ''
         wait(lambda: 'armed' in events(), 20, 'capture')

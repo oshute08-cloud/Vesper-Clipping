@@ -19,9 +19,10 @@ import tempfile
 import threading
 import time
 
-from export_edit import export, recorded_mix
 from replay import BIN, FF, HIDDEN
 from sound import RATE, Audio
+from test_export import export
+from test_jobs import job
 
 FPS, SECONDS = 120, 14
 FRAMES = FPS*SECONDS
@@ -61,11 +62,11 @@ def compare(binary, source, folder):
     fades = [[[120, 0], [0, 0], [0, 240]], [[0, 0]]*3, [[0, 300], [0, 0], [240, 240]]]
     sounds = [dict(name='Game', muted=False, level=70), dict(name='Mic', muted=False, level=100),
               dict(name='Discord', muted=False, level=150)]
-    out = export(dict(source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
+    out = export(dict(title='', source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
                       frames=FRAMES, spans=[[100, 700], [900, 1500]], copy=False, sounds=sounds,
                       parts=[dict(span=s, fades=f) for s, f in zip(spans, fades)]))
     valid = True
-    weights = recorded_mix(source, NAMES)
+    weights = json.loads(job('weights', source, *NAMES)[1][-1])
     for heard, label in enumerate(['Mix', *NAMES]):
         order, result = folder/'order.json', folder/'heard.f32'
         order.write_text(json.dumps(dict(source=str(source), heard=heard, weights=weights,

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from focus_check import SESSION
 from replay import BIN, HIDDEN, ROOT
 
 FPS = 60
@@ -42,7 +43,7 @@ class Session:
         time.sleep(1)
         settings = dict(os.environ, VESPER_PROFILE=f'{FPS},25,15', VESPER_AUDIO='Video only',
                         VESPER_CLIP_DIR=str(self.clips), VESPER_CLIP_KEY=str(3 << 8 | ord(key)), **env)
-        self.worker = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', self.name, str(self.hwnd),
+        self.worker = sp.Popen([*SESSION, self.name, str(self.hwnd),
                                 str(self.counter.pid), str(created(self.counter.pid)), '--owner', str(os.getpid())],
                                env=settings, creationflags=HIDDEN, stderr=sp.PIPE, text=True)
 

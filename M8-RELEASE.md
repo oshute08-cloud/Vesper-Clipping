@@ -4,7 +4,7 @@
 .\lab\package.ps1
 ~~~
 
-This makes `dist\Vesper` (497 MB) and a zip (195 MB). FFmpeg is most of it. The folder has its own Python and needs no compiler, Rust or Visual C++ runtime. Run `Vesper.exe` in place, or **Install.cmd** to install for one account without administrator rights. It adds Start menu entries and a normal entry in Windows' list of apps. Installing again updates. Removing keeps clips and settings.
+This makes `dist\Vesper` (237 MB) and a zip (94 MB). FFmpeg is most of it. The folder needs no compiler, Rust, Python or Visual C++ runtime. Run `Vesper.exe` in place, or **Install.cmd** to install for one account without administrator rights. It adds Start menu entries and a normal entry in Windows' list of apps. Installing again updates. Removing keeps clips and settings.
 
 The installer checks every program file against `package.json` before it copies, and keeps the old version until the new copy is complete. It does not go near a folder with other files in it.
 
@@ -23,11 +23,11 @@ The installer checks every program file against `package.json` before it copies,
 
 ## Licences
 
-`Licences` holds Python's licence, FFmpeg's licence and build details, and those of the Rust libraries. The FFmpeg build is GPL. Before giving this package to other people, include the source offer that the GPL requires.
+`Licences` holds FFmpeg's licence and build details, and those of the Rust libraries. The FFmpeg build is GPL. Before giving this package to other people, include the source offer that the GPL requires.
 
 ## Tested on 25 December 2026
 
-- The installed copy ran from its own folder with its own Python: health check and report. Install, update and removal worked in a test folder.
+- The installed copy ran from its own folder: health check and report. Install, update and removal worked in a test folder.
 - `lab/stall_check.py` froze the recorder for 1.4 s and the game for 4 s. No replay was lost.
 
 ## Not tested or built
@@ -36,3 +36,15 @@ The installer checks every program file against `package.json` before it copies,
 - The Start menu entries and the entry in Windows' app list.
 - HDR, AMD and Intel, which need hardware that was not available. HEVC and AV1 recording were measured and [did not earn a place](CAPTURE-PERFORMANCE.md). Studio can export AV1.
 - A capture from the installed copy during a real game.
+
+## One language for the work outside the window
+
+Capture and rendering stay in C++. Everything else that ran in Python is now part of `Vesper.exe`, in `ui/src/work/`. The window starts itself again with `--work <job>` for a capture session, an export, a joined recording, a reel, a title or a health check. A job that fails or hangs cannot hold up the window. Python is only used by the check scripts in `lab`.
+
+| Measured on this PC | Python | Rust |
+|---|---|---|
+| Session process, private memory | 17 MB | 4 MB |
+| Package | 497 MB | 237 MB |
+| Zip | 195 MB | 94 MB |
+
+Helpers pass raw pictures to each other through a plain pipe (`work::link`). The pipes of Rust's standard library would copy every picture through Vesper, which cost 40% of a core during a stream before it was found.

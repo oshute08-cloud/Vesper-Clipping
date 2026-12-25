@@ -74,11 +74,10 @@ fn study(path: &Path, game: &str, stop: &AtomicBool) -> Option<Study> {
     if stop.load(Ordering::Relaxed) {
         return None;
     }
-    let mut child = Command::new(recorder::python())
+    let mut child = Command::new(std::env::current_exe().ok()?)
         // Without a console, and only on time nobody else wants.
         .creation_flags(0x0800_0000 | 0x40)
-        .current_dir(recorder::root())
-        .args(["-B", "lab/titles.py"])
+        .args(["--work", "titles"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

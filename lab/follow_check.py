@@ -18,7 +18,7 @@ import math
 from pathlib import Path
 
 import focus_check
-from focus_check import born, pump, signal, spans, user, views
+from focus_check import SESSION, born, pump, signal, spans, user, views
 from replay import BIN, FF, HIDDEN, PROBE, ROOT
 
 FPS = 60
@@ -71,7 +71,7 @@ def main():
                                  None, None, None, None)
     env = dict(os.environ, VESPER_AUTO_SWITCH='1', VESPER_PROFILE=f'{FPS},25,60', VESPER_START='replay',
                VESPER_GAME_FIRST='0', VESPER_AUDIO='Game', VESPER_FRAMING='0,100,50,50', VESPER_CLIP_IMAGE='0',
-               VESPER_CLIP_KEY=str(6 << 8 | 0x78), VESPER_APP=str(app), VESPER_NOTES=str(folder/'notes.jsonl'))
+               VESPER_CLIP_KEY=str(6 << 8 | 0x78), VESPER_APP=str(app), VESPER_DETECT='1', VESPER_NOTES=str(folder/'notes.jsonl'))
     env.pop('VESPER_CLIP_DIR', None)
     log, games, bridge = [], [], None
     # Plays all the time, from a program which is not a game.
@@ -111,7 +111,7 @@ def main():
 
     try:
         focus(other)
-        bridge = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session, '0', '0', '0',
+        bridge = sp.Popen([*SESSION, session, '0', '0', '0',
                            '--owner', str(os.getpid())], env=env, cwd=ROOT, creationflags=HIDDEN,
                           stderr=(folder/'errors.txt').open('w'))
         expect(['armed', 'view-desktop'], 15)

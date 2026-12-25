@@ -9,10 +9,11 @@ import json
 import os
 import re
 import subprocess as sp
-import sys
 import time
 
 from replay import BIN, FF, HIDDEN, ROOT
+
+SESSION = [BIN/'Vesper.exe', '--work', 'session']
 
 user, kernel = ct.WinDLL('user32'), ct.WinDLL('kernel32')
 user.GetForegroundWindow.restype = wt.HWND
@@ -122,7 +123,7 @@ def main():
             game = next(int(m[1]) for line in counter.stdout if (m := re.match(r'hwnd=(\d+)', line)))
             pump(.5)
             focus(other)
-            bridge = sp.Popen([sys.executable, '-B', ROOT/'lab/selected.py', session, str(game), str(counter.pid),
+            bridge = sp.Popen([*SESSION, session, str(game), str(counter.pid),
                                str(born(counter.pid)), '--owner', str(os.getpid())], env=env, cwd=ROOT,
                               creationflags=HIDDEN, stderr=(folder/'errors.txt').open('w'))
             start = time.monotonic()
