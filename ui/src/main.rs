@@ -1611,13 +1611,59 @@ impl App {
     }
     fn studio(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
-        if let Some(lib) = &self.shelf {
+        if let Some(lib) = &mut self.shelf {
             let blocked = self.confirm_stop || self.recorder.controls;
             self.desk.owner = lib.owner;
+            self.desk.root.clone_from(&lib.root);
+            let dropped: Vec<_> = ui.input(|i| {
+                let files = i.raw.dropped_files.iter();
+                files.filter_map(|f| f.path.clone()).collect()
+            });
+            if !dropped.is_empty() && !blocked {
+                self.desk.choosing = None;
+                self.desk.receive_files(ui.ctx(), dropped);
+            }
+            if let Some(chooser) = &mut self.desk.choosing {
+                match lib.choose_clips(ui, chooser, blocked) {
+                    library::Verdict::Waiting => {}
+                    library::Verdict::Cancelled => self.desk.choosing = None,
+                    library::Verdict::Chosen(files) => {
+                        self.desk.choosing = None;
+                        self.desk.gather(ui.ctx(), files);
+                    }
+                }
+                return;
+            }
             if let Some(movie) = &self.desk.movie {
                 self.desk.game = lib.game_of(&movie.path);
             }
-            if self.desk.show(ui, &lib.root, blocked) {
+            let away = self.desk.show(ui, &lib.root, blocked);
+            // Files held over the window.
+            if !blocked && ui.input(|i| !i.raw.hovered_files.is_empty()) {
+                let area = ui.max_rect().shrink2(vec2(24., 86.));
+                let p = ui.painter();
+                p.rect_filled(area, 24, Color32::from_black_alpha(190));
+                let edge = Stroke::new(2_f32, Color32::from_white_alpha(150));
+                p.rect_stroke(area.shrink(10.), 18, edge, StrokeKind::Inside);
+                for (y, size, line) in [
+                    (-16., 26., "Drop to add"),
+                    (
+                        20.,
+                        17.,
+                        "Videos go to the end. Sounds and pictures go over it.",
+                    ),
+                ] {
+                    let at = area.center() + vec2(0., y);
+                    p.text(
+                        at,
+                        Align2::CENTER_CENTER,
+                        line,
+                        FontId::proportional(size),
+                        WHITE,
+                    );
+                }
+            }
+            if away {
                 self.go(1);
             }
             return;
@@ -2390,6 +2436,7 @@ impl App {
         // Wait for the page transition, which still paints the old thumbnails.
         #[cfg(windows)]
         if self.tab > 1
+            && (self.tab != 3 || self.desk.choosing.is_none())
             && self.motion.settled(ctx.input(|i| i.time))
             && let Some(lib) = &mut self.shelf
         {

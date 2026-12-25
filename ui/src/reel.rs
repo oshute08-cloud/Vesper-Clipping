@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 32] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 34] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -28,6 +28,8 @@ const SHOTS: [(&str, bool, Option<Pos2>); 32] = [
     ("Studio-fade", false, Some(pos2(305., 673.))),
     ("Studio-trim", false, Some(pos2(757., 637.))),
     ("Studio-order", false, Some(pos2(420., 637.))),
+    ("Studio-sections", false, Some(pos2(949., 146.))),
+    ("Studio-choose", false, None),
     ("Studio-format", false, None),
     ("Studio-vertical", false, None),
     ("Studio-look", false, None),
@@ -83,7 +85,7 @@ impl Reel {
         // Click the speed control twice, then hold the timeline and creep.
         let mut pos = target.unwrap_or(pos2(-50., -50.));
         let press = match *name {
-            "Player-speed" | "Library-games" => (0.2..0.3).contains(&elapsed),
+            "Player-speed" | "Library-games" | "Studio-sections" => (0.2..0.3).contains(&elapsed),
             "Player-rate" => {
                 pos = pos2(646., 717.);
                 (0.2..0.3).contains(&elapsed)
@@ -200,6 +202,22 @@ impl App {
                 self.reel.as_mut().unwrap().since = None;
             } else if let Some(s) = shot {
                 self.desk.pose(s.0);
+                if s.0 != "Studio-choose" {
+                    self.desk.choosing = None;
+                } else if self.desk.choosing.is_none()
+                    && let Some(lib) = &self.shelf
+                {
+                    self.desk.choose();
+                    if let Some(chooser) = &mut self.desk.choosing {
+                        lib.pose_choice(chooser);
+                    }
+                }
+                // Wait for the pictures of the first rows.
+                let bare = self.shelf.as_ref().is_some_and(|l| l.images() < 12);
+                if s.0 == "Studio-choose" && bare && self.start.elapsed() < Duration::from_secs(120)
+                {
+                    self.reel.as_mut().unwrap().since = None;
+                }
             }
             self.draw(ctx);
             ctx.request_repaint();

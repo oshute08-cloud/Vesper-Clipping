@@ -12,10 +12,11 @@ EXE = Path(os.environ.get('VESPER_BIN', ROOT/'target/release'))/'Vesper.exe'
 FFMPEG, FFPROBE = ROOT/'.tools/ffmpeg.exe', ROOT/'.tools/ffprobe.exe'
 
 
-def append(first, second, target):
+def append(first, second, target, marks=None):
     started = time.monotonic()
     job = sp.Popen([EXE, '--work', 'append'], stdin=sp.PIPE, stdout=sp.PIPE, text=True)
-    job.stdin.write(json.dumps(dict(first=str(first), next=str(second), target=str(target)))+'\n')
+    job.stdin.write(json.dumps(dict(first=str(first), next=[str(p) for p in (second if isinstance(second, list) else [second])],
+                                   target=str(target), marks=marks and str(marks)))+'\n')
     job.stdin.flush()
     out = job.stdout.read()
     code = job.wait(300)
@@ -54,9 +55,24 @@ def main():
         scores = [similar(first, 5, made, 5), similar(source, 2, made, length+2+offset)]
         print(made.name, scores)
         assert min(scores) > .93, scores
+    # Several at once, and one from elsewhere to begin with.
+    assert append(first, [second, odd, first], out/'four.mp4', out/'four.json') == 0
+    starts = json.loads((out/'four.json').read_text())
+    print(about(out/'four.mp4'), starts)
+    assert len(starts) == 4 and starts[0] == 0 and starts == sorted(starts)
+    rate = round(int(about(first)[0][1])/length)
+    for source, start in zip((first, second, odd, first), starts):
+        score = similar(source, 2, out/'four.mp4', start/rate+2)
+        print('four.mp4 from', start, score)
+        assert score > .93, score
+    assert append(odd, [], out/'converted.mp4') == 0
+    print(about(out/'converted.mp4'))
+    assert similar(odd, 2, out/'converted.mp4', 2) > .93
+    assert append(first, [], out/'alone.mp4') not in (0, 2)
     assert append(first, second, out/'alike.mp4') == 2
     assert append(first, ROOT/'README.md', out/'bad.mp4') not in (0, 2)
-    assert sorted(p.name for p in out.iterdir()) == ['alike.mp4', "it's odd.mp4", 'other.mp4']
+    assert sorted(p.name for p in out.iterdir()) == ['alike.mp4', 'converted.mp4', 'four.json', 'four.mp4',
+                                                       "it's odd.mp4", 'other.mp4']
     print('PASSED', out)
 
 

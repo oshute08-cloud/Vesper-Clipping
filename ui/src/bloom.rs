@@ -98,6 +98,10 @@ pub fn toggle(ctx: &Context, id: Id, from: Rect) {
 /// Draw the menu `id` over the page, if it is open. Call this every frame.
 /// Returns the choice that was just picked.
 pub fn menu(ui: &mut Ui, id: Id, width: f32, choices: &[Choice]) -> Option<usize> {
+    grow(ui, id, width, choices, false)
+}
+/// The same, but `along` keeps the left edges together wherever that fits.
+fn grow(ui: &mut Ui, id: Id, width: f32, choices: &[Choice], along: bool) -> Option<usize> {
     let ctx = ui.ctx().clone();
     let mut state = ctx.data(|d| d.get_temp::<State>(id))?;
     let now = ctx.input(|i| i.time);
@@ -114,7 +118,8 @@ pub fn menu(ui: &mut Ui, id: Id, width: f32, choices: &[Choice]) -> Option<usize
     let count = choices.len().clamp(1, MOST);
     let size = vec2(width.max(state.from.width()), count as f32 * ROW + 16.);
     // Stay on the side of the page that the control is on.
-    let left = if state.from.center().x > page.center().x {
+    let along = along && state.from.left() + size.x <= page.right();
+    let left = if state.from.center().x > page.center().x && !along {
         state.from.right() - size.x
     } else {
         state.from.left()
@@ -473,6 +478,36 @@ pub fn picker(
         Stroke::new(1.6_f32, MUTED),
     );
     menu(ui, id, width, choices)
+}
+
+/// A title that is also a menu. Its arrow turns over while the menu is open.
+pub fn heading(ui: &mut Ui, r: Rect, label: &str, width: f32, choices: &[Choice]) -> Option<usize> {
+    let id = ui.id().with("heading");
+    let hit = interaction(ui, r, &format!("{label}, choose a section"));
+    let hover = tween(ui, id.with("over"), hit.hovered() || hit.has_focus());
+    // The panel can move while the menu is open.
+    let state = ui.ctx().data_mut(|d| {
+        let mut state = d.get_temp::<State>(id)?;
+        state.from = r;
+        d.insert_temp(id, state);
+        Some(state)
+    });
+    let now = ui.input(|i| i.time);
+    let open = state.map_or(0., |s| s.amount(now, still(ui.ctx())));
+    surface(ui, r, 22, Surface::Control(hover * 0.8 + open * 0.2));
+    let words = FontId::proportional(22.);
+    let words = ui.painter().layout_no_wrap(label.to_owned(), words, WHITE);
+    let at = r.left_center() + vec2(20., -words.size().y * 0.5);
+    ui.painter().galley(at, words, WHITE);
+    let c = r.right_center() - vec2(24., 0.);
+    let turn = emath::Rot2::from_angle(open.clamp(0., 1.) * std::f32::consts::PI);
+    let line = [vec2(-6., -3.), vec2(0., 3.), vec2(6., -3.)].map(|v| c + turn * v);
+    let ink = MUTED.lerp_to_gamma(WHITE, hover.max(open.clamp(0., 1.)));
+    ui.painter().line(line.to_vec(), Stroke::new(2_f32, ink));
+    if hit.clicked() {
+        toggle(ui.ctx(), id, r);
+    }
+    grow(ui, id, width, choices, true)
 }
 
 #[cfg(test)]

@@ -43,6 +43,8 @@ Choosing a frame shape under **Format** moves the player to that shape. The time
 
 A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes the video instead. Colour and framing stay the same, blur averages whole frames and enlarging is ordinary. The export status says so while it runs.
 
+The name at the top of the panel is the section in use: Edit, Format, Motion, Colour or Layers. Click it for the menu, or press 1 to 5.
+
 ## Layers, song and pieces
 
 - **Text and pictures** (up to 24) lie over a finished video. They are drawn by `ui/src/layers.rs` for both the preview and the export, so both match. Each one covers a range of source frames, so it stays with its moment when something before it is cut.
@@ -50,11 +52,13 @@ A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes th
 - **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black, flash or blend). A blend lets the piece before run on for half a second under the new one while it fades. The length of the video stays the same. A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
 - While playing, a second muted player waits on the first frame of the next piece from 2.5 seconds before a cut. The change takes about 12 ms, where one player needed up to 94 ms. It closes when playback stops. Very short pieces can still use the slower way.
 - Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
-- **Known problem:** each clip opened in Studio or Library leaves about 0.3 MB of private memory behind until Vesper restarts. On 25 December 2026 `switch_check.py` failed on this at 400 switches (12.9 MB against a limit of 12) and at 800 (30.7 MB). It stayed flat when no clip was opened. A clip that stays open does not add to it (flat for five minutes). A memory map shows that the growth is in a block owned by NVIDIA's OpenGL driver (`nvoglv64.dll`), as many copies of one small object. Opening clips without a window, or in a small program with Windows' player and an idle OpenGL context, does not show it. What makes the driver keep them is not known. Other graphics cards were not tested. Earlier runs passed because their test edit shrank on every visit, so do not compare with them.
+- **One decoder for all clips.** NVIDIA's OpenGL driver (610.88) keeps 64 KB for every thread that starts in a process after its window was first drawn. Windows starts two for each clip it decodes, so opening clips used to leave about 0.3 MB each behind. `ui/src/decoder.h` keeps the H.264 decoder and hands it to the next clip, and frees it after 30 seconds without one. In `switch_check.py`, 800 switches now grow by 8.4 MB between the middle and last third, where they grew by 30.7 MB before. Some growth is left, from other threads that Windows starts. AV1 clips still use a new decoder each time.
 
 ## Several clips on one timeline
 
-**Layers → + Clip** puts another MP4 or MOV after the last piece. Vesper writes one longer recording, `Studio-….mp4`, next to the open clip and moves the whole edit over to it: pieces, fades, layers and song. Both originals stay as they are. Undo starts again from there.
+**+ Clip** on the timeline or on the Layers page opens a chooser with the clips in your Library. Click them in the order they should play, or pick files from a folder. All of them are added in one go after the last piece, up to 64 pieces and one hour in total. Videos can also be dropped on Studio from another window. Without a clip open, the first one starts the timeline. An MP4 or MOV from elsewhere is converted to 1080p at 60 or 120 frames a second first.
+
+Vesper writes one longer recording, `Studio-….mp4`, and moves the whole edit over to it: pieces, fades, layers and sounds. The originals stay as they are. Undo starts again from there.
 
 Two Vesper clips recorded with the same settings are copied without any loss. Two 60-second clips took 3 s. Anything else is fitted to 1080p at the open clip's frame rate and encoded again, which took 27 s for 66 seconds. Sound tracks keep their names. Where one video lacks a track, it is silent.
 

@@ -121,6 +121,19 @@ impl Page {
         ("Colour", Self::Color),
         ("Layers", Self::Layers),
     ];
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, p)| *p == self).unwrap().0
+    }
+    /// A few words for the menu of sections.
+    fn about(self) -> &'static str {
+        match self {
+            Self::Edit => "Sound levels, markers",
+            Self::Share => "Shape, size, file limit",
+            Self::Picture => "Speed, zoom, blur",
+            Self::Color => "Styles, wheels, LUTs",
+            Self::Layers => "Text, pictures, audio",
+        }
+    }
     /// What to show beside this page when there is room for two.
     fn companion(self) -> (&'static str, Self) {
         Self::ALL[match self {
@@ -151,10 +164,30 @@ struct Project {
 /// Another clip on its way to the end of the timeline.
 struct Adding {
     job: join::Job,
-    /// The recording that is being edited, and the longer one.
-    source: PathBuf,
+    /// The recording that is being edited, if any, and the longer one.
+    source: Option<PathBuf>,
     target: PathBuf,
     title: String,
+    /// Holds the first frame of each clip once the job is done.
+    marks: PathBuf,
+}
+/// What a dropped file is good for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Video,
+    Sound,
+    Picture,
+}
+impl Kind {
+    pub fn of(file: &Path) -> Option<Self> {
+        let kind = file.extension()?.to_string_lossy().to_lowercase();
+        Some(match kind.as_str() {
+            "mp4" | "mov" | "m4v" => Self::Video,
+            "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "wma" => Self::Sound,
+            "png" | "jpg" | "jpeg" => Self::Picture,
+            _ => return None,
+        })
+    }
 }
 /// Seconds before a cut at which the next piece is made ready.
 const AHEAD: f64 = 2.5;
@@ -284,6 +317,8 @@ pub struct Studio {
     before: Option<Edit>,
     note: String,
     page: Page,
+    /// The section on screen, when it came and from which side.
+    turned: (Page, f64, f32),
     /// Suggested places, in time order.
     moments: Vec<moments::Moment>,
     /// The kept area while it is dragged.
@@ -298,6 +333,10 @@ pub struct Studio {
     still: Option<Receiver<Result<(PathBuf, ColorImage), ()>>>,
     pub queue: export::Queue,
     adding: Option<Adding>,
+    /// Clips being picked to add, in order.
+    pub choosing: Option<library::Chooser>,
+    /// The Library's folder, for videos that start here.
+    pub root: PathBuf,
     /// Seconds into the chosen clip, noted during capture.
     pub bookmarks: Vec<f64>,
     /// The window that owns file pickers.
@@ -561,6 +600,7 @@ impl Studio {
         self.finish();
         self.scrub = None;
         self.sound = None;
+        self.choosing = None;
         if std::mem::take(&mut self.plain)
             && let Some(movie) = &mut self.movie
         {
@@ -1242,7 +1282,13 @@ impl Studio {
                 let p = self.project.as_ref()?;
                 let (source, title) = (p.path.clone(), p.title.clone());
                 trial.end = p.clip.frames;
-                self.append(&Context::default(), source, title, more.into());
+                self.append(
+                    &Context::default(),
+                    source,
+                    title,
+                    std::env::split_paths(&more).collect(),
+                    true,
+                );
                 next(4);
             }
             4 if self.adding.is_none() && self.project.is_some() => {
@@ -1571,7 +1617,7 @@ impl Studio {
         } else if !self.note.is_empty() {
             &self.note
         } else {
-            "Pick a clip in Library, then Edit in Studio."
+            "Pick a clip in Library, or drop videos here."
         };
         text(tools, x, 172., message, 17., MUTED);
         if self.movie.is_none() {
@@ -1587,6 +1633,16 @@ impl Studio {
             && button(tools, rect(x, 264., w, 46.), "Continue last edit", false)
         {
             self.open(path, title);
+        }
+        let free = self.adding.is_none() && self.movie.is_none();
+        let pick = rect(x, if self.chosen.is_some() { 322. } else { 264. }, w, 46.);
+        let hit = tools
+            .add_enabled_ui(free, |ui| {
+                button(ui, pick, "Start with several clips", false)
+            })
+            .inner;
+        if hit {
+            self.choose();
         }
         let status = self.queue.status();
         text(tools, x, 456., recorder::short(&status, 34), 16., MUTED);
@@ -1606,6 +1662,12 @@ impl Studio {
         }
         if press(plain, Key::Space) {
             self.toggle();
+        }
+        let numbers = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        for (key, (_, page)) in numbers.into_iter().zip(Page::ALL) {
+            if self.project.is_some() && press(plain, key) {
+                self.page = page;
+            }
         }
         let second = self.project.as_ref().map_or(0, |p| i64::from(p.clip.fps));
         for (key, by) in [
@@ -1852,6 +1914,11 @@ impl Studio {
             ) {
                 self.hear_next();
             }
+        }
+        let free = self.adding.is_none();
+        // The narrow timeline has no room. Layers has the same button.
+        if tight < 0.02 && act(ui, place(1062., 96.), "+ Clip", free) {
+            self.choose();
         }
         let edge = area.width();
         for (x, w, label, factor) in [
@@ -2956,51 +3023,118 @@ impl Studio {
             });
         });
     }
-    /// Put another clip behind the last piece. This makes one longer recording
-    /// in the background, and the edit moves over to it.
-    fn add_clip(&mut self, ctx: &Context) {
+    /// Pick clips for the end of the timeline, or to start one with.
+    pub fn choose(&mut self) {
         if self.adding.is_some() {
             return;
         }
-        let Some(p) = &self.project else {
-            return;
-        };
-        if p.edit.spans.len() >= edit::MOST_PIECES {
+        let used = self.project.as_ref().map_or(0, |p| p.edit.spans.len());
+        if used >= edit::MOST_PIECES {
             self.note = "This timeline has all the pieces it can hold".into();
             return;
         }
-        let (source, title) = (p.path.clone(), p.title.clone());
-        let Ok(Some(next)) = player::pick(self.owner, 7) else {
-            return;
-        };
-        self.append(ctx, source, title, next);
+        self.pause();
+        self.choosing = Some(library::Chooser::new(edit::MOST_PIECES - used));
     }
-    fn append(&mut self, ctx: &Context, source: PathBuf, title: String, next: PathBuf) {
+    /// Files from another program. Videos go on the timeline, sounds and
+    /// pictures over it.
+    pub fn receive_files(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+        let mut videos = vec![];
+        for file in files {
+            let Some(kind) = Kind::of(&file) else {
+                self.note = "Studio takes MP4 and MOV videos, sounds and pictures".into();
+                continue;
+            };
+            match kind {
+                Kind::Video => videos.push(file),
+                _ if self.project.is_none() => self.note = "Open or drop a video first".into(),
+                Kind::Sound => self.put_song(file),
+                Kind::Picture => self.put_picture(file),
+            }
+        }
+        if !videos.is_empty() {
+            self.gather(ctx, videos);
+        }
+    }
+    /// Put videos behind the last piece, or start with them.
+    pub fn gather(&mut self, ctx: &Context, mut files: Vec<PathBuf>) {
+        if files.is_empty() || self.adding.is_some() {
+            return;
+        }
+        let used = match &self.project {
+            Some(p) => p.edit.spans.len(),
+            None if self.movie.is_some() => {
+                self.note = "Wait until this clip is open".into();
+                return;
+            }
+            None => 0,
+        };
+        if used + files.len() > edit::MOST_PIECES {
+            self.note = format!("A timeline holds {} pieces", edit::MOST_PIECES);
+            return;
+        }
+        if let Some(p) = &self.project {
+            let (source, title) = (p.path.clone(), p.title.clone());
+            self.append(ctx, source, title, files, true);
+            return;
+        }
+        let first = files.remove(0);
+        let title = first.file_stem().unwrap_or_default().to_string_lossy();
+        let title = title.into_owned();
+        if files.is_empty() && inspect(&first).is_some() {
+            self.open(first, title);
+        } else {
+            self.append(ctx, first, title, files, false);
+        }
+    }
+    /// Make one longer recording in the background. The edit then moves over.
+    fn append(
+        &mut self,
+        ctx: &Context,
+        first: PathBuf,
+        title: String,
+        next: Vec<PathBuf>,
+        editing: bool,
+    ) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis());
-        let target = source.with_file_name(format!("Studio-{now}.mp4"));
-        let wish = serde_json::json!({"first": source, "next": next, "target": target});
+        let name = format!("Studio-{now}.mp4");
+        let target = if editing || self.root.as_os_str().is_empty() {
+            first.with_file_name(name)
+        } else {
+            self.root.join(name)
+        };
+        let marks = std::env::temp_dir().join(format!("vesper-{now}.json"));
+        let message = match next.len() {
+            0 => "Converting the video…".to_owned(),
+            1 => "Adding the clip…".to_owned(),
+            n => format!("Adding {n} clips…"),
+        };
+        let wish = serde_json::json!({
+            "first": first, "next": next, "target": target, "marks": marks
+        });
         let job = join::Job::launch_for(
             &self.game,
             ctx,
             "append",
             vec![],
             wish.to_string().into_bytes(),
-            "Adding the clip…".into(),
+            message,
             |code| match code {
-                0 => "Clip added",
-                3 => "Not enough free space to add this clip",
+                0 => "Added",
+                3 => "Not enough free space for this",
                 4 => "Could not read or write these files",
-                6 => "Adding the clip was cancelled",
-                _ => "This video cannot be added",
+                6 => "Adding was cancelled",
+                _ => "These videos cannot be put together",
             },
         );
         self.adding = Some(Adding {
             job,
-            source,
+            source: editing.then_some(first),
             target,
             title,
+            marks,
         });
     }
     /// Move the edit to the longer recording once it is there.
@@ -3014,20 +3148,29 @@ impl Studio {
             return;
         };
         let adding = self.adding.take().unwrap();
+        let starts = library::read::<Vec<i64>>(&adding.marks).unwrap_or_default();
+        let _ = std::fs::remove_file(&adding.marks);
         if code != 0 {
             return;
         }
         // Another clip may have been opened meanwhile. The new one is in the Library.
-        let Some(p) = self.project.as_ref().filter(|p| p.path == adding.source) else {
-            self.note = "The longer clip is in your Library".into();
-            return;
-        };
-        let moved = inspect(&adding.target).and_then(|clip| {
-            let edit = p.edit.clone();
-            let mut edit = edit.extended(p.clip.frames, clip.frames, &clip.names)?;
-            edit.copy &= clip.keys.contains(&p.clip.frames);
-            Some((identity(&adding.target)?.0, edit))
-        });
+        let here = self.project.as_ref().map(|p| &p.path);
+        let moved = (here == adding.source.as_ref())
+            .then(|| inspect(&adding.target))
+            .flatten()
+            .and_then(|clip| {
+                let second = starts.get(1).copied().unwrap_or(clip.frames);
+                let mut edit = match &self.project {
+                    Some(p) => p.edit.clone(),
+                    None => Edit::new(second, &clip.names),
+                };
+                for (i, &from) in starts.iter().enumerate().skip(1) {
+                    let to = starts.get(i + 1).copied().unwrap_or(clip.frames);
+                    edit = edit.extended(from, to, &clip.names)?;
+                    edit.copy &= clip.keys.contains(&from);
+                }
+                Some((identity(&adding.target)?.0, edit))
+            });
         let Some((clip, edit)) = moved else {
             self.note = "The longer clip is in your Library".into();
             return;
@@ -3039,14 +3182,21 @@ impl Studio {
         }
         self.bookmarks.clear();
         self.open(adding.target, adding.title);
-        self.note = "Clip added at the end".into();
+        self.note = match starts.len() {
+            0 | 1 => "Video converted".into(),
+            2 => "Clip added at the end".into(),
+            n => format!("{} clips added at the end", n - 1),
+        };
     }
     /// Choose a song, or another one for the same place.
     fn add_song(&mut self) {
-        let Ok(Some(file)) = player::pick(self.owner, 5) else {
-            return;
-        };
+        if let Ok(Some(file)) = player::pick(self.owner, 5) {
+            self.put_song(file);
+        }
+    }
+    fn put_song(&mut self, file: PathBuf) {
         self.deaf = None;
+        self.page = Page::Layers;
         self.pick = Pick::Song;
         self.change(|e| {
             e.share = true;
@@ -3068,13 +3218,17 @@ impl Studio {
         if let Some(i) = instead {
             self.change(|e| e.look.layers[i].file = Some(file));
         } else {
-            self.add_layer(Layer {
-                file: Some(file),
-                size: 30.,
-                y: 50.,
-                ..Layer::default()
-            });
+            self.put_picture(file);
         }
+    }
+    fn put_picture(&mut self, file: PathBuf) {
+        self.page = Page::Layers;
+        self.add_layer(Layer {
+            file: Some(file),
+            size: 30.,
+            y: 50.,
+            ..Layer::default()
+        });
     }
     /// Words, pictures and a song over a finished video.
     fn layers_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
@@ -3104,7 +3258,7 @@ impl Studio {
             return;
         }
         if button(ui, part(3), "+ Clip", self.adding.is_some()) {
-            self.add_clip(ui.ctx());
+            self.choose();
             return;
         }
         let half = (w - 14.) * 0.5;
@@ -3428,9 +3582,9 @@ impl Studio {
         let w = if second > 0. { (all - 32.) * 0.5 } else { all };
         let p = self.project.as_ref().unwrap();
         let fps = f64::from(p.clip.fps);
-        let room = ((all - 130.) / 9.8) as usize;
-        text(ui, x, 118., recorder::short(&p.title, room), 21., WHITE);
-        let library = button(ui, rect(x + all - 100., 99., 100., 36.), "Library", false);
+        let title = recorder::short(&p.title, ((all - 10.) / 7.8) as usize);
+        text(ui, x, 163., title, 16., WHITE);
+        let library = button(ui, rect(x + all - 100., 102., 100., 38.), "Library", false);
         let pieces = p.edit.spans.len();
         let summary = format!(
             "{} of {}   ·   {} piece{}   ·   Original kept",
@@ -3439,15 +3593,34 @@ impl Studio {
             pieces,
             if pieces == 1 { "" } else { "s" }
         );
-        text(ui, x, 153., summary, 15., MUTED);
+        text(ui, x, 187., summary, 15., MUTED);
         let sounds = !p.edit.sounds.is_empty();
-        if let Some(page) = Self::choices(ui, (x, 172., w), Some(self.page), &Page::ALL) {
-            self.page = page;
+        let sections: Vec<_> = (Page::ALL.iter())
+            .map(|(name, page)| bloom::Choice::new(*name, page.about(), *page == self.page))
+            .collect();
+        let place = rect(x - 6., 98., 190., 46.);
+        if let Some(i) = bloom::heading(ui, place, self.page.name(), 330., &sections) {
+            self.page = Page::ALL[i].1;
         }
         let tall = area.height() > 600.;
         let page = self.page;
+        // A new section glides in from the side it lies on.
+        let now = ui.input(|i| i.time);
+        let index = |page| Page::ALL.iter().position(|(_, p)| *p == page).unwrap() as f32;
+        if self.turned.0 != page {
+            let way = (index(page) - index(self.turned.0)).signum();
+            self.turned = (page, now, way);
+        }
+        let still = ui.style().animation_time == 0. || optics::Frame::get(ui.ctx()).light;
+        let part = ((now - self.turned.1) as f32 / 0.24).clamp(0., 1.);
+        let part = if still { 1. } else { 1. - (1. - part).powi(3) };
+        if part < 1. {
+            ui.ctx().request_repaint();
+        }
+        let from = x + 26. * (1. - part) * self.turned.2;
         ui.push_id("page", |ui| {
-            self.page(ui, page, (x, w), tall, (folder, blocked));
+            ui.multiply_opacity(part);
+            self.page(ui, page, (from, w), tall, (folder, blocked));
         });
         if second > 0. {
             let (name, page) = page.companion();
@@ -3644,6 +3817,25 @@ fn wheel(ui: &Ui, r: Rect, name: &str, at: [f32; 3]) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropped_files_are_told_apart() {
+        for (name, kind) in [
+            ("a.MP4", Some(Kind::Video)),
+            ("a.b.mov", Some(Kind::Video)),
+            ("song.Mp3", Some(Kind::Sound)),
+            ("voice.wav", Some(Kind::Sound)),
+            ("me.PNG", Some(Kind::Picture)),
+            ("notes.txt", None),
+            ("mp4", None),
+        ] {
+            assert_eq!(Kind::of(Path::new(name)), kind, "{name}");
+        }
+        let mut s = Studio::default();
+        s.receive_files(&Context::default(), vec!["a.txt".into()]);
+        assert!(s.note.contains("MP4"));
+        s.receive_files(&Context::default(), vec!["a.mp3".into()]);
+        assert!(s.note.contains("video first") && s.project.is_none());
+    }
     fn studio() -> Studio {
         let names = ["Game".to_owned(), "Mic".to_owned()];
         let clip = Clip {

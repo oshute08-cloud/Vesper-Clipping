@@ -10,6 +10,9 @@ use std::{
     time::SystemTime,
 };
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+#[path = "chooser.rs"]
+mod chooser;
+pub use chooser::{Chooser, Verdict};
 
 pub(super) fn settings() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows local application data"))
@@ -1072,22 +1075,14 @@ impl Library {
             self.aside(ui, blocked);
         }
     }
-    fn tile(&mut self, ui: &mut Ui, index: usize, r: Rect, compact: bool) {
+    /// A clip's picture, which loads once it is on screen. Returns its length.
+    fn cover(&mut self, ui: &Ui, index: usize, r: Rect, hover: f32, key_id: Id) -> String {
         let clip = &self.clips[index];
         let id = clip.id.clone();
-        let title = self.title(clip).to_owned();
-        let response = interaction(ui, r, &format!("Play {title}"))
-            .on_hover_text(clip.path.display().to_string());
-        let hover = tween(
-            ui,
-            response.id.with("clip"),
-            response.hovered() || response.has_focus(),
-        );
-        let r = r.translate(vec2(0., -2.0 * hover));
         media_slot(ui, r);
         let mut length = String::new();
         let ready = self.previews.get(&id).is_some_and(|(t, _)| t.is_some());
-        let loaded = tween(ui, response.id.with(("loaded", &id)), ready);
+        let loaded = tween(ui, key_id.with(("loaded", &id)), ready);
         if let Some((texture, seconds)) = self.previews.get(&id) {
             if let Some(t) = texture {
                 let size = t.size_vec2();
@@ -1118,6 +1113,22 @@ impl Library {
                 ctx.request_repaint();
             });
         }
+        length
+    }
+    fn tile(&mut self, ui: &mut Ui, index: usize, r: Rect, compact: bool) {
+        let clip = &self.clips[index];
+        let id = clip.id.clone();
+        let title = self.title(clip).to_owned();
+        let response = interaction(ui, r, &format!("Play {title}"))
+            .on_hover_text(clip.path.display().to_string());
+        let hover = tween(
+            ui,
+            response.id.with("clip"),
+            response.hovered() || response.has_focus(),
+        );
+        let r = r.translate(vec2(0., -2.0 * hover));
+        let length = self.cover(ui, index, r, hover, response.id);
+        let clip = &self.clips[index];
         ui.painter().rect_stroke(
             r,
             16,
