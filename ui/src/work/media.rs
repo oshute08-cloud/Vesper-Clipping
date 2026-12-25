@@ -49,6 +49,12 @@ pub fn stamp(path: &Path) -> Done<Stamp> {
     })
 }
 
+/// Whether an H.264 file has a profile that Windows and graphics cards decode:
+/// Baseline, Main or High, not 4:4:4 or 10-bit.
+fn plain(config: &[u8]) -> bool {
+    matches!(config.get(1), Some(66 | 77 | 100))
+}
+
 /// The layout of a Vesper recording.
 #[derive(PartialEq)]
 pub struct Layout {
@@ -64,6 +70,7 @@ pub fn layout(path: &Path, frames: i64) -> Done<Layout> {
     require(
         RATES.contains(&fps)
             && video.codec == "avc1"
+            && plain(&video.config)
             && (video.width, video.height) == (1920, 1080)
             && !video.reordered
             && video.length * fps == frames * video.scale

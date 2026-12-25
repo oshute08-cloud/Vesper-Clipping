@@ -74,7 +74,8 @@ fn graph(parts: &[(i64, bool)]) -> (String, i64) {
     for (i, (frames, _)) in parts.iter().enumerate().skip(1) {
         let style = STYLES[(i - 1) % STYLES.len()];
         out.push(format!(
-            "[{video}][v{i}]xfade=transition={style}:duration={}:offset={}[x{i}]",
+            "[{video}][v{i}]xfade=transition={style}:duration={}:offset={},\
+             format=yuv420p[x{i}]",
             seconds(BLEND),
             seconds(total - BLEND)
         ));
@@ -135,11 +136,16 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         }
     }
     require(parts.len() > 1, "A reel needs two clips")?;
+    // Reels before version 2 could have colours that Windows cannot play. The
+    // same clips must be able to make a new one.
     let about: Vec<_> = parts
         .iter()
         .map(|p| format!("{:?} {:?} {} {}", p.path, p.key, p.start, p.frames))
         .collect();
-    let target = folder.join(format!("Reel-{}.mp4", fingerprint(&about.join("\n"))));
+    let target = folder.join(format!(
+        "Reel-{}.mp4",
+        fingerprint(&format!("2\n{}", about.join("\n")))
+    ));
     if target.exists() {
         return Err(Fail::Exists);
     }

@@ -78,6 +78,10 @@ class Jobs(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('Finding highlights 3 / 3', out)
         made = next(self.dir.glob('Reel-*.mp4'))
+        # Blends once turned the picture into 4:4:4, which Windows cannot play.
+        kind = sp.check_output([FF.with_name('ffprobe.exe'), '-v', 'error', '-select_streams', 'v', '-show_entries',
+                                'stream=profile,pix_fmt', '-of', 'csv=p=0', made], text=True).strip()
+        self.assertEqual(kind, 'High,yuv420p')
         # Three parts of 180 frames share two blends of 18.
         total = 180*3-36
         raw = sp.check_output([FF, '-v', 'error', '-i', made, '-vf', 'scale=1:1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
