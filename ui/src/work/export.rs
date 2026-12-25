@@ -374,13 +374,7 @@ impl Finisher {
             .creation_flags(QUIET)
             .stdin(frames)
             .stdout(output)
-            .stderr(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("C:/Vesper Project/Vesper/Vesper-Clipping/runs/enc.log")
-                    .map_or(Stdio::null(), Stdio::from),
-            )
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Fail::Tool)?;
         all.children.push(made);
@@ -388,9 +382,6 @@ impl Finisher {
     }
     /// Whether the tool made every frame it was asked for.
     fn finish(&mut self) -> Done {
-        if let Ok(Some(c)) = self.children[1].try_wait() {
-            eprintln!("tool code {c:?}");
-        }
         if ended(&self.children[1], Duration::from_secs(30)) && self.children[1].wait()?.success() {
             Ok(())
         } else {
