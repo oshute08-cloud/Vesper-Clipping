@@ -252,7 +252,9 @@ pub fn credit(target: &Path) {
 pub fn keep_inputs(target: &Path, clips: &[(PathBuf, [f64; 2])]) {
     if let Some(notes) = std::env::var_os("VESPER_NOTES") {
         let _ = crate::inputs::Track::joined(Path::new(&notes), target, clips);
-        let _ = crate::webcam::Track::joined(Path::new(&notes), target, clips);
+        for kind in [crate::webcam::Kind::Webcam, crate::webcam::Kind::Light] {
+            let _ = crate::webcam::Track::joined(Path::new(&notes), kind, target, clips);
+        }
     }
 }
 fn request<T: serde::de::DeserializeOwned>() -> Done<T> {

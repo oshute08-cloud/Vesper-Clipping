@@ -1,40 +1,81 @@
-//! Records the chosen webcam while capture runs, for as long as the replay is.
-//! The camera is on only then. FFmpeg opens it and ends by itself when this
-//! process goes, because nobody reads its pictures any more.
+//! Records what lies beside a clip in a video of its own: the chosen webcam,
+//! and how bright an HDR game is. Only while capture runs, and for as long as
+//! the replay is. FFmpeg ends by itself when this process goes, because nobody
+//! reads its pictures any more, and a camera is off then.
 use super::*;
-use crate::webcam::{self as film, Part, RATE, Track};
-use std::{collections::VecDeque, io::Write};
+use crate::webcam::{self as film, Kind, Part, RATE, Track};
+use std::{
+    collections::VecDeque,
+    io::{BufRead, Write},
+    sync::atomic::AtomicU32,
+};
 
-/// One compressed picture and when it came.
+/// One compressed picture and when it came. For light, when it was shown.
 struct Picture {
     at: i64,
     key: bool,
+    /// Pictures with the same number follow each other without a gap.
+    run: u32,
     data: Vec<u8>,
 }
 pub struct Webcam {
+    kind: Kind,
     name: String,
     keep: i64,
     pictures: Mutex<VecDeque<Picture>>,
+    runs: AtomicU32,
+    white: Mutex<f32>,
 }
+/// Pictures of light a second.
+const LIGHTS: f64 = 60.;
 /// From a camera's sensor to here, about: half a picture of light, the way
 /// through Windows and the encoder. Measured without the camera's own part.
 const LATE: f64 = 0.05;
+
+/// The window to look at. Zeros while no game is in front.
+pub type Seen = (u64, u32);
 
 impl Webcam {
     /// `history` is the length of the replay in seconds.
     pub fn new(name: String, history: i64) -> Self {
         Self {
+            kind: Kind::Webcam,
             name,
             keep: history + 20,
             pictures: Mutex::default(),
+            runs: AtomicU32::new(0),
+            white: Mutex::default(),
         }
     }
-    pub fn watch(&self, done: &session::Gate) {
+    /// `framing` is that of the clips.
+    pub fn light(framing: String, history: i64) -> Self {
+        Self {
+            kind: Kind::Light,
+            ..Self::new(framing, history)
+        }
+    }
+    fn rate(&self) -> f64 {
+        match self.kind {
+            Kind::Webcam => RATE,
+            Kind::Light => LIGHTS,
+        }
+    }
+    pub fn watch(&self, done: &session::Gate, seen: impl Fn() -> Seen + Sync) {
+        if self.kind == Kind::Light {
+            // Most screens are not in HDR. Asking Windows costs next to nothing.
+            while !done.wait(Duration::from_secs(1)) {
+                let game = seen();
+                if game.0 != 0 && display::hdr() {
+                    let _ = self.record_light(game, done, &seen);
+                }
+            }
+            return;
+        }
         loop {
             // Not every camera has this size. Then take what it gives.
             for asked in [true, false] {
                 let began = Instant::now();
-                let _ = self.record(asked, done);
+                let _ = self.record_camera(asked, done);
                 if done.is_open() || began.elapsed() > Duration::from_secs(3) {
                     break;
                 }
@@ -45,17 +86,30 @@ impl Webcam {
             }
         }
     }
-    fn record(&self, asked: bool, done: &session::Gate) -> Done {
-        // Pictures go to the card first. Otherwise the encoder needs 240 MB more.
+    /// FFmpeg's options before the input. Pictures go to the card first.
+    /// Otherwise the encoder needs 240 MB more.
+    fn begin() -> media::Args {
         let card = if coder::nvenc() {
             ":,vendor_id=0x10de"
         } else {
             ""
         };
-        let mut args = media::words(&format!(
+        media::words(&format!(
             "-v error -nostdin -filter_threads 1 -init_hw_device d3d11va=gpu{card} \
              -filter_hw_device gpu"
-        ));
+        ))
+    }
+    /// And those after it. `most` is in megabits a second.
+    fn end(filters: &str, rate: f64, cq: u32, most: u32) -> media::Args {
+        media::words(&format!(
+            "-an -vf {filters}format=nv12,hwupload -c:v h264_nvenc -preset p3 -tune ull -delay 0 \
+             -surfaces 4 -rc vbr -cq {cq} -b:v 0 -maxrate {most}M -bufsize {most}M -bf 0 \
+             -g {rate} -profile:v high {} -bsf:v h264_metadata=aud=insert -f h264 pipe:1",
+            media::COLOURS
+        ))
+    }
+    fn record_camera(&self, asked: bool, done: &session::Gate) -> Done {
+        let mut args = Self::begin();
         if let Some(test) = self.name.strip_prefix("test:") {
             // Other pictures instead of a camera, for checks.
             args.extend(media::words(test));
@@ -66,105 +120,190 @@ impl Webcam {
             }
             args.extend(["-i".into(), format!("video={}", self.name).into()]);
         }
-        args.extend(media::words(&format!(
-            "-an -vf fps={RATE},scale=-2:'min(720,ih)':flags=fast_bilinear,format=nv12,hwupload \
-             -c:v h264_nvenc -preset p3 -tune ull -delay 0 -surfaces 4 -rc vbr -cq 24 -b:v 0 \
-             -maxrate 6M -bufsize 6M -bf 0 -g {RATE} -profile:v high {} \
-             -bsf:v h264_metadata=aud=insert -f h264 pipe:1",
-            media::COLOURS
-        )));
-        self.pictures.lock().unwrap().clear();
+        let size = format!("fps={RATE},scale=-2:'min(720,ih)':flags=fast_bilinear,");
+        args.extend(Self::end(&size, RATE, 24, 6));
+        self.collect(args, Stdio::null(), None, &|| done.is_open())
+    }
+    fn record_light(
+        &self,
+        game: Seen,
+        done: &session::Gate,
+        seen: &(impl Fn() -> Seen + Sync),
+    ) -> Done {
+        // A plain pipe. Rust's own would pass every picture through here.
+        let (frames, output) = link()?;
+        let mut helper = Command::new(tool("light.exe"))
+            .args([game.0.to_string(), self.name.clone()])
+            .creation_flags(HIDDEN)
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // "start 123 white 240.0", or nothing where there is no HDR.
+        let mut line = String::new();
+        let _ = io::BufReader::new(helper.stderr.take().unwrap()).read_line(&mut line);
+        let words: Vec<_> = line.split_whitespace().collect();
+        let begun = match words[..] {
+            ["start", at, "white", nits] => at.parse::<i64>().ok().zip(nits.parse::<f32>().ok()),
+            _ => None,
+        };
+        let result = match begun {
+            Some((start, white)) => {
+                {
+                    // Clips have one white. Another one makes a new start.
+                    let mut now = self.white.lock().unwrap();
+                    if *now != white {
+                        self.pictures.lock().unwrap().clear();
+                    }
+                    *now = white;
+                }
+                let mut args = Self::begin();
+                args.extend(media::words(&format!(
+                    "-f rawvideo -pix_fmt nv12 -s 960x540 -r {LIGHTS} {} -i pipe:0",
+                    media::COLOURS
+                )));
+                args.extend(Self::end("", LIGHTS, 20, 8));
+                // Windows change with the game and when it goes to the desktop.
+                let over = || done.is_open() || seen() != game;
+                self.collect(args, frames, Some(start), &over)
+            }
+            None => Err(Fail::Bad("No HDR here")),
+        };
+        let _ = helper.kill();
+        let _ = helper.wait();
+        // It says no at once, so do not ask it all the time.
+        if result.is_err() {
+            done.wait(Duration::from_secs(4));
+        }
+        result
+    }
+    /// Run FFmpeg and hold its pictures until `over`. With a start in ticks
+    /// they came evenly from then on.
+    fn collect(
+        &self,
+        args: media::Args,
+        input: Stdio,
+        start: Option<i64>,
+        over: &(dyn Fn() -> bool + Sync),
+    ) -> Done {
+        let run = self.runs.fetch_add(1, Ordering::Relaxed);
         let mut child = Command::new(ffmpeg())
             .args(coder::suited(args))
             .creation_flags(media::QUIET)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
         let mut pipe = child.stdout.take().unwrap();
-        let over = session::Gate::default();
+        let ended = session::Gate::default();
         thread::scope(|scope| {
-            let (child, over) = (&mut child, &over);
+            let (child, ended) = (&mut child, &ended);
             scope.spawn(move || {
-                while !done.wait(Duration::from_millis(100)) && !over.is_open() {}
+                while !ended.wait(Duration::from_millis(100)) && !over() {}
                 let _ = child.kill();
                 let _ = child.wait();
             });
             let mut units = Units::default();
             let mut block = vec![0; 1 << 16];
+            let step = frequency() as f64 / self.rate();
+            let mut number = 0;
             while let Ok(n) = pipe.read(&mut block) {
                 if n == 0 {
                     break;
                 }
                 let now = ticks();
                 for (key, data) in units.feed(&block[..n]) {
-                    self.add(now, key, data);
+                    // A picture is complete once the next one begins.
+                    let at = match start {
+                        Some(start) => start + (number as f64 * step) as i64,
+                        None => now - step as i64,
+                    };
+                    number += 1;
+                    self.add(Picture { at, key, run, data });
                 }
             }
-            over.open();
+            ended.open();
         });
         Ok(())
     }
-    /// A picture is complete once the next one begins.
-    fn add(&self, now: i64, key: bool, data: Vec<u8>) {
-        let at = now - (frequency() as f64 / RATE) as i64;
+    fn add(&self, picture: Picture) {
+        let old = picture.at - self.keep * frequency();
         let mut pictures = self.pictures.lock().unwrap();
-        pictures.push_back(Picture { at, key, data });
-        let old = at - self.keep * frequency();
+        pictures.push_back(picture);
         while pictures.front().is_some_and(|p| p.at < old) {
             pictures.pop_front();
         }
     }
-    /// Keep the camera of a saved clip. The clip is already safe, so a
+    /// Keep the pictures of a saved clip. The clip is already safe, so a
     /// failure here is not reported.
     pub fn save(&self, notes: &Path, clip: &Path, from: i64, to: i64) {
         let _ = self.store(notes, clip, from, to);
     }
     fn store(&self, notes: &Path, clip: &Path, from: i64, to: i64) -> Done {
-        let second = frequency() as f64;
-        let (mut data, mut times) = (vec![], vec![]);
+        let (second, rate) = (frequency() as f64, self.rate());
+        // Each run becomes a video of its own: its times and pictures.
+        let mut runs: Vec<(u32, Vec<i64>, Vec<u8>)> = vec![];
         {
             let pictures = self.pictures.lock().unwrap();
-            let start = pictures.iter().rposition(|p| p.key && p.at <= from);
-            let start = start.or_else(|| pictures.iter().position(|p| p.key));
-            for picture in pictures.iter().skip(start.unwrap_or(pictures.len())) {
+            let start = (pictures.iter()).rposition(|p| p.key && p.at <= from);
+            for picture in pictures.iter().skip(start.unwrap_or(0)) {
                 if picture.at >= to {
                     break;
+                }
+                if runs.last().is_none_or(|r| r.0 != picture.run) {
+                    runs.push((picture.run, vec![], vec![]));
+                }
+                let (_, times, data) = runs.last_mut().unwrap();
+                // The oldest ones may have lost their keyframe.
+                if times.is_empty() && !picture.key {
+                    continue;
                 }
                 times.push(picture.at);
                 data.extend_from_slice(&picture.data);
             }
         }
-        require(times.len() > 5, "No camera pictures")?;
-        // They come unevenly, but were taken evenly. The middle of all is the
-        // best guess for when the first one was.
-        let mut first: Vec<f64> = (times.iter().enumerate())
-            .map(|(i, at)| (at - from) as f64 / second - i as f64 / RATE)
-            .collect();
-        let half = first.len() / 2;
-        let at = *first.select_nth_unstable_by(half, f64::total_cmp).1 - LATE;
-        let about = film::file(notes, clip).ok_or(Fail::Bad("No name"))?;
-        fs::create_dir_all(film::folder(notes))?;
-        let video = about.with_extension("0.mp4");
-        let raw = media::Passing(about.with_extension("h264"));
-        fs::File::create(&raw.0)?.write_all(&data)?;
-        let mut args = media::words(&format!("-v error -nostdin -y -r {RATE} -f h264 -i"));
-        args.push(raw.0.clone().into());
-        args.extend(media::words("-c copy -movflags +faststart -f mp4"));
-        args.push(video.clone().into());
-        run(&ffmpeg(), args, 30, media::QUIET)?;
-        let made = mp4::read(&video)?;
-        let picture = made.first().ok_or(Fail::Bad("No picture"))?;
+        // What came before the clip has nothing to show in it.
+        runs.retain(|(_, times, _)| times.len() > 5 && times.last().is_some_and(|t| *t > from));
+        require(!runs.is_empty(), "No pictures")?;
+        let about = film::file(notes, self.kind, clip).ok_or(Fail::Bad("No name"))?;
+        fs::create_dir_all(film::folder(notes, self.kind))?;
         let length = (to - from) as f64 / second;
-        let track = Track {
-            clip: clip.into(),
-            wide: picture.width as f32 / picture.height.max(1) as f32,
-            parts: vec![Part {
+        let (mut parts, mut wide) = (vec![], 1.);
+        for (i, (_, times, data)) in runs.into_iter().enumerate() {
+            // A camera's pictures come unevenly, but were taken evenly. The
+            // middle of all is the best guess for when the first one was.
+            let mut first: Vec<f64> = (times.iter().enumerate())
+                .map(|(i, at)| (at - from) as f64 / second - i as f64 / rate)
+                .collect();
+            let half = first.len() / 2;
+            let late = if self.kind == Kind::Webcam { LATE } else { 0. };
+            let at = *first.select_nth_unstable_by(half, f64::total_cmp).1 - late;
+            let video = about.with_extension(format!("{i}.mp4"));
+            let raw = media::Passing(about.with_extension("h264"));
+            fs::File::create(&raw.0)?.write_all(&data)?;
+            let mut args = media::words(&format!("-v error -nostdin -y -r {rate} -f h264 -i"));
+            args.push(raw.0.clone().into());
+            args.extend(media::words("-c copy -movflags +faststart -f mp4"));
+            args.push(video.clone().into());
+            run(&ffmpeg(), args, 30, media::QUIET)?;
+            let made = mp4::read(&video)?;
+            let picture = made.first().ok_or(Fail::Bad("No picture"))?;
+            wide = picture.width as f32 / picture.height.max(1) as f32;
+            let end = at + times.len() as f64 / rate;
+            // The last picture is still on its way when a clip is saved.
+            let rest = if self.kind == Kind::Webcam { 0.2 } else { 0.1 };
+            parts.push(Part {
                 file: video,
                 at,
                 from: at.max(0.),
-                to: (at + times.len() as f64 / RATE + 0.2).min(length),
-            }],
+                to: (end + rest).min(length),
+            });
+        }
+        let track = Track {
+            clip: clip.into(),
+            wide,
+            white: *self.white.lock().unwrap(),
+            parts,
         };
         Ok(crate::library::store(&about, &track)?)
     }
@@ -202,10 +341,10 @@ fn holds_key(data: &[u8]) -> bool {
         .any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 5)
 }
 
-/// Remove the cameras of clips that have been gone for a month.
-pub fn tidy(notes: &Path) {
+/// Remove the pictures of clips that have been gone for a month.
+pub fn tidy(notes: &Path, kind: Kind) {
     let old = Duration::from_secs(30 * 86400);
-    for entry in fs::read_dir(film::folder(notes))
+    for entry in fs::read_dir(film::folder(notes, kind))
         .into_iter()
         .flatten()
         .flatten()
@@ -221,7 +360,7 @@ pub fn tidy(notes: &Path) {
         };
         let clip = track.clip;
         if !clip.exists() && clip.parent().is_some_and(Path::is_dir) {
-            let own = film::folder(notes);
+            let own = film::folder(notes, kind);
             for part in track.parts.iter().filter(|p| p.file.parent() == Some(&own)) {
                 let _ = fs::remove_file(&part.file);
             }
@@ -264,7 +403,12 @@ mod tests {
     fn only_the_replay_stays_in_memory() {
         let camera = Webcam::new("none".into(), 15);
         for i in 0..100 {
-            camera.add(i * frequency(), i % 2 == 0, vec![0; 10]);
+            camera.add(Picture {
+                at: i * frequency(),
+                key: i % 2 == 0,
+                run: 0,
+                data: vec![0; 10],
+            });
         }
         assert_eq!(camera.pictures.lock().unwrap().len(), 36);
     }

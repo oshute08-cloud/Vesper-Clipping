@@ -349,6 +349,8 @@ pub struct Studio {
     /// The clip's webcam, if it has one.
     filmed: Option<PathBuf>,
     camera: overlay::Camera,
+    /// How bright the clip really was is known.
+    lit: bool,
     /// The Motion page changes one piece instead of the whole video.
     single: bool,
     /// The tracks cannot be mixed, so the player's own sound is used.
@@ -839,7 +841,9 @@ impl Studio {
         };
         self.pressed = inputs::file(&details::notes_file(), &path)
             .filter(|file| inputs::Track::open(file).is_some());
-        self.filmed = webcam::file(&details::notes_file(), &path)
+        self.lit = webcam::file(&details::notes_file(), webcam::Kind::Light, &path)
+            .is_some_and(|file| webcam::Track::open(&file).is_some());
+        self.filmed = webcam::file(&details::notes_file(), webcam::Kind::Webcam, &path)
             .filter(|file| webcam::Track::open(file).is_some());
         let mut edit = library::read::<Saved>(&self.home.join(file_name(&id)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
@@ -1408,6 +1412,7 @@ impl Studio {
             let track = webcam::Track {
                 clip: PathBuf::new(),
                 wide: 16. / 9.,
+                white: 0.,
                 parts: vec![part],
             };
             let _ = library::store(&file, &track);
@@ -4607,6 +4612,9 @@ impl Studio {
                 Page::Edit if sounds => "Drag the dots on a track to fade. Shift fades all.".into(),
                 Page::Share if share && self.moving_picture() => {
                     "Silent, up to 20 seconds and 640 pixels wide.".into()
+                }
+                Page::Share if share && self.tall() && self.lit => {
+                    "Bright lights as the game had them. This preview stays SDR.".into()
                 }
                 Page::Share if share && self.tall() => {
                     "Bright lights by RTX. This preview stays SDR.".into()

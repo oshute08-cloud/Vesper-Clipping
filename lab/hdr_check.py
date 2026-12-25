@@ -1,13 +1,18 @@
 """Captures known colours in SDR and, with --hdr, on a screen in HDR mode.
 
+With --light it also records the real light of a window and exports it as HDR.
+
 --hdr switches the main screen to HDR for about half a minute and back again.
 A strip of colours shows at the top left without taking focus. The clips go to
 a temporary folder that is removed at the end.
 """
 import ctypes as ct
 from ctypes import wintypes as w
+import json
+import math
 import os
 from pathlib import Path
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -20,6 +25,8 @@ user.SetProcessDpiAwarenessContext(ct.c_void_p(-4))
 COLOURS = [(255, 255, 255), (192, 192, 192), (128, 128, 128), (64, 64, 64), (220, 40, 40), (40, 200, 60), (50, 80, 230),
            (240, 150, 30)]
 SIDE = 110
+# What hdr_strip.exe shows, in times white.
+LIGHT = [(.5,)*3, (1,)*3, (1.5,)*3, (2,)*3, (3,)*3, (4,)*3, (3, 1.5, .3), (.3, .6, 3)]
 
 
 class Luid(ct.Structure):
@@ -156,6 +163,69 @@ def capture(place, mode, bright=False):
     return seen
 
 
+def nits(signal):
+    """Light of an HLG picture on a screen of 1000 nits, from BT.2020 R, G, B."""
+    e = [s*s/3 if s <= .5 else (math.exp((s-.55991073)/.17883277)+.28466892)/12 for s in signal]
+    y = sum(a*b for a, b in zip(e, (.2627, .678, .0593)))
+    return [1000*max(y, 1e-6)**.2*v for v in e]
+
+
+def real_light(place):
+    """Record a bright window like a game, export it as HDR and read its light."""
+    from focus_check import born, signal
+    from test_export import export
+    session, folder = f'window-{time.time_ns()}', ROOT/'runs'
+    (folder/session).mkdir()
+    light = sp.Popen([BIN/'hdr_strip.exe', '495'], stdout=sp.PIPE, text=True, creationflags=HIDDEN)
+    window, white, peak = light.stdout.readline().split()
+    white = float(white)*80
+    env = dict(os.environ, VESPER_PROFILE='60,60,15', VESPER_START='replay', VESPER_GAME_FIRST='0', VESPER_AUDIO='none',
+               VESPER_FRAMING='0,100,50,50', VESPER_CLIP_IMAGE='0', VESPER_CLIP_KEY=str(6 << 8 | 0x78), VESPER_CLIP_DIR=str(place),
+               VESPER_LIGHT='1', VESPER_NOTES=str(place/'notes.jsonl'))
+    work = sp.Popen([BIN/'Vesper.exe', '--work', 'session', session, window, str(light.pid), str(born(light.pid)), '--owner',
+                     str(os.getpid())], env=env, creationflags=HIDDEN, cwd=ROOT, stderr=sp.DEVNULL)
+    try:
+        pump(9)
+        signal(session, 'save')
+        pump(3)
+    finally:
+        (folder/session/'stop').write_text('')
+        work.wait(30)
+        light.kill()
+        light.wait()
+    clip = max(place.glob('Vesper-*.mp4'), key=lambda p: p.stat().st_mtime)
+    about = json.loads((place/'light'/f'{clip.name}.json').read_text())
+    print(f"white is {about['white']:.0f} nits, light known", *(f"{p['from']:.2f} to {p['to']:.2f} s" for p in about['parts']))
+    probe = json.loads(sp.check_output([FF.replace('ffmpeg', 'ffprobe') if isinstance(FF, str) else FF.with_name('ffprobe.exe'), '-v',
+                                        'error', '-show_streams', '-of', 'json', clip]))['streams'][0]
+    frames = int(probe['nb_frames'])
+    os.environ['VESPER_NOTES'] = env['VESPER_NOTES']
+    first = round((about['parts'][0]['from']+.2)*60)
+    map_ = sp.check_output([FF, '-v', 'error', '-sseof', '-1', '-i', about['parts'][-1]['file'], '-frames:v', '1', '-vf',
+                            'crop=iw:32:0:250,format=yuv420p', '-f', 'rawvideo', '-'], creationflags=HIDDEN)
+    plain = sp.check_output([FF, '-v', 'error', '-sseof', '-1', '-i', clip, '-frames:v', '1', '-vf', 'crop=iw:64:0:500,format=yuv420p',
+                             '-f', 'rawvideo', '-'], creationflags=HIDDEN)
+    print('light map', [round(2**((map_[16*960+i*120+60]-16)/219*5-.25), 2) for i in range(8)], 'clip', [plain[32*1920+i*240+120] for i in range(8)])
+    found = {}
+    for name, path in ('real light', env['VESPER_NOTES']), ('guessed', ''):
+        os.environ['VESPER_NOTES'] = path
+        out = export(dict(source=str(clip), folder=str(place), bytes=clip.stat().st_size, title='', fps=60, frames=frames, spans=[[first, frames-3]],
+                          copy=False, sounds=[], parts=[], look=dict(hdr=True, height=1080)))
+        raw = sp.check_output([FF, '-v', 'error', '-sseof', '-1', '-i', out, '-frames:v', '1', '-vf',
+                               'crop=iw:64:0:500,scale=1920:1:flags=neighbor:in_color_matrix=bt2020:in_range=tv,format=rgb48le', '-f', 'rawvideo', '-'], creationflags=HIDDEN)
+        out.unlink()
+        seen = [nits([v/65535 for v in struct.unpack('<3H', raw[(i*240+120)*6:(i*240+120)*6+6])]) for i in range(8)]
+        found[name] = [sum(a*b for a, b in zip(s, (.2627, .678, .0593))) for s in seen]
+    true = [white*sum(a*b for a, b in zip(c, (.2126, .7152, .0722))) for c in LIGHT]
+    print(f'{"nits, on the screen":24}', *('%5.0f' % v for v in true))
+    for name, v in found.items():
+        print(f'{name:24}', *('%5.0f' % x for x in v))
+    print('ratio', *('%.2f' % (a/min(b, 1000)) for a, b in zip(found['real light'], true)))
+    for a, b in zip(found['real light'], true):
+        b = min(b, 1000)
+        assert abs(a-b) < .12*b+3, (a, b)
+
+
 def show(name, seen):
     worst = max(abs(a-b) for s, c in zip(seen, COLOURS) for a, b in zip(s, c))
     print(f'{name:28} largest error {worst:3}  ', *('%3d,%3d,%3d' % s for s in seen))
@@ -181,6 +251,8 @@ def main():
                 greys = [s[1] for s in seen[:6]]
                 assert abs(greys[0]-188) < 4 and greys[1] > 238 and greys == sorted(greys), greys
                 assert seen[6][0] > 240 and seen[6][2] < 120 and seen[7][2] > 240 and seen[7][0] < 120
+                if '--light' in sys.argv:
+                    real_light(place)
             finally:
                 switch(before)
                 print('HDR is', 'on' if main_screen()[3] else 'off', 'again, as before')

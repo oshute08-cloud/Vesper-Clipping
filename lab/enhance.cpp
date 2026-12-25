@@ -205,8 +205,10 @@ static std::array<double, 4> kicked(std::array<double, 4> v, int kick, double t)
 // light really was. The same switch as in Chromium's swap_chain_presenter.cc.
 // NVIDIA's app can make the driver write "RTX HDR" into the top right corner.
 // So the picture gets a strip above it, which takes the label and is cut off.
-static int brighten(UINT w, UINT h, bool plain) {
-    const UINT strip = (h/8+15)/16*16, tall = h+strip;
+// With `white` in nits the frames are twice as high, and their lower half tells
+// how bright the light really was. Then nothing is guessed.
+static int brighten(UINT w, UINT h, bool plain, float white = 0) {
+    const UINT strip = white > 0 ? 0 : (h/8+15)/16*16, tall = white > 0 ? 2*h : h+strip;
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     _setmode(_fileno(stdin), _O_BINARY);
@@ -225,10 +227,10 @@ static int brighten(UINT w, UINT h, bool plain) {
     const auto p = processor.get();
     const GUID nvidia{0xfdd62bb4, 0x620b, 0x4fd7, {0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3}};
     UINT able = 0;
-    if (FAILED(context->VideoProcessorGetStreamExtension(p, 0, &nvidia, sizeof able, &able)) || able != 1) plain = true;
+    if (white > 0 || FAILED(context->VideoProcessorGetStreamExtension(p, 0, &nvidia, sizeof able, &able)) || able != 1) plain = true;
     struct { UINT version, method, enable; } info{4, 3, 1};
     if (!plain && FAILED(context->VideoProcessorSetStreamExtension(p, 0, &nvidia, sizeof info, &info))) plain = true;
-    fprintf(stderr, "hdr=%s\n", plain ? "plain" : "rtx");
+    fprintf(stderr, "hdr=%s\n", white > 0 ? "real" : plain ? "plain" : "rtx");
     com_ptr<ID3D11Texture2D> input;
     // The video processor refuses a texture that only shaders can read.
     D3D11_TEXTURE2D_DESC t{w, tall, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
@@ -254,7 +256,8 @@ static int brighten(UINT w, UINT h, bool plain) {
     context->VideoProcessorSetOutputColorSpace1(p, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     Tex y = gpu.texture(w, h, DXGI_FORMAT_R16_UNORM), c = gpu.texture(w/2, h/2, DXGI_FORMAT_R16G16_UNORM);
     gpu.args.out[0] = float(w); gpu.args.out[1] = float(h);
-    gpu.args.count = plain;
+    gpu.args.count = white > 0 ? 2 : plain;
+    gpu.args.step = white;
     gpu.args.first = float(strip);
     struct Slot { com_ptr<ID3D11Texture2D> y, c; };
     std::array<Slot, 3> slots;
@@ -283,7 +286,8 @@ static int brighten(UINT w, UINT h, bool plain) {
         }
         if (fwrite(out.data(), 1, out.size(), stdout) != out.size()) ExitProcess(4);
     };
-    while (fill(0, h, strip) && fill(size_t(w)*tall, h/2, strip/2)) {
+    const UINT rows = tall-strip;
+    while (fill(0, rows, strip) && fill(size_t(w)*tall, rows/2, strip/2)) {
         gpu.context->UpdateSubresource(input.get(), 0, nullptr, in.data(), w, 0);
         D3D11_VIDEO_PROCESSOR_STREAM s{};
         s.Enable = TRUE;
@@ -320,7 +324,7 @@ int main(int argc, char** argv) try {
     if (const auto size = list("in"); !given["hdr"].empty() && size.size() == 2) {
         const UINT w = UINT(size[0]), h = UINT(size[1]);
         if (w%2 || h%2 || w < 64 || h < 64 || w > 4096 || h > 4096) return 2;
-        return brighten(w, h, given["hdr"] == "plain");
+        return brighten(w, h, given["hdr"] == "plain", float(number("white", 0)));
     }
     if (in.size() != 2 || out.size() != 2) {
         fprintf(stderr, "enhance in W,H out W,H [crop X,Y,W,H] [step N] [shutter N] [cuts A,B] [frames N] [sharpen 0..1] [lut FILE] [scaler rtx|clean]\n");

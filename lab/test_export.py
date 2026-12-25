@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -535,6 +536,42 @@ class Export(unittest.TestCase):
         self.assertEqual(middle[10], 0)
         self.assertNotEqual(corner[10], 0)
         out.unlink()
+
+    def test_real_light_makes_the_hdr_video(self):
+        # Left white, right grey. For the first second white was four times as bright.
+        clip = self.folder/'bright.mp4'
+        run_bytes([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=white:s=1920x1080:r={FPS}:d=2', '-f', 'lavfi', '-i',
+                   'anullsrc=r=48000:cl=stereo', '-t', '2', '-vf', 'drawbox=x=960:w=960:h=1080:color=gray:t=fill,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p',
+                   '-c:v', 'h264_nvenc', '-bf', '0', '-g', str(FPS), '-profile:v', 'high', '-colorspace', 'bt709', '-color_range', 'tv',
+                   '-video_track_timescale', str(FPS*1000), '-c:a', 'aac', '-metadata:s:a:0', 'handler_name=Game', '-f', 'mp4', clip])
+        (self.folder/'light').mkdir()
+        light = self.folder/'light'/'bright.mp4.0.mp4'
+        code = lambda times: 16+219*(math.log2(times)+.25)/5
+        run_bytes([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=960x540:r=60:d=2.2', '-vf',
+                   f"format=yuv420p,geq=lum='if(lt(T,1.1),{code(4):.1f},{code(1):.1f})':cb=128:cr=128", '-c:v', 'h264_nvenc', '-bf', '0', '-g', '60', light])
+        # It began a tenth of a second before the clip.
+        about = dict(clip=str(clip), wide=16/9, white=200, parts=[{'file': str(light), 'at': -.1, 'from': 0, 'to': 2}])
+        (self.folder/'light'/'bright.mp4.json').write_text(json.dumps(about))
+        order = self.order([[60, 180]]) | dict(source=str(clip), bytes=clip.stat().st_size, frames=2*FPS, look=dict(hdr=True),
+                                               sounds=[dict(name='Game', muted=False, level=100)])
+        os.environ['VESPER_NOTES'] = str(self.folder/'notes.jsonl')
+        try:
+            out = export(order)
+        finally:
+            del os.environ['VESPER_NOTES']
+        raw = run_bytes([FF, '-v', 'error', '-i', out, '-filter_complex', '[0]split[a][b];[a]crop=64:64:400:500[a];[b]crop=64:64:1400:500[b];'
+                         '[a][b]hstack,scale=2:1:flags=neighbor:in_color_matrix=bt2020:in_range=tv,format=rgb48le', '-f', 'rawvideo', 'pipe:1'])
+        from hdr_check import nits
+        shown = [[nits([v/65535 for v in struct.unpack('<3H', raw[i+k*6:i+k*6+6])])[1] for k in (0, 1)] for i in range(0, len(raw), 12)]
+        self.assertEqual(len(shown), 60)
+        grey = 200*((128/255+.055)/1.055)**2.4
+        print('white', round(shown[10][0]), 'then', round(shown[50][0]), 'grey', round(shown[10][1]), 'of', round(grey))
+        for n, (white, dark) in enumerate(shown):
+            if n != 30:
+                self.assertAlmostEqual(white, 800 if n < 30 else 200, delta=40 if n < 30 else 12, msg=n)
+            self.assertAlmostEqual(dark, grey, delta=4, msg=n)
+        for file in (out, light, clip, self.folder/'light'/'bright.mp4.json'):
+            file.unlink()
 
     def test_a_frame_stands_still(self):
         plain = self.without_tool()

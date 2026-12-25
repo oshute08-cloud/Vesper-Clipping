@@ -23,7 +23,7 @@ if (Test-Path $out) {
 }
 $null = New-Item -ItemType Directory -Force "$out\target\release", "$out\.tools", "$out\Licences"
 Copy-Item "$root\target\package\release\Vesper.exe" $out
-foreach ($n in 'wgc', 'audio', 'enhance', 'stream', 'read_text') { Copy-Item "$root\target\release\$n.exe" "$out\target\release" }
+foreach ($n in 'wgc', 'audio', 'enhance', 'stream', 'light', 'read_text') { Copy-Item "$root\target\release\$n.exe" "$out\target\release" }
 Copy-Item "$root\.tools\ffmpeg.exe" "$out\.tools"
 
 & "$out\.tools\ffmpeg.exe" -hide_banner -L | Set-Content "$out\Licences\FFmpeg.txt" -Encoding utf8

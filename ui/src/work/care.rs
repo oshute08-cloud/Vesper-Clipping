@@ -68,7 +68,7 @@ fn check(clips: &Path) -> Vec<Point> {
             detail,
         });
     };
-    let names = ["wgc", "audio", "enhance", "stream", "read_text"];
+    let names = ["wgc", "audio", "enhance", "light", "stream", "read_text"];
     let mut needed: Vec<_> = names.iter().map(|n| tool(&format!("{n}.exe"))).collect();
     needed.push(ffmpeg());
     needed.retain(|p| !p.is_file());

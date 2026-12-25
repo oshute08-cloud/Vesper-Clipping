@@ -198,11 +198,19 @@ static const float3 Weight2020 = {.2627, .678, .0593};
 float3 hlg(uint2 at) {
     // The strip above the picture only holds the driver's label.
     float3 c = Shown[at+uint2(0, uint(First))].rgb, nits;
-    if (Count == 1) {
+    static const float3x3 Wide = {.6274, .3293, .0433, .0691, .9195, .0114, .0164, .0880, .8956};
+    if (Count == 2) {
+        // Below the picture lies how bright it was, from light.cpp. The capture
+        // left everything darker than 85% of white as it was, and so does this.
+        c = c <= .04045 ? c/12.92 : pow((c+.055)/1.055, 2.4);
+        float most = max(c.r, max(c.g, c.b));
+        float real = exp2(Shown[at+uint2(0, uint(OutSize.y))].r*5-.25);
+        c *= lerp(most, max(real, most), smoothstep(.8, .9, most))/max(most, 1e-4);
+        nits = mul(Wide, c)*Step;
+    } else if (Count == 1) {
         c = light(c);
         float most = max(c.r, max(c.g, c.b)), up = smoothstep(.5, 1, most);
         c *= 203*(1+2.4*up*up);
-        static const float3x3 Wide = {.6274, .3293, .0433, .0691, .9195, .0114, .0164, .0880, .8956};
         nits = mul(Wide, c);
     } else {
         float3 p = pow(c, 1/78.84375);

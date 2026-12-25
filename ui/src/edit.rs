@@ -342,6 +342,9 @@ pub struct Look {
     pub cam: Option<webcam::Place>,
     /// Fade out at the end.
     pub ending: bool,
+    /// Everything over the picture is drawn in black. For light maps.
+    #[serde(skip)]
+    pub blank: bool,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -370,6 +373,7 @@ impl Default for Look {
             keys: None,
             cam: None,
             ending: false,
+            blank: false,
         }
     }
 }

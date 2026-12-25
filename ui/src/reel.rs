@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 38] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 39] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -17,6 +17,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 38] = [
     ("Library-games", false, Some(pos2(1255., 206.))),
     ("Settings", false, None),
     ("Settings-recording", false, None),
+    ("Settings-extras", false, None),
     ("Settings-sound", false, None),
     ("Settings-shortcuts", false, None),
     ("Settings-storage", false, None),

@@ -39,6 +39,8 @@ pub struct Extras {
     pub inputs: bool,
     /// The name of the webcam to record beside clips. Empty for none.
     pub webcam: String,
+    /// Remember how bright HDR games are, for HDR exports.
+    pub light: bool,
 }
 impl Default for Extras {
     fn default() -> Self {
@@ -52,6 +54,7 @@ impl Default for Extras {
             lead: false,
             inputs: false,
             webcam: String::new(),
+            light: false,
         }
     }
 }
@@ -96,6 +99,7 @@ impl Extras {
             .env("VESPER_LEAD", if self.lead { "1" } else { "0" })
             .env("VESPER_INPUTS", if self.inputs { "1" } else { "0" })
             .env("VESPER_WEBCAM", &self.webcam)
+            .env("VESPER_LIGHT", if self.light { "1" } else { "0" })
             .env("VESPER_GAME", game(exe))
             .env("VESPER_NOTES", super::details::notes_file());
     }

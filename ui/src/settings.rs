@@ -1,18 +1,20 @@
 //! Settings in sections. Everything here applies at once and is saved.
 use super::*;
 
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "General",
     "Recording",
+    "Extras",
     "Sound",
     "Shortcuts",
     "Storage",
     "Appearance",
     "This PC",
 ];
-const ABOUT: [&str; 7] = [
+const ABOUT: [&str; 8] = [
     "How Vesper starts and what it tells you.",
     "What is captured, and how much of this PC it may use.",
+    "Kept beside each clip, never in it. Studio shows them or leaves them out.",
     "The tracks in your clips and how your voice sounds.",
     "Keys that work in every game.",
     "Where clips are kept and how much room they get.",
@@ -178,10 +180,11 @@ impl App {
         match self.section {
             0 => self.general(&mut rows),
             1 => self.recording(&mut rows),
-            2 => self.sound(&mut rows),
-            3 => self.shortcuts(&mut rows),
-            4 => self.storage(&mut rows),
-            5 => self.appearance(&mut rows),
+            2 => self.beside(&mut rows),
+            3 => self.sound(&mut rows),
+            4 => self.shortcuts(&mut rows),
+            5 => self.storage(&mut rows),
+            6 => self.appearance(&mut rows),
             _ => self.this_pc(&mut rows),
         }
     }
@@ -273,9 +276,37 @@ impl App {
         ) {
             extras.lead = !extras.lead;
         }
+        const LENGTHS: [(u32, &str); 4] = [
+            (10, "10 seconds"),
+            (15, "15 seconds"),
+            (20, "20 seconds"),
+            (30, "30 seconds"),
+        ];
+        if let Some(short) = rows.choice(
+            "Short clip",
+            "Saved by its own shortcut, whatever the replay length is.",
+            extras.short,
+            &LENGTHS,
+        ) {
+            extras.short = short;
+        }
+        let saved = *extras == before || extras.save();
+        self.keep(saved && changed != Some(false));
+    }
+    fn advance(&mut self, next: advanced::Advanced) {
+        if next != self.recorder.advanced {
+            self.recorder.advanced = next;
+            let saved = !self.saves() || next.store();
+            self.keep(saved);
+        }
+    }
+    fn beside(&mut self, rows: &mut Rows) {
+        rows.locked = (self.recorder.active).then_some("Stop capture to change this.");
+        let extras = &mut self.recorder.extras;
+        let before = extras.clone();
         if rows.switch(
             "Input overlay",
-            "Remembers game keys and buttons beside each clip. Studio shows or hides them.",
+            "Remembers the game keys and buttons you press. Chat inside a game counts too.",
             extras.inputs,
         ) {
             extras.inputs = !extras.inputs;
@@ -311,34 +342,20 @@ impl App {
         let hint = if found.asked.is_none() && names.is_empty() {
             "No webcam found."
         } else {
-            "On only while capture runs. Kept beside each clip. Studio shows or hides it."
+            "The camera is on only while capture runs."
         };
         if let Some(i) = rows.choice("Webcam", hint, now, &options) {
             extras.webcam = i.checked_sub(1).map_or(String::new(), |i| names[i].clone());
         }
-        const LENGTHS: [(u32, &str); 4] = [
-            (10, "10 seconds"),
-            (15, "15 seconds"),
-            (20, "20 seconds"),
-            (30, "30 seconds"),
-        ];
-        if let Some(short) = rows.choice(
-            "Short clip",
-            "Saved by its own shortcut, whatever the replay length is.",
-            extras.short,
-            &LENGTHS,
+        if rows.switch(
+            "Real light for HDR",
+            "Remembers how bright a game in HDR is. HDR exports then need no guess. Costs a little speed.",
+            extras.light,
         ) {
-            extras.short = short;
+            extras.light = !extras.light;
         }
         let saved = *extras == before || extras.save();
-        self.keep(saved && changed != Some(false));
-    }
-    fn advance(&mut self, next: advanced::Advanced) {
-        if next != self.recorder.advanced {
-            self.recorder.advanced = next;
-            let saved = !self.saves() || next.store();
-            self.keep(saved);
-        }
+        self.keep(saved);
     }
     fn recording(&mut self, rows: &mut Rows) {
         let active = self.recorder.active;

@@ -86,11 +86,18 @@ pub fn section(p: &Painter, i: usize, c: Pos2, color: Color32) {
             p.circle_filled(c, 3.6, color);
         }
         2 => {
+            // A picture in the corner of another.
+            let r = Rect::from_center_size(c, vec2(18., 13.));
+            p.rect_stroke(r, 2, stroke, StrokeKind::Middle);
+            let r = Rect::from_center_size(at(4.5, 2.5), vec2(6., 4.5));
+            p.rect_filled(r, 1, color);
+        }
+        3 => {
             for (x, h) in [(-7., 3.), (-3.5, 6.5), (0., 9.), (3.5, 5.), (7., 2.5)] {
                 line(&[(x, -h), (x, h)]);
             }
         }
-        3 => {
+        4 => {
             let r = Rect::from_center_size(c, vec2(18., 13.));
             p.rect_stroke(r, 3, stroke, StrokeKind::Middle);
             for x in [-5., 0., 5.] {
@@ -98,14 +105,14 @@ pub fn section(p: &Painter, i: usize, c: Pos2, color: Color32) {
             }
             line(&[(-4., 2.8), (4., 2.8)]);
         }
-        4 => {
+        5 => {
             for y in [-5., 3.] {
                 let r = Rect::from_center_size(at(0., y + 1.), vec2(17., 7.));
                 p.rect_stroke(r, 2, stroke, StrokeKind::Middle);
                 p.circle_filled(at(5., y + 1.), 1.1, color);
             }
         }
-        5 => {
+        6 => {
             p.circle_stroke(c, 8., stroke);
             for k in 0..9 {
                 let x = k as f32 * 0.9;

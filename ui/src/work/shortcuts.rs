@@ -175,6 +175,7 @@ pub struct Extras {
     /// For the input overlay, when it was asked for.
     inputs: Option<pressed::Pressed>,
     webcam: Option<webcam::Webcam>,
+    light: Option<webcam::Webcam>,
     wishes: Mutex<Wishes>,
     listener: AtomicU32,
     /// Counts sounds. Only the newest one that waits is played.
@@ -187,6 +188,9 @@ pub fn tidy(name: &str) -> String {
 impl Extras {
     pub fn new(session: &str) -> Self {
         let read = |name| var(name).unwrap_or_default();
+        let profile = read("VESPER_PROFILE");
+        let history = profile.split(',').nth(2).and_then(|v| v.parse().ok());
+        let history = history.unwrap_or(60);
         Self {
             session: session.into(),
             keys: bindings(&read("VESPER_KEYS")),
@@ -208,11 +212,10 @@ impl Extras {
             marks: Mutex::default(),
             muted: Arc::default(),
             inputs: (read("VESPER_INPUTS") == "1").then(Default::default),
-            webcam: (!read("VESPER_WEBCAM").is_empty()).then(|| {
-                let profile = read("VESPER_PROFILE");
-                let history = profile.split(',').nth(2).and_then(|v| v.parse().ok());
-                webcam::Webcam::new(read("VESPER_WEBCAM"), history.unwrap_or(60))
-            }),
+            webcam: (!read("VESPER_WEBCAM").is_empty())
+                .then(|| webcam::Webcam::new(read("VESPER_WEBCAM"), history)),
+            light: (read("VESPER_LIGHT") == "1")
+                .then(|| webcam::Webcam::light(read("VESPER_FRAMING"), history)),
             wishes: Mutex::default(),
             listener: AtomicU32::new(0),
             sounds: AtomicU64::new(0),
@@ -311,8 +314,15 @@ impl Extras {
     /// Keep the webcam on until `close`, if one was chosen.
     pub fn hold_webcam(&self) {
         if let (Some(camera), Some(notes)) = (&self.webcam, &self.notes) {
-            camera.watch(&self.over);
-            webcam::tidy(notes);
+            camera.watch(&self.over, || (0, 0));
+            webcam::tidy(notes, crate::webcam::Kind::Webcam);
+        }
+    }
+    /// Remember how bright the game is while it is in HDR, if that was chosen.
+    pub fn hold_light(&self, game: impl Fn() -> webcam::Seen + Sync) {
+        if let (Some(light), Some(notes)) = (&self.light, &self.notes) {
+            light.watch(&self.over, game);
+            webcam::tidy(notes, crate::webcam::Kind::Light);
         }
     }
     pub fn close(&self) {
@@ -476,8 +486,8 @@ impl Extras {
         if let Some(inputs) = &self.inputs {
             inputs.save(notes, clip, when(first), when(last + 1));
         }
-        if let Some(camera) = &self.webcam {
-            camera.save(notes, clip, when(first), when(last + 1));
+        for videos in [&self.webcam, &self.light].into_iter().flatten() {
+            videos.save(notes, clip, when(first), when(last + 1));
         }
     }
     /// Remember the game and the bookmarks of a saved file.

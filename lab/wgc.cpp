@@ -192,6 +192,10 @@ int wmain(int argc, wchar_t** argv) try {
     const Tick f = freq.QuadPart;
     auto signal = std::make_shared<Signal>();
     if (!signal->event) winrt::throw_last_error();
+    // A window on an HDR screen gives light, not ordinary colours. When the
+    // screen changes its mode, the check below starts the capture again.
+    const auto shownIn=[&] { return hdrScreen(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)); };
+    const auto bright=continuous && !switching ? shownIn() : std::nullopt;
     std::shared_ptr<Conversion> conversion;
     std::unique_ptr<SourceSwitch> sources;
     bool previewReady=false, liveReady=false, airReady=false, shutterReady=false;
@@ -211,7 +215,8 @@ int wmain(int argc, wchar_t** argv) try {
         conversion = sources->first();
         size = sources->size();
     } else if (argc >= 8) conversion = std::make_shared<Conversion>(d3d, size.Width, size.Height, paced,
-                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo);
+                                                            slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo,
+                                                            nullptr,false,bright);
     winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer, replayRequest;
     if (continuous) {
         const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();
@@ -282,7 +287,8 @@ int wmain(int argc, wchar_t** argv) try {
     cap::GraphicsCaptureSession session{nullptr};
     if (!switching) {
         pool = cap::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            inspectable.as<dx::Direct3D11::IDirect3DDevice>(), dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            inspectable.as<dx::Direct3D11::IDirect3DDevice>(),
+            bright ? dx::DirectXPixelFormat::R16G16B16A16Float : dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             count, size);
         session = pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
@@ -331,7 +337,7 @@ int wmain(int argc, wchar_t** argv) try {
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     bool announced = false;
     bool stopping = false;
-    Tick nextControlCheck = start;
+    Tick nextControlCheck = start, nextScreenCheck = start+f;
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     const auto leave = [&] {
         sources->leave();
@@ -373,6 +379,11 @@ int wmain(int argc, wchar_t** argv) try {
             // only a fallback and a liveness check in continuous mode.
             if (selected && (!continuous || now() >= nextControlCheck)) {
                 nextControlCheck = now()+f/20;
+                if (continuous && !switching && now()>=nextScreenCheck) {
+                    nextScreenCheck=now()+f;
+                    // Known to the bridge as something that a new start puts right.
+                    if (shownIn().has_value()!=bright.has_value()) throw std::runtime_error("Source resized");
+                }
                 DWORD bytes{};
                 if (!PeekNamedPipe(control,nullptr,0,nullptr,&bytes,nullptr)) break;
                 if (bytes) {

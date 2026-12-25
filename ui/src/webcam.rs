@@ -26,15 +26,28 @@ pub struct Track {
     /// Width divided by height.
     pub wide: f32,
     pub parts: Vec<Part>,
+    /// For light maps: how many nits white has. Otherwise zero.
+    #[serde(default)]
+    pub white: f32,
 }
-/// The folder with every clip's camera, beside the Library's notes.
-pub fn folder(notes: &Path) -> PathBuf {
-    notes.with_file_name("webcam")
+/// What lies beside a clip in a video of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Webcam,
+    /// How bright an HDR game was, see lab/light.cpp.
+    Light,
 }
-/// The file that describes a clip's camera.
-pub fn file(notes: &Path, clip: &Path) -> Option<PathBuf> {
+/// The folder with these videos of every clip, beside the Library's notes.
+pub fn folder(notes: &Path, kind: Kind) -> PathBuf {
+    notes.with_file_name(match kind {
+        Kind::Webcam => "webcam",
+        Kind::Light => "light",
+    })
+}
+/// The file that describes a clip's camera or light.
+pub fn file(notes: &Path, kind: Kind, clip: &Path) -> Option<PathBuf> {
     let name = clip.file_name()?.to_string_lossy();
-    Some(folder(notes).join(format!("{name}.json")))
+    Some(folder(notes, kind).join(format!("{name}.json")))
 }
 impl Track {
     pub fn open(file: &Path) -> Option<Self> {
@@ -57,7 +70,7 @@ impl Track {
         for part in &other.parts {
             let (a, b) = (part.from.max(from), part.to.min(to));
             if a < b {
-                self.wide = other.wide;
+                (self.wide, self.white) = (other.wide, other.white);
                 self.parts.push(Part {
                     file: part.file.clone(),
                     at: part.at + shift,
@@ -70,14 +83,19 @@ impl Track {
     /// Join the cameras of what now follows each other: each clip, and its
     /// first and last second there. Every clip keeps videos of its own, so
     /// one can go without the others.
-    pub fn joined(notes: &Path, target: &Path, clips: &[(PathBuf, [f64; 2])]) -> io::Result<()> {
+    pub fn joined(
+        notes: &Path,
+        kind: Kind,
+        target: &Path,
+        clips: &[(PathBuf, [f64; 2])],
+    ) -> io::Result<()> {
         let mut all = Self {
             clip: target.into(),
             ..Self::default()
         };
         let mut start = 0.;
         for (clip, [from, to]) in clips {
-            if let Some(own) = file(notes, clip).and_then(|f| Self::open(&f)) {
+            if let Some(own) = file(notes, kind, clip).and_then(|f| Self::open(&f)) {
                 all.append(&own, [*from, *to], start);
             }
             start += to - from;
@@ -85,7 +103,7 @@ impl Track {
         if all.parts.is_empty() {
             return Ok(());
         }
-        let about = file(notes, target).ok_or(io::ErrorKind::InvalidInput)?;
+        let about = file(notes, kind, target).ok_or(io::ErrorKind::InvalidInput)?;
         let mut known: Vec<(PathBuf, PathBuf)> = vec![];
         for part in &mut all.parts {
             let same = known.iter().find(|(old, _)| *old == part.file);
@@ -250,6 +268,7 @@ mod tests {
         let track = Track {
             clip: PathBuf::new(),
             wide: 1.5,
+            white: 0.,
             parts: vec![part("a", -0.5, 0., 4.), part("b", 5.9, 6., 9.)],
         };
         assert_eq!(track.picture(0.), Some((0, 15)));
@@ -295,15 +314,16 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vesper-webcam-{}", std::process::id()));
         let notes = root.join("notes");
         let clip = PathBuf::from("C:/clips/a.mp4");
-        std::fs::create_dir_all(folder(&notes)).unwrap();
-        let video = folder(&notes).join("a.mp4.0.mp4");
+        std::fs::create_dir_all(folder(&notes, Kind::Webcam)).unwrap();
+        let video = folder(&notes, Kind::Webcam).join("a.mp4.0.mp4");
         std::fs::write(&video, b"video").unwrap();
         let track = Track {
             clip: clip.clone(),
             wide: 1.6,
+            white: 0.,
             parts: vec![part(video.to_str().unwrap(), 0., 0., 10.)],
         };
-        super::super::library::store(&file(&notes, &clip).unwrap(), &track).unwrap();
+        super::super::library::store(&file(&notes, Kind::Webcam, &clip).unwrap(), &track).unwrap();
         let target = Path::new("C:/clips/both.mp4");
         let other = PathBuf::from("C:/clips/none.mp4");
         let order = [
@@ -311,16 +331,26 @@ mod tests {
             (other.clone(), [0., 4.]),
             (clip, [0., 1.]),
         ];
-        Track::joined(&notes, target, &order).unwrap();
+        Track::joined(&notes, Kind::Webcam, target, &order).unwrap();
         std::fs::remove_file(video).unwrap();
-        let both = Track::open(&file(&notes, target).unwrap()).unwrap();
+        let both = Track::open(&file(&notes, Kind::Webcam, target).unwrap()).unwrap();
         assert_eq!(both.parts.len(), 2);
         assert_eq!(both.parts[0].file, both.parts[1].file);
         assert_eq!((both.parts[1].from, both.parts[1].to), (7., 8.));
         assert_eq!(std::fs::read(&both.parts[0].file).unwrap(), b"video");
         // Nothing is written where no clip had a camera.
-        Track::joined(&notes, Path::new("C:/clips/c.mp4"), &[(other, [0., 1.])]).unwrap();
-        assert!(!file(&notes, Path::new("C:/clips/c.mp4")).unwrap().exists());
+        Track::joined(
+            &notes,
+            Kind::Webcam,
+            Path::new("C:/clips/c.mp4"),
+            &[(other, [0., 1.])],
+        )
+        .unwrap();
+        assert!(
+            !file(&notes, Kind::Webcam, Path::new("C:/clips/c.mp4"))
+                .unwrap()
+                .exists()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -24,6 +24,8 @@ try {
     if ($LASTEXITCODE) {throw "Text reader build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\stream.cpp /Fo:target\release\stream.obj /Fe:target\release\stream.exe d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib user32.lib"
     if ($LASTEXITCODE) {throw "Live program build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\light.cpp /Fo:target\release\light.obj /Fe:target\release\light.exe d3d11.lib dxgi.lib user32.lib windowsapp.lib d3dcompiler.lib"
+    if ($LASTEXITCODE) {throw "Light recorder build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\enhance.cpp /Fo:target\release\enhance.obj /Fe:target\release\enhance.exe d3d11.lib dxgi.lib windowsapp.lib d3dcompiler.lib"
     if ($LASTEXITCODE) {throw "Picture tool build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\chart.cpp /Fo:target\release\chart.obj /Fe:target\release\chart.exe d3d11.lib windowsapp.lib d3dcompiler.lib"

@@ -789,7 +789,11 @@ pub fn main(order: &Order) -> Done {
     require(stamp(source)? == key, "The clip has changed")?;
     let output = match gif {
         Some(megabytes) => animate(&output, &work.0, megabytes)?,
-        None if tall.is_some() => brighten(&output, &work.0, tall.unwrap_or(0))?,
+        None if tall.is_some() => {
+            let look = look.as_ref().unwrap();
+            let light = lit(&job, look, spans, &work.0)?;
+            brighten(&output, &work.0, tall.unwrap_or(0), light)?
+        }
         None => output,
     };
     finish(&output, &target)?;
@@ -807,8 +811,110 @@ pub fn main(order: &Order) -> Done {
     say(&format!("Saved {name}"));
     Ok(())
 }
+/// How bright a finished video really was, as a video that is cut and framed
+/// the same way, and white in nits. None when that is not known for all of it.
+fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(PathBuf, f32)>> {
+    use crate::webcam::{Kind, Track, file};
+    let (fps, frames) = (job.fps, job.frames);
+    let track = std::env::var_os("VESPER_NOTES")
+        .and_then(|notes| file(Path::new(&notes), Kind::Light, job.source))
+        .and_then(|about| Track::open(&about))
+        .filter(|t| t.white > 0.);
+    let Some(track) = track else {
+        return Ok(None);
+    };
+    let known = |f: i64| {
+        let at = (f as f64 + 0.5) / fps as f64;
+        track.parts.iter().any(|p| p.from <= at && at < p.to)
+    };
+    // Two frames at the edges are no reason to guess all of it.
+    let edges = |f: &i64| *f > 1 && *f < frames - 2;
+    if !spans
+        .iter()
+        .flat_map(|[a, b]| *a..*b)
+        .filter(edges)
+        .all(known)
+    {
+        return Ok(None);
+    }
+    say("Finding the light");
+    // First like the recording: the same frames, so the same edit fits.
+    let length = frames as f64 / fps as f64;
+    let mut inputs = words(&format!(
+        "-f lavfi -i color=black:s=960x540:r={fps}:d={length:.4}"
+    ));
+    let mut graph = "[0:v]format=yuv420p[a0]".to_string();
+    for (i, part) in track.parts.iter().enumerate() {
+        inputs.extend(words(&format!("-itsoffset {:.6}", part.at)));
+        inputs.extend(input(&part.file));
+        // A hair later than the frame, so the one of the same moment is taken.
+        graph += &format!(
+            ";[{0}:v]setpts=PTS-0.002/TB[p{0}];[a{i}][p{0}]overlay=eof_action=repeat:\
+             enable='between(t,{1:.4},{2:.4})'[a{0}]",
+            i + 1,
+            part.from - 0.004,
+            part.to + 0.05,
+        );
+    }
+    let whole = work.join("light.mp4");
+    let mut args = words("-v error -xerror -nostdin -n");
+    args.extend(inputs);
+    args.extend([
+        "-filter_complex".into(),
+        format!(
+            "{graph};[a{}]scale=1920:1080:flags=bilinear,format=yuv420p[v]",
+            track.parts.len()
+        )
+        .into(),
+    ]);
+    args.extend(words(&format!(
+        "-map [v] -an -frames:v {frames} -c:v h264_nvenc -preset p3 -rc vbr -cq 12 -b:v 0 \
+         -maxrate 60M -bufsize 120M -bf 0 -g {fps} {COLOURS} -video_track_timescale {} -f mp4",
+        fps * 1000
+    )));
+    args.push(whole.clone().into());
+    encode(
+        args,
+        (frames, fps),
+        180 + frames / fps * 10,
+        Pictures::Files,
+        work,
+    )?;
+    let plain = Look {
+        grade: crate::grade::style("Original"),
+        sharpen: 0,
+        rtx: false,
+        songs: vec![],
+        blank: true,
+        ..look.clone()
+    };
+    let job = Job {
+        source: &whole,
+        names: &[],
+        sounds: &[],
+        ..*job
+    };
+    let folder = work.join("light");
+    fs::create_dir(&folder)?;
+    let output = folder.join("light.partial");
+    let result = finished(&job, &plain, spans, &folder, &output, false);
+    if matches!(result, Err(Fail::Tool)) {
+        let _ = fs::remove_file(&output);
+        finished(&job, &plain, spans, &folder, &output, true)?;
+    } else {
+        result?;
+    }
+    Ok(Some((output, track.white)))
+}
 /// The finished video in HDR, no larger than this many megabytes if not zero.
-fn brighten(video: &Path, work: &Path, megabytes: u32) -> Done<PathBuf> {
+/// `light` is a video of the same size with its brightness, and white in nits.
+/// Without it RTX Video guesses.
+fn brighten(
+    video: &Path,
+    work: &Path,
+    megabytes: u32,
+    light: Option<(PathBuf, f32)>,
+) -> Done<PathBuf> {
     let streams = mp4::read(video)?;
     let (picture, sounds) = streams.split_first().ok_or(Fail::Bad("No streams"))?;
     let (w, h) = (picture.width, picture.height);
@@ -821,8 +927,16 @@ fn brighten(video: &Path, work: &Path, megabytes: u32) -> Done<PathBuf> {
     }
     let output = work.join("made.mp4");
     let limit = u64::from(megabytes) * 1_000_000;
-    let graph = vec!["[0:v:0]null[v]".to_string()];
-    let tool = words(&format!("hdr rtx in {w},{h}"));
+    let mut from = input(video);
+    let (graph, tool) = match &light {
+        Some((light, white)) => {
+            from.extend(input(light));
+            let graph = format!("[1:v:0]scale={w}:{h}:flags=bilinear[l];[0:v:0][l]vstack[v]");
+            (graph, format!("hdr real in {w},{h} white {white}"))
+        }
+        None => ("[0:v:0]null[v]".into(), format!("hdr rtx in {w},{h}")),
+    };
+    let (graph, tool) = (vec![graph], words(&tool));
     for _ in 0..3 {
         say("Making it HDR");
         let mut args = words(&format!(
@@ -835,7 +949,7 @@ fn brighten(video: &Path, work: &Path, megabytes: u32) -> Done<PathBuf> {
         args.extend(words(look::TALL));
         args.extend(words("-movflags +faststart -f mp4"));
         args.push(output.clone().into());
-        let (mut made, pictures) = Finisher::start(&input(video), &graph, &tool)?;
+        let (mut made, pictures) = Finisher::start(&from, &graph, &tool)?;
         let timeout = 180 + frames / rate.max(1) * 20;
         let result = encode(
             args,

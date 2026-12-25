@@ -290,7 +290,7 @@ pub fn over(
         let (before, after) = part.shot.enter.times();
         if after > 0. {
             let before = if i > 0 { before.min(pace.start(i)) } else { 0. };
-            let color = if part.shot.enter == edit::Enter::White {
+            let color = if part.shot.enter == edit::Enter::White && !look.blank {
                 "white"
             } else {
                 "black"
@@ -299,13 +299,19 @@ pub fn over(
             cover(&mut made.graph, &mut at, color, start, before, after);
         }
     }
+    let black = if look.blank {
+        ",lutyuv=y=16:u=128:v=128"
+    } else {
+        ""
+    };
     if let Some(place) = &look.cam {
         let frame = (width as f32, height as f32);
         let made_of = filmed(place, parts, (pace, fps), frame, rate, work)?;
         for file in [made_of.video, made_of.mask] {
             made.inputs.extend(["-i".into(), file.into()]);
         }
-        made.graph.push(format!("[{next}:v:0]format=yuv420p[cam]"));
+        made.graph
+            .push(format!("[{next}:v:0]format=yuv420p{black}[cam]"));
         made.graph
             .push(format!("[{}:v:0]format=gray[round]", next + 1));
         made.graph.push("[cam][round]alphamerge[webcam]".into());
@@ -322,7 +328,7 @@ pub fn over(
         let ([x, y], made_of) = pressed(place, parts, (pace, fps), frame, rate, work)?;
         made.inputs.extend(["-i".into(), made_of.into()]);
         made.graph.push(format!(
-            "[{next}:v:0]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[keys]"
+            "[{next}:v:0]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p{black}[keys]"
         ));
         made.graph.push(format!(
             "{at}[keys]overlay=x={x}:y={y}:eof_action=repeat[under]"
@@ -356,7 +362,8 @@ pub fn over(
         made.inputs.extend(words(&format!("-framerate {rate} -i")));
         made.inputs.push(name.into());
         let clear = f64::from(layer.opacity) / 100.;
-        let mut filters = "scale=out_color_matrix=bt709:out_range=tv,format=yuva420p".to_string();
+        let mut filters =
+            format!("scale=out_color_matrix=bt709:out_range=tv,format=yuva420p{black}");
         if layer.opacity < 100 {
             filters += &format!(",colorchannelmixer=aa={clear}");
         }
