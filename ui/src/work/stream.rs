@@ -238,12 +238,17 @@ impl Show {
         }
         let args = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
         // Without a CUDA context the encoder needs 240 MB less memory.
-        let mut line = args(
+        let card = if coder::nvenc() {
+            ":,vendor_id=0x10de"
+        } else {
+            ""
+        };
+        let mut line = args(&format!(
             "-hide_banner -loglevel repeat+level+error -nostats \
-             -init_hw_device d3d11va=gpu:,vendor_id=0x10de -filter_hw_device gpu \
+             -init_hw_device d3d11va=gpu{card} -filter_hw_device gpu \
              -f rawvideo -pix_fmt nv12 -s 1920x1080 -r 60 -color_range tv -colorspace bt709 \
-             -color_primaries bt709 -color_trc bt709 -i pipe:0",
-        );
+             -color_primaries bt709 -color_trc bt709 -i pipe:0"
+        ));
         let voice = sound::Finish::chosen().voice();
         let mut pipes = vec![];
         for name in &routes {
@@ -306,7 +311,7 @@ impl Show {
             .spawn()
             .map_err(|_| "start")?;
         let sender = Command::new(ffmpeg())
-            .args(&line)
+            .args(coder::suited(line))
             .creation_flags(HIDDEN | BELOW_NORMAL)
             .stdin(picture)
             .stdout(if file.is_some() {

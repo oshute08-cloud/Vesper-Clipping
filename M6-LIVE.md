@@ -41,3 +41,5 @@ py -3.12 -B cost_check.py
 - Twitch, YouTube and Kick themselves, and encrypted connections against a real server.
 - A physical camera on the stream, and streams longer than half a minute.
 - Chat, titles, categories, alerts, automatic bitrate, several services at once, 1440p and HEVC or AV1 streams.
+
+FFmpeg reads pictures in bursts, in step with the sound. Up to twelve can wait in the stream program, so it keeps drawing on time. Before that it was up to 33 ms behind with NVENC in the live check, and 190 ms with Windows' own encoder, where it had to repeat most pictures. Now it is within a few milliseconds with both.

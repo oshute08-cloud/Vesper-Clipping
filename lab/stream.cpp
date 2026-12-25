@@ -13,6 +13,12 @@
 #include <dxgi1_3.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -351,6 +357,66 @@ struct Monitor {
 };
 }
 
+// Pictures on their way to FFmpeg. It reads them in bursts, in step with the
+// sound, so a few can wait here. Nothing is drawn late because of a pause.
+class Outlet {
+    static constexpr size_t MOST=12;
+    const HANDLE pipe;
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<std::vector<BYTE>> full, spare;
+    size_t made=0;
+    bool broken=false;
+    std::atomic<bool> ended{false};
+    std::thread writer;
+    void run() {
+        for (std::vector<BYTE> next;;) {
+            {
+                std::unique_lock held(lock);
+                if (!next.empty()) spare.push_back(std::move(next));
+                changed.notify_all();
+                changed.wait(held,[&]{ return ended || !full.empty(); });
+                if (full.empty()) return;
+                next=std::move(full.front());
+                full.pop_front();
+            }
+            for (size_t at=0;at<next.size();) {
+                DWORD n{};
+                if (ended || !WriteFile(pipe,next.data()+at,DWORD(std::min<size_t>(1<<20,next.size()-at)),&n,nullptr)) {
+                    std::lock_guard held(lock);
+                    broken=true;
+                    changed.notify_all();
+                    return;
+                }
+                at+=n;
+            }
+        }
+    }
+public:
+    explicit Outlet(HANDLE to) : pipe(to), writer(&Outlet::run,this) {}
+    ~Outlet() {
+        // What waits belongs to a stream that has been stopped.
+        { std::lock_guard held(lock); ended=true; full.clear(); }
+        changed.notify_all();
+        // It can be about to write when the first of these comes.
+        while (WaitForSingleObject(writer.native_handle(),20)==WAIT_TIMEOUT) CancelSynchronousIo(writer.native_handle());
+        writer.join();
+    }
+    // Waits while no room is left. False once nobody reads any more.
+    bool give(const std::vector<BYTE>& frame) {
+        std::unique_lock held(lock);
+        changed.wait(held,[&]{ return broken || !spare.empty() || made<MOST; });
+        if (broken) return false;
+        std::vector<BYTE> room;
+        if (spare.empty()) ++made;
+        else { room=std::move(spare.front()); spare.pop_front(); }
+        room.assign(frame.begin(),frame.end());
+        full.push_back(std::move(room));
+        changed.notify_all();
+        return true;
+    }
+};
+
 int wmain(int argc,wchar_t** argv) try {
     if (argc!=3) return 1;
     Runtime runtime;
@@ -386,14 +452,8 @@ int wmain(int argc,wchar_t** argv) try {
     int shown=-1;
     const LONG64 start=now()+f/10;
     fprintf(stderr,"start %lld\n",start);
-    const auto write=[&]() {
-        for (size_t at=0;at<frame.size();) {
-            DWORD n{};
-            if (!WriteFile(pipe,frame.data()+at,DWORD(std::min<size_t>(1<<20,frame.size()-at)),&n,nullptr)) return false;
-            at+=n;
-        }
-        return true;
-    };
+    Outlet outlet(pipe);
+    const auto write=[&]() { return outlet.give(frame); };
     UINT64 drawn=0;
     for (UINT64 n=0;!stop;++n) {
         const LONG64 due=start+LONG64(n)*f/FPS;

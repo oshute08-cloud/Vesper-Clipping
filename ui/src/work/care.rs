@@ -8,12 +8,6 @@ use std::{collections::BTreeMap, ffi::OsString, io::Write, time::SystemTime};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
 const LIMIT: usize = 4 << 20;
-/// One line per codec that this graphics card can record.
-const CODECS: [(&str, &str); 3] = [
-    ("H.264", "h264_nvenc"),
-    ("HEVC", "hevc_nvenc"),
-    ("AV1", "av1_nvenc"),
-];
 /// Only values that say how Vesper is set up. Never titles or folders.
 const SAFE: [&str; 4] = [
     "capture-priority.json",
@@ -93,9 +87,10 @@ fn check(clips: &Path) -> Vec<Point> {
     // Capture turns it into ordinary colours, so neither is a problem.
     let hdr = if display::hdr() { "on" } else { "off" };
     add("HDR", true, hdr.into());
-    for (name, codec) in CODECS {
+    for (name, codec) in coder::codecs() {
         let args = format!(
-            "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {codec} -f null -"
+            "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {} -f null -",
+            codec.display()
         );
         let ready = run(&ffmpeg(), media::words(&args), 20, HIDDEN).is_ok();
         // Only H.264 is needed. The others are extras for exports.

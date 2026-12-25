@@ -95,3 +95,11 @@ HEVC moved the score by less than half a point. AV1 gained up to 1.2 points and 
 With replay running and another window in front, the window drew twice a second and used 0.3 to 0.8% of one core and 152 MB. Closing it to the tray leaves 6 MB. Encoder options are measured in [Settings](SETTINGS.md).
 
 AMD and Intel stay open, since this PC has no such graphics card. HDR screens are described in M2-REPLAY.md. What their conversion costs was not measured.
+
+## Cards without NVENC
+
+Capture tries NVENC first. Where that is missing it uses the graphics card's own encoder through Windows (`lab/windows_encoder.h`), which AMD, Intel and NVIDIA drivers all offer. Exports, joins, reels and streams do the same through `ui/src/work/coder.rs`, which rewrites the FFmpeg commands. `VESPER_ENCODER=windows` takes this way on any PC.
+
+On an RTX 4070 SUPER, NVIDIA's encoder through Windows passed the capture, shortcut, start, failure and streaming checks, and 39 of 42 export and job tests. The other three show its limits: HDR export needs NVENC, AV1 has 8 bits instead of 10, and an exact cut encodes the picture again when another encoder made the recording. At about the same size its pictures measured 0.9 dB lower than NVENC's at 25 Mbps, and 1.3 dB lower at 8 Mbps.
+
+**No AMD or Intel card has been tried.** Their drivers may differ in ways that only show there. A driver that sends its headers once, instead of with every keyframe, is prepared for but was not seen here.

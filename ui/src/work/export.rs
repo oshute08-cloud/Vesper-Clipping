@@ -680,6 +680,8 @@ pub fn main(order: &Order) -> Done {
     let mut look = order.look.clone().map(Look::upgraded);
     if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
+        // Windows' own encoder has no ten bits.
+        require(!look.hdr || coder::nvenc(), "HDR needs an NVIDIA card")?;
     }
     // The same edit always gets the same name, so a repeat cannot duplicate it.
     let choices = serde_json::json!([

@@ -171,7 +171,7 @@ pub fn encode(
         Pictures::Feed(feed) => (Stdio::piped(), Some(feed)),
     };
     let mut child = Command::new(ffmpeg())
-        .args(args)
+        .args(coder::suited(args))
         .args(["-progress", "pipe:1", "-nostats"])
         .arg(output)
         .current_dir(folder)

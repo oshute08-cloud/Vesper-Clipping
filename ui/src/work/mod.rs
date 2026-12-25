@@ -19,6 +19,7 @@ use std::{
 
 mod append;
 mod care;
+mod coder;
 mod cut;
 mod display;
 mod export;
@@ -39,6 +40,7 @@ mod stream;
 mod titles;
 mod tls;
 
+pub use coder::nvenc;
 pub use look::budget;
 pub use session::{Gate, Target};
 

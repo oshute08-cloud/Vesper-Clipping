@@ -1882,7 +1882,7 @@ impl Recorder {
                     if self.automation.follow {
                         "Game in focus, or your desktop without one"
                     } else {
-                        "NVENC H.264   ·   Keep the game visible"
+                        "H.264   ·   Keep the game visible"
                     },
                     17.,
                     MUTED,
@@ -1900,7 +1900,7 @@ impl Recorder {
                     19.,
                     WHITE,
                 );
-                text(ui, x, 552., "NVENC H.264   ·   1920 × 1080", 18., MUTED);
+                text(ui, x, 552., "H.264   ·   1920 × 1080", 18., MUTED);
                 text(
                     ui,
                     x,

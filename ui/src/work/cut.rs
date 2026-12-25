@@ -249,7 +249,7 @@ impl Cutter {
             level / 10,
             level % 10,
         )));
-        let out = run(&ffmpeg(), args, 60, QUIET)?;
+        let out = run(&ffmpeg(), coder::suited(args), 60, QUIET)?;
         let units = split(&out);
         let (sps, pps) = headers(&units)?;
         let slices: Vec<_> = units.iter().filter(|u| matches!(kind(u), 1 | 5)).collect();

@@ -3401,6 +3401,10 @@ impl Studio {
         for (i, (name, on)) in kinds.into_iter().enumerate() {
             let r = rect(x + w - 180. + i as f32 * 62., 334., 56., 34.);
             if button(ui, r, name, on) {
+                if name == "HDR" && !on && !work::nvenc() {
+                    self.note = "HDR needs an NVIDIA graphics card".into();
+                    continue;
+                }
                 self.change(|e| {
                     let l = &mut e.look;
                     [l.hdr, l.av1, l.gif] = std::array::from_fn(|k| k == i && !on);
