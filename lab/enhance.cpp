@@ -190,6 +190,17 @@ struct Belt {
     }
 };
 
+// `kick` in ui/src/edit.rs, line for line. `t` is in seconds.
+static std::array<double, 4> kicked(std::array<double, 4> v, int kick, double t) {
+    const auto ease = [](double p) { p = std::clamp(p, 0., 1.); return p*p*(3-2*p); };
+    const double end = 1-ease((t-0.6)/0.3);
+    const double punch = kick&1 ? 0.24*ease(t/0.07)*std::exp(-5*std::max(t-0.07, 0.))*end : 0;
+    const double shake = kick&2 ? 0.03*std::exp(-3.5*t)*end : 0;
+    const double turn = 6.283185307179586*t, zoom = 1+punch+2.2*shake;
+    const double w = v[2]/zoom, h = v[3]/zoom;
+    return {v[0]+(v[2]-w)/2+shake*std::sin(9.5*turn)*w, v[1]+(v[3]-h)/2+0.8*shake*std::sin(12.5*turn+0.9)*h, w, h};
+}
+
 int main(int argc, char** argv) try {
     std::map<std::string, std::string> given;
     for (int i = 1; i+1 < argc; i += 2) given[argv[i]] = argv[i+1];
@@ -219,18 +230,18 @@ int main(int argc, char** argv) try {
     const long long frames = static_cast<long long>(number("frames", 1e12));
     const auto cuts = list("cuts");
     // Pieces with their own pace and view: frames, step, view, and whether the
-    // view glides over from the piece before.
-    struct Piece { double from, to, first, step; std::array<double, 4> view; bool glide; };
+    // view glides over from the piece before. Then its kick, as in edit.rs.
+    struct Piece { double from, to, first, step; std::array<double, 4> view; bool glide; int kick; };
     std::vector<Piece> pieces;
     const double glide = number("glide", 1);
     bool views = false;
     if (const auto v = list("pieces"); !v.empty()) {
-        if (v.size()%7) return 2;
+        if (v.size()%8) return 2;
         double from = 0, first = 0;
-        for (size_t i = 0; i < v.size(); i += 7) {
-            Piece p{from, from+v[i], first, v[i+1], {v[i+2], v[i+3], v[i+4], v[i+5]}, v[i+6] != 0 && i > 0};
+        for (size_t i = 0; i < v.size(); i += 8) {
+            Piece p{from, from+v[i], first, v[i+1], {v[i+2], v[i+3], v[i+4], v[i+5]}, v[i+6] != 0 && i > 0, int(v[i+7])};
             if (!(v[i] >= 1) || !(p.step > 0.001 && p.step < 1000) || !(p.view[2] >= 16) || !(p.view[3] >= 16)) return 2;
-            views = views || (i > 0 && p.view != pieces.back().view);
+            views = views || p.kick || (i > 0 && p.view != pieces.back().view);
             from = p.to; first += v[i]/p.step;
             pieces.push_back(p);
         }
@@ -452,7 +463,10 @@ int main(int argc, char** argv) try {
             if (views) {
                 double t = p.glide ? std::clamp(since/glide, 0., 1.) : 1;
                 t = t*t*(3-2*t);
-                for (int i = 0; i < 4; i++) a.crop[i] = float(t < 1 ? pieces[piece-1].view[i]*(1-t)+p.view[i]*t : p.view[i]);
+                std::array<double, 4> view{};
+                for (int i = 0; i < 4; i++) view[i] = t < 1 ? pieces[piece-1].view[i]*(1-t)+p.view[i]*t : p.view[i];
+                if (p.kick) view = kicked(view, p.kick, since*0.35/glide);
+                for (int i = 0; i < 4; i++) a.crop[i] = float(view[i]);
             }
         }
         const double open = at-blur/2, close = at+blur/2;

@@ -250,6 +250,7 @@ enum Pick {
     Layer(usize),
 }
 /// A bar being dragged on the timeline, or one of its ends.
+#[derive(Clone, Copy)]
 struct Shift {
     pick: Pick,
     /// Zero for the whole bar, one for its start and two for its end.
@@ -352,6 +353,8 @@ pub struct Studio {
     still: Option<Receiver<Result<(PathBuf, ColorImage), ()>>>,
     pub queue: export::Queue,
     sending: Sending,
+    /// Speed, zoom, start and volumes that were copied from a piece.
+    style: Option<edit::Shot>,
     adding: Option<Adding>,
     /// Clips being picked to add, in order.
     pub choosing: Option<library::Chooser>,
@@ -371,6 +374,21 @@ struct Bar {
 }
 fn tuned<'a>(tunes: &'a [tune::Tune], file: &Path) -> Option<&'a tune::Tune> {
     tunes.iter().find(|t| t.file == file)
+}
+/// The songs with an end of their own where their file stops before the video.
+fn fitted(edit: &Edit, tunes: &[tune::Tune], fps: u32) -> Vec<edit::Song> {
+    let all = edit.pace(fps).length() as f32;
+    let one = |song: &edit::Song| {
+        let mut song = song.clone();
+        if let Some(tune) = tuned(tunes, &song.file) {
+            let left = (tune.seconds() - song.from).max(0.1);
+            if song.at + left < all && (song.long <= 0. || song.long > left) {
+                song.long = left;
+            }
+        }
+        song
+    };
+    edit.look.songs.iter().map(one).collect()
 }
 /// Where each song is heard, in seconds of the finished video, and its row.
 /// Those that play at the same time get another row.
@@ -393,6 +411,14 @@ fn staves(edit: &Edit, tunes: &[tune::Tune], all: f64) -> Vec<(usize, [f64; 2])>
             (row, at)
         })
         .collect()
+}
+/// The nearest place that one of these ends could rest on after moving `by`:
+/// what is still missing, and where that is.
+fn hold(ends: &[f64], by: f64, holds: &[f64], reach: f64) -> Option<(f64, f64)> {
+    (ends.iter())
+        .flat_map(|end| holds.iter().map(move |h| (h - end - by, *h)))
+        .filter(|(gap, _)| gap.abs() <= reach)
+        .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
 }
 /// Rows for the layers. Those that show at the same time get another row.
 fn stacked(edit: &Edit) -> Vec<Bar> {
@@ -826,7 +852,8 @@ impl Studio {
         match &mut self.sound {
             Some(sound) if !sound.failed() => {
                 sound.plan(&p.edit, p.clip.fps, p.edit.gains(&p.weights.0, self.heard));
-                let songs = (p.edit.look.songs.iter()).filter(|_| song && self.heard == 0);
+                let fitted = fitted(&p.edit, &self.tunes, p.clip.fps);
+                let songs = fitted.iter().filter(|_| song && self.heard == 0);
                 let tapes: Vec<_> = songs
                     .filter_map(|s| Some((s, &*tuned(&self.tunes, &s.file)?.tape)))
                     .collect();
@@ -1736,6 +1763,60 @@ impl Studio {
                 self.carry_by(by);
             }
         }
+        for (key, to) in [(Key::Home, Some(0)), (Key::End, None)] {
+            if press(plain, key)
+                && let Some(p) = &self.project
+            {
+                let to = to.unwrap_or(p.edit.len() - 1);
+                self.pause();
+                self.go(to);
+            }
+        }
+        // As in other editors. J steps back, since nothing plays backwards.
+        if press(plain, Key::K) {
+            self.pause();
+        }
+        if press(plain, Key::L) && !self.movie.as_ref().is_some_and(|m| m.playing()) {
+            self.toggle();
+        }
+        if press(plain, Key::J) {
+            self.nudge(-second, true);
+        }
+        for (key, factor) in [(Key::Plus, 0.5), (Key::Equals, 0.5), (Key::Minus, 2.)] {
+            if press(plain, key) {
+                self.zoom(factor, self.position());
+            }
+        }
+        // Egui turns Ctrl+C and Ctrl+V into events of their own.
+        let (copy, paste) = ui.input(|i| {
+            let has = |f: fn(&Event) -> bool| i.events.iter().any(f);
+            (
+                has(|e| matches!(e, Event::Copy)),
+                has(|e| matches!(e, Event::Paste(_))) || i.modifiers.ctrl && i.key_pressed(Key::V),
+            )
+        });
+        let every = ui.input(|i| i.modifiers.shift);
+        if copy && let Some(p) = &self.project {
+            self.style = Some(*p.edit.shot(p.edit.source(at).0));
+            self.note = "Copied how this piece looks and sounds".into();
+        }
+        if paste && let Some(style) = self.style {
+            let mut count = 0;
+            self.change(|e| {
+                let here = e.source(at).0;
+                for i in 0..e.spans.len() {
+                    if every || i == here {
+                        *e.shot_mut(i) = style;
+                        count += 1;
+                    }
+                }
+                e.share |= !style.plain();
+            });
+            self.note = format!(
+                "Style put on {count} piece{}",
+                if count == 1 { "" } else { "s" }
+            );
+        }
         if press(plain, Key::S) {
             self.split(at);
         }
@@ -2644,7 +2725,7 @@ impl Studio {
             };
             self.pick = pick;
             self.page = Page::Layers;
-            let shift = self.shift.get_or_insert(Shift {
+            let shift = *self.shift.get_or_insert(Shift {
                 pick,
                 part,
                 x,
@@ -2652,7 +2733,52 @@ impl Studio {
                 skip,
             });
             let skip = shift.skip;
-            let by = f64::from(x - shift.x) * per;
+            let mut by = f64::from(x - shift.x) * per;
+            // Hold on to cuts, marks, beats, the playhead and other bars.
+            if by.abs() > 2. * per && !ui.input(|i| i.modifiers.alt) {
+                let ends = match pick {
+                    Pick::Layer(_) => shift.from.map(|f| p.edit.place(f as f64)),
+                    _ => shift.from.map(|t| pace.frame(t as f64 / 1000.)),
+                };
+                let mut holds: Vec<f64> = vec![0., total, head];
+                let mut at = 0;
+                for [a, b] in &p.edit.spans {
+                    at += b - a;
+                    holds.push(at as f64);
+                }
+                holds.extend(self.places().into_iter().map(|f| f as f64));
+                for (other, r) in long.iter().filter(|(other, _)| *other != pick) {
+                    for x in [r.left() - 1., r.right() + 1.] {
+                        holds.push(start + f64::from(x - area.left()) * per);
+                    }
+                    let Pick::Song(i) = other else {
+                        continue;
+                    };
+                    let song = &p.edit.look.songs[*i];
+                    if let Some(tune) = tuned(&self.tunes, &song.file)
+                        && tune
+                            .pace
+                            .is_some_and(|b| 60. / f64::from(b) * fps / per > 24.)
+                    {
+                        let beats = tune.beats.iter().map(|b| b - song.from + song.at);
+                        holds.extend(
+                            beats
+                                .filter(|t| *t >= song.at)
+                                .map(|t| pace.frame(t.into())),
+                        );
+                    }
+                }
+                let moving = match shift.part {
+                    0 => &ends[..],
+                    part => &ends[part - 1..part],
+                };
+                if let Some((gap, hold)) = hold(moving, by, &holds, 8. * per) {
+                    by += gap;
+                    let x = x_of(hold);
+                    let ink = Color32::from_white_alpha(170);
+                    painter.vline(x, area.top() + 20.0..=bottom, Stroke::new(1_f32, ink));
+                }
+            }
             if shift.pick == pick && (by.abs() > 2. * per || self.before.is_some()) {
                 let ([a, b], part) = (shift.from, shift.part);
                 if let Pick::Layer(i) = pick {
@@ -2813,7 +2939,10 @@ impl Studio {
             sounds: p.edit.sounds.clone(),
             parts: p.edit.parts(copy.then_some(&p.clip.keys)),
             copy,
-            look: p.edit.share.then(|| p.edit.look.clone()),
+            look: p.edit.share.then(|| edit::Look {
+                songs: fitted(&p.edit, &self.tunes, p.clip.fps),
+                ..p.edit.look.clone()
+            }),
             game: self.game.clone(),
             tell: None,
         });
@@ -3131,7 +3260,28 @@ impl Studio {
             ("Flash", Enter::White),
             ("Blend", Enter::Blend),
         ];
-        if let Some(enter) = Self::choices(ui, (x + 92., 334., w - 92.), Some(shot.enter), &ways) {
+        let room = w - 92.;
+        let wide = room * 4. / 6.;
+        for (i, (name, on)) in [("Punch", shot.punch), ("Shake", shot.shake)]
+            .into_iter()
+            .enumerate()
+        {
+            let step = (room - wide + 2.) / 2.;
+            let r = rect(x + 92. + wide + 6. + i as f32 * step, 334., step - 6., 34.);
+            if button(ui, r, name, on) {
+                self.change(|e| {
+                    e.share = true;
+                    let shot = e.shot_mut(piece);
+                    let which = if i == 0 {
+                        &mut shot.punch
+                    } else {
+                        &mut shot.shake
+                    };
+                    *which = !*which;
+                });
+            }
+        }
+        if let Some(enter) = Self::choices(ui, (x + 92., 334., wide), Some(shot.enter), &ways) {
             self.change(|e| {
                 e.share = true;
                 e.shot_mut(piece).enter = enter;
@@ -3201,7 +3351,7 @@ impl Studio {
             match kind {
                 Kind::Video => videos.push(file),
                 _ if self.project.is_none() => self.note = "Open or drop a video first".into(),
-                Kind::Sound => self.put_song(file),
+                Kind::Sound => self.put_song(file, None),
                 Kind::Picture => self.put_picture(file),
             }
         }
@@ -3367,11 +3517,19 @@ impl Studio {
                     (song.file, song.from) = (file, 0.);
                 });
             }
-            None => self.put_song(file),
+            None => self.put_song(file, None),
         }
     }
-    /// The first one plays under the whole video. Others start at the playhead.
-    fn put_song(&mut self, file: PathBuf) {
+    /// One of the built-in effects at the playhead.
+    fn add_effect(&mut self, name: &str) {
+        match sfx::file(&self.home, name) {
+            Ok(file) => self.put_song(file, Some(sfx::lead(name))),
+            Err(_) => self.note = "Could not make this sound".into(),
+        }
+    }
+    /// The first song plays under the whole video. Others start at the
+    /// playhead, and an effect this long before it.
+    fn put_song(&mut self, file: PathBuf, effect: Option<f64>) {
         let at = self.position();
         let Some(p) = &self.project else {
             return;
@@ -3382,9 +3540,10 @@ impl Studio {
             return;
         }
         let mut song = edit::Song::new(file);
-        if count > 0 {
+        if count > 0 || effect.is_some() {
+            let at = p.edit.pace(p.clip.fps).seconds(at) - effect.unwrap_or(0.);
             song = edit::Song {
-                at: p.edit.pace(p.clip.fps).seconds(at) as f32,
+                at: at.max(0.) as f32,
                 level: 100,
                 clip: 100,
                 fade: 0.3,
@@ -3436,9 +3595,22 @@ impl Studio {
             self.add_picture(None);
             return;
         }
+        let sounds = ui.id().with("sounds");
         if button(ui, part(2), "+ Audio", false) {
-            self.add_song(None);
-            return;
+            bloom::toggle(ui.ctx(), sounds, part(2));
+        }
+        let mut list = vec![bloom::Choice::new("From a file", "songs, voice", false)];
+        list.extend(sfx::NAMES.map(|(name, about)| bloom::Choice::new(name, about, false)));
+        match bloom::menu(ui, sounds, 290., &list) {
+            Some(0) => {
+                self.add_song(None);
+                return;
+            }
+            Some(i) => {
+                self.add_effect(sfx::NAMES[i - 1].0);
+                return;
+            }
+            None => {}
         }
         if button(ui, part(3), "+ Clip", self.adding.is_some()) {
             self.choose();
@@ -4001,6 +4173,35 @@ fn wheel(ui: &Ui, r: Rect, name: &str, at: [f32; 3]) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bars_hold_on_to_the_nearest_place() {
+        // The end is nearer to 100 than the start is to 40.
+        assert_eq!(hold(&[30., 90.], 8., &[0., 40., 100.], 5.), Some((2., 40.)));
+        assert_eq!(
+            hold(&[30., 90.], 9., &[0., 45., 100.], 5.),
+            Some((1., 100.))
+        );
+        assert_eq!(hold(&[90.], 3., &[0., 40., 100.], 5.), None);
+    }
+    #[test]
+    fn a_song_that_is_shorter_than_the_video_ends_with_its_file() {
+        let mut e = Edit::new(1200, &["Game".into()]);
+        e.look.songs.push(edit::Song {
+            at: 2.,
+            from: 1.,
+            ..edit::Song::new("C:/a.mp3".into())
+        });
+        let tune = |seconds: usize| tune::Tune {
+            file: "C:/a.mp3".into(),
+            tape: PathBuf::new(),
+            peaks: vec![0; seconds * PEAKS],
+            beats: vec![],
+            pace: None,
+        };
+        assert_eq!(fitted(&e, &[tune(4)], 120)[0].long, 3.);
+        assert_eq!(fitted(&e, &[tune(40)], 120)[0].long, 0.);
+        assert_eq!(fitted(&e, &[], 120)[0].long, 0.);
+    }
     #[test]
     fn sounds_at_the_same_time_get_their_own_rows() {
         let mut e = Edit::new(1200, &["Game".into()]);

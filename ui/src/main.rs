@@ -67,6 +67,7 @@ mod scale_tests;
 mod session_tests;
 #[cfg(windows)]
 mod settings;
+mod sfx;
 #[cfg(windows)]
 mod studio;
 #[cfg(test)]

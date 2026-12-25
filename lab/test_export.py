@@ -337,8 +337,9 @@ class Export(unittest.TestCase):
         self.assertLess(part(1.05, 1.4, 700), .004)
         self.assertGreater(part(1.8, 2.8, 700), .03)
         self.assertLess(max(map(abs, pcm[-600:])), .16)
-        # The clip is at half its level under it.
-        self.assertAlmostEqual(part(.2, 1.2, 440), .1, delta=.02)
+        # The clip steps aside for it, and is whole before that.
+        self.assertGreater(part(.1, .8, 440), .19)
+        self.assertAlmostEqual(part(1.2, 3.8, 440), .1, delta=.012)
         self.assertAlmostEqual(len(pcm)/48000, 4, delta=.05)
         # More at once, each with its own place, length and level.
         beep = self.folder/'beep.wav'
@@ -351,7 +352,7 @@ class Export(unittest.TestCase):
             (self.assertGreater if there else self.assertLess)(part(a, b, 1500)*(1/(b-a)), .02 if there else .004, (a, b))
         self.assertGreater(part(2.6, 3.2, 700), .02)
         # The strictest of them sets the level of the clip.
-        self.assertAlmostEqual(part(.2, 1.2, 440), .1, delta=.02)
+        self.assertAlmostEqual(part(1.2, 3.8, 440), .1, delta=.012)
         self.assertAlmostEqual(len(pcm)/48000, 4, delta=.05)
         beep.unlink()
         with self.assertRaises(ValueError):
@@ -411,6 +412,41 @@ class Export(unittest.TestCase):
         self.assertGreater(red(80), 80)
         self.assertLess(red(92), 60)
         mark.unlink()
+
+    def test_a_kick_moves_like_the_preview(self):
+        def view(shot, t):
+            ease = lambda p: (lambda q: q*q*(3-2*q))(min(1, max(0, p)))
+            end = 1-ease((t-.6)/.3)
+            punch = .24*ease(t/.07)*math.exp(-5*max(t-.07, 0))*end if 'punch' in shot else 0
+            shake = .03*math.exp(-3.5*t)*end if 'shake' in shot else 0
+            zoom = 1+punch+2.2*shake
+            w, h = 1920/zoom, 1080/zoom
+            return ((1920-w)/2+shake*math.sin(9.5*math.tau*t)*w, (1080-h)/2+.8*shake*math.sin(12.5*math.tau*t+.9)*h, w, h)
+        # A white dot on black, whose place in the picture tells the view.
+        kept, self.__class__.source = self.source, self.folder/'dot.mp4'
+        try:
+            sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=black:s=1920x1080:r={FPS}:d=4', '-vf',
+                    'drawbox=x=1430:y=790:w=20:h=20:c=white:t=fill,format=yuv420p', '-c:v', 'h264_nvenc', '-bf', '0', '-g',
+                    str(FPS), '-profile:v', 'high', '-video_track_timescale', str(FPS*1000), self.source], check=True)
+            for shot in (dict(punch=True), dict(shake=True), dict(punch=True, shake=True)):
+                order = self.order([[0, 240]], parts=[dict(span=[0, 120], fades=[]), dict(span=[120, 240], fades=[], shot=shot)])
+                out = export(order | dict(look={}, sounds=[]))
+                raw = run_bytes([FF, '-v', 'error', '-i', out, '-vf', 'format=gray', '-f', 'rawvideo', 'pipe:1'])
+                size, worst = 1920*1080, 0
+                for frame in (30, 60, 61, 63, 65, 68, 72, 80, 90, 110, 118):
+                    data = raw[frame*size:(frame+1)*size]
+                    rows = [y for y in range(700, 1000) if max(data[y*1920:(y+1)*1920]) > 120]
+                    line = data[rows[len(rows)//2]*1920:][:1920]
+                    cols = [x for x in range(1920) if line[x] > 120]
+                    seen = ((cols[0]+cols[-1]+1)/2, (rows[0]+rows[-1]+1)/2)
+                    x, y, w, h = view(shot, (frame-60)/60) if frame >= 60 else (0, 0, 1920, 1080)
+                    due = ((1440-x)*1920/w, (800-y)*1080/h)
+                    worst = max(worst, abs(seen[0]-due[0]), abs(seen[1]-due[1]))
+                self.assertLess(worst, 1.6, shot)
+                out.unlink()
+        finally:
+            self.source.unlink(missing_ok=True)
+            self.__class__.source = kept
 
     def test_a_blend_goes_on_with_the_piece_before(self):
         spans, last = [[0, 120], [240, 480]], [[0, 120], [400, 480]]

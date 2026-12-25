@@ -61,6 +61,8 @@ struct Piece {
     step: f64,
     view: [f64; 4],
     joined: bool,
+    /// One for a punch and two for a shake.
+    kick: u8,
 }
 /// None if the recorded frames already are what is wanted.
 pub fn plan(
@@ -90,7 +92,7 @@ pub fn plan(
     let mut pieces = vec![];
     if parts
         .iter()
-        .any(|p| (p.shot.speed, p.shot.zoom) != (100, 100))
+        .any(|p| (p.shot.speed, p.shot.zoom) != (100, 100) || p.shot.kicks())
     {
         let wide = f32::from(look.blurred && (ratio - whole).abs() > 0.01);
         let mut last = None;
@@ -101,6 +103,7 @@ pub fn plan(
                 step: step * f64::from(part.shot.speed) / 100.,
                 view: [x * 1920., y * 1080., w * 1920., h * 1080.],
                 joined: last == Some(part.span[0]),
+                kick: u8::from(part.shot.punch) + 2 * u8::from(part.shot.shake),
             });
             last = Some(part.span[1]);
         }
@@ -160,8 +163,8 @@ impl Plan {
                 let [x, y, w, h] = p.view;
                 let joined = i32::from(p.joined);
                 format!(
-                    "{},{},{x:.3},{y:.3},{w:.3},{h:.3},{joined}",
-                    p.frames, p.step
+                    "{},{},{x:.3},{y:.3},{w:.3},{h:.3},{joined},{}",
+                    p.frames, p.step, p.kick
                 )
             });
             let all = pieces.collect::<Vec<_>>().join(",");

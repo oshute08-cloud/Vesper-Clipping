@@ -339,7 +339,8 @@ public:
         }
     }
 };
-// All songs over the clip, which gets as quiet as the strictest one asks.
+// All songs over the clip, which gets as quiet as the strictest one asks while
+// they play.
 class Band {
     std::vector<std::unique_ptr<Tape>> tapes;
     float limit=1;
@@ -347,9 +348,20 @@ public:
     void mix(const Plan& plan, int64_t from, int count, float* out) {
         tapes.resize(plan.songs.size());
         if (tapes.empty()) return;
-        float under=2;
-        for (const auto& s:plan.songs) under=std::min(under,s.song.clip);
-        for (int i=0;i<count*2;++i) out[i]*=under;
+        // Steps aside shortly before each song and comes back after it.
+        constexpr double RAMP=RATE*.15;
+        for (int i=0;i<count;++i) {
+            float low=1, high=1;
+            for (const auto& [name,s]:plan.songs) {
+                const double at=double(from+i);
+                const double in=std::min((at-double(s.at))/RAMP+1,(double(s.end)-at)/RAMP+1);
+                const float gain=1-(1-s.clip)*float(std::clamp(in,0.,1.));
+                low=std::min(low,gain);
+                high=std::max(high,gain);
+            }
+            out[size_t(i)*2]*=low*high;
+            out[size_t(i)*2+1]*=low*high;
+        }
         for (size_t i=0;i<tapes.size();++i) {
             if (!tapes[i]) tapes[i]=std::make_unique<Tape>();
             tapes[i]->add(plan.songs[i].tape,plan.songs[i].song,from,count,out);

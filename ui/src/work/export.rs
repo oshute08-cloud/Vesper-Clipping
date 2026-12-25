@@ -513,12 +513,24 @@ fn finished(
         }
         let count = look.songs.len();
         if heard {
-            // The clip gets as quiet as the strictest song asks.
-            let clip = look.songs.iter().map(|s| s.clip).min().unwrap_or(100);
+            // The clip gets as quiet as the strictest song asks, while it
+            // plays. Short blocks keep the change smooth.
+            let (mut low, mut high) = ("1".to_string(), "1".to_string());
+            for song in look.songs.iter().filter(|s| s.clip != 100) {
+                let start = f64::from(song.at).min(seconds);
+                let end = song.end(seconds).max(start);
+                let gain = format!(
+                    "1-{:.3}*clip(min((t-{start:.3})/0.15+1,({end:.3}-t)/0.15+1),0,1)",
+                    1. - f64::from(song.clip) / 100.
+                );
+                let side = if song.clip < 100 { &mut low } else { &mut high };
+                let pick = if song.clip < 100 { "min" } else { "max" };
+                *side = format!("{pick}({side},{gain})");
+            }
             graph.push(format!(
-                "[heard]volume={}:precision=float[under];[under]{row}amix=inputs={}:\
-                 normalize=0:duration=first,alimiter=limit=0.95:latency=1[both]",
-                f64::from(clip) / 100.,
+                "[heard]asetnsamples=n=240:p=0,volume='({low})*({high})':eval=frame:\
+                 precision=float[under];[under]{row}amix=inputs={}:normalize=0:duration=first,\
+                 alimiter=limit=0.95:latency=1[both]",
                 count + 1
             ));
         } else {

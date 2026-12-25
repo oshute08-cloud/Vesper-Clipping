@@ -57,6 +57,11 @@ pub struct Shot {
     /// Percent of each track's own level, in track order.
     #[serde(skip_serializing_if = "even")]
     pub loud: [u16; TRACKS],
+    /// A quick zoom in, and a shake, as the piece begins.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub punch: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shake: bool,
 }
 /// The most separate sound tracks a recording has.
 pub const TRACKS: usize = 4;
@@ -74,6 +79,8 @@ impl Default for Shot {
             y: 50.,
             enter: Enter::Cut,
             loud: [100; TRACKS],
+            punch: false,
+            shake: false,
         }
     }
 }
@@ -85,8 +92,11 @@ impl Shot {
     pub fn volume(&self, track: usize) -> f32 {
         f32::from(self.loud.get(track).copied().unwrap_or(100)) / 100.
     }
+    pub fn kicks(&self) -> bool {
+        self.punch || self.shake
+    }
     pub fn plain(&self) -> bool {
-        self.speed == 100 && self.zoom == 100 && self.enter == Enter::Cut
+        self.speed == 100 && self.zoom == 100 && self.enter == Enter::Cut && !self.kicks()
     }
     pub fn fits(&self) -> bool {
         (10..=400).contains(&self.speed)
@@ -101,6 +111,36 @@ pub const GLIDE: f64 = 0.35;
 pub fn ease(t: f64) -> f64 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+/// Closer, and away from the middle, this many seconds into a piece. The view
+/// never leaves the one it starts from. `lab/enhance.cpp` has the same lines.
+pub fn kick(shot: &Shot, view: [f64; 4], t: f64) -> [f64; 4] {
+    let t = t.max(0.);
+    let end = 1. - ease((t - 0.6) / 0.3);
+    let punch = if shot.punch {
+        0.24 * ease(t / 0.07) * (-5. * (t - 0.07).max(0.)).exp() * end
+    } else {
+        0.
+    };
+    let shake = if shot.shake {
+        0.03 * (-3.5 * t).exp() * end
+    } else {
+        0.
+    };
+    let turn = std::f64::consts::TAU * t;
+    let away = [
+        shake * (9.5 * turn).sin(),
+        0.8 * shake * (12.5 * turn + 0.9).sin(),
+    ];
+    let zoom = 1. + punch + 2.2 * shake;
+    let [x, y, w, h] = view;
+    let (near, low) = (w / zoom, h / zoom);
+    [
+        x + (w - near) / 2. + away[0] * near,
+        y + (h - low) / 2. + away[1] * low,
+        near,
+        low,
+    ]
 }
 /// The kept area for a zoom in percent: left, top, width and height from zero
 /// to one. `whole` runs from zero, which fills the frame, to one, which keeps
@@ -709,13 +749,17 @@ impl Edit {
     pub fn framing(&self, at: f64, pace: &Pace, ratio: f32, whole: f32) -> [f32; 4] {
         let i = self.source(at as i64).0;
         let here = self.look.shot(&self.shots[i], ratio, whole);
-        let since = (pace.seconds(at) - pace.start(i)) / GLIDE;
-        if since >= 1. || !self.joins(i) {
-            return here;
+        let time = pace.seconds(at) - pace.start(i);
+        let mut view = here;
+        if time < GLIDE && self.joins(i) {
+            let from = self.look.shot(&self.shots[i - 1], ratio, whole);
+            let t = ease(time / GLIDE) as f32;
+            view = std::array::from_fn(|k| from[k] + (here[k] - from[k]) * t);
         }
-        let from = self.look.shot(&self.shots[i - 1], ratio, whole);
-        let t = ease(since) as f32;
-        std::array::from_fn(|k| from[k] + (here[k] - from[k]) * t)
+        if self.shots[i].kicks() {
+            view = kick(&self.shots[i], view.map(f64::from), time).map(|v| v as f32);
+        }
+        view
     }
     /// The colour over the picture where pieces meet, and how much of it.
     pub fn cover(&self, at: f64, pace: &Pace) -> Option<(Enter, f32)> {
@@ -905,6 +949,26 @@ mod tests {
         assert_eq!((look.songs[0].end(9.), look.songs[0].end(4.)), (5., 4.));
         look.songs = vec![look.songs[0].clone(); MOST_SONGS + 1];
         assert!(!look.fits());
+    }
+    #[test]
+    fn a_kick_stays_inside_the_view_and_ends() {
+        let view = [0.1, 0.2, 0.5, 0.6];
+        for (punch, shake) in [(true, false), (false, true), (true, true)] {
+            let shot = Shot {
+                punch,
+                shake,
+                ..Shot::default()
+            };
+            let mut closest = 1_f64;
+            for i in 0..1200 {
+                let [x, y, w, h] = kick(&shot, view, f64::from(i) / 1000.);
+                assert!(x >= 0.1 - 1e-9 && x + w <= 0.6 + 1e-9, "{i}");
+                assert!(y >= 0.2 - 1e-9 && y + h <= 0.8 + 1e-9, "{i}");
+                closest = closest.min(w / 0.5);
+            }
+            assert!(closest < 0.96);
+            assert_eq!(kick(&shot, view, 0.95), view);
+        }
     }
     #[test]
     fn volumes_belong_to_a_piece_and_glide_where_nothing_is_cut() {
