@@ -167,3 +167,5 @@ A broken transport, loss of the original source or exhausted history still ends 
 - **One part of a recording cannot be saved**: the recording goes on, and a note says that a part is missing. It ends after three in a row, or when the disk is full.
 - **A program that fills a sound track is not open yet**: every part of a recording still gets that track, silent, so the parts can be joined.
 - **No game is open**: capture stays on the desktop with one source. Until 25 December 2026 it opened a new one about six times a second (62 times in 10 seconds), and each took up to 104 ms.
+- **HDR is on in Windows**: capture is SDR, so clips look pale. A note says so when capture starts, and Settings → This PC lists it. Vesper does not convert HDR yet.
+- **The microphone records pure silence** for a clip of ten seconds or more, for example because it is switched off at the cable: a note says so, once per session. A quiet room is far louder than that.

@@ -351,6 +351,15 @@ fn numbers<const N: usize>(text: &str) -> Option<[i64; N]> {
     (count + 1 >= N).then_some(out)
 }
 
+/// Nothing at all, apart from the last bit that Windows likes to change. A
+/// microphone in a quiet room is much louder than that.
+fn soundless(data: &[u8]) -> bool {
+    let samples = data.as_chunks::<2>().0;
+    !samples.is_empty()
+        && samples
+            .iter()
+            .all(|s| i16::from_le_bytes(*s).unsigned_abs() <= 2)
+}
 /// What a session needs from the outside while it saves.
 pub struct Job<'a> {
     pub folder: &'a Path,
@@ -369,6 +378,8 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
     let mut recent = std::collections::VecDeque::new();
     let (mut saved, mut failed) = (0u64, 0u64);
     let (mut previous, mut part_end) = (-1, -1);
+    // Whether someone was told that the microphone records nothing.
+    let mut told = false;
     // Parts in a row that could not be saved.
     let mut lost = 0;
     let fps = job.fps;
@@ -464,6 +475,10 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
                 return Err(Fail::Space);
             }
             let (sounds, report) = job.audio.snapshot(kept, last, origin, clock, fps, part);
+            let mute = job.extras.muted.load(Ordering::Relaxed);
+            let long = last - kept >= 10 * fps;
+            let dead = (sounds.iter())
+                .any(|(name, data)| *name == "Mic" && long && !mute && soundless(data));
             let path = folder.join(&name);
             let mut video = (&ahead[..]).chain(&mut payload);
             let done = mux(&mut video, bytes, &path, last - kept + 1, fps, sounds)?;
@@ -471,6 +486,7 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             let [started, muxed, flushed, validated, published] = done.stamps;
             Ok(json!({
                 "file": name, "first": kept, "last": last, "bytes": bytes, "audio": report,
+                "microphone_silent": dead,
                 "timing_ms": {
                     "final_packet": took(mark, ready), "queue": took(ready, started),
                     "stream_copy": took(started, muxed), "flush": took(muxed, flushed),
@@ -511,6 +527,7 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
         if part {
             lost = 0;
         }
+        let dead = clip["microphone_silent"] == true;
         saved += 1;
         recent.push_back(clip);
         if recent.len() > 128 {
@@ -524,6 +541,9 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
         if folder != job.folder {
             (job.event)("elsewhere");
         }
+        if dead && !std::mem::replace(&mut told, true) {
+            (job.event)("mic-silent");
+        }
         if !gaps.is_empty() {
             (job.event)(&format!("audio-gap{gaps}"));
         }
@@ -533,6 +553,13 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_dead_microphone_is_not_a_quiet_one() {
+        let sound = |v: &[i16]| -> Vec<u8> { v.iter().flat_map(|s| s.to_le_bytes()).collect() };
+        assert!(soundless(&sound(&[0, 1, -1, 2, 0])));
+        assert!(!soundless(&sound(&[0, 1, -9, 2, 0])));
+        assert!(!soundless(&sound(&[i16::MIN])) && !soundless(&[]));
+    }
     #[test]
     fn a_file_that_is_held_for_a_moment_is_still_published() {
         use std::os::windows::fs::OpenOptionsExt;

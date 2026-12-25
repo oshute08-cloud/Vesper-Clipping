@@ -20,6 +20,7 @@ use std::{
 mod append;
 mod care;
 mod cut;
+mod display;
 mod export;
 mod join;
 mod look;
