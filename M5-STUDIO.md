@@ -38,6 +38,14 @@ Choosing a frame shape under **Format** moves the player to that shape. The time
 
 A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes the video instead. Colour and framing stay the same, blur averages whole frames and enlarging is ordinary. The export status says so while it runs.
 
+## Layers, song and pieces
+
+- **Text and pictures** (up to 24) lie over a finished video. They are drawn by `ui/src/layers.rs` for both the preview and the export, so both match. Each one covers a range of source frames, so it stays with its moment when something before it is cut.
+- **A song** can be any audio FFmpeg reads. Studio decodes it once to raw samples in `edits/songs` (the newest five are kept) and `listen.cpp` reads it from there while playing. The export mixes from the original file. Beats are estimated in `tune.rs`; *Cut on beats* moves the end of each piece to the nearest one.
+- **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black or flash). A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
+- Playback pauses briefly at a cut to find the next frame, and the song pauses with it. The export has no such gap.
+- Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
+
 ## Export
 
 - **Exact cuts** encodes only the frames around a cut again and copies the rest. If a recording does not allow that, all of it is encoded with NVENC.
@@ -69,5 +77,5 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 - Only 1080p H.264 recordings made by Vesper open.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
 - Fades change sound only. The picture does not fade.
-- Not built yet: gain curves, solo, shifting a track in time and multi-clip edits. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
+- Not built yet: gain curves, solo, shifting a track in time crossfades, changing the order of pieces and multi-clip timelines. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.

@@ -2,13 +2,13 @@
 //! the frame, colour, speed or file size. It always encodes the picture and
 //! carries one mixed sound track, which is what chat apps and phones play.
 use super::{media::*, *};
-use edit::Look;
+use edit::{GLIDE, Look, Part};
+use layers::{MOVE, RISE};
 
 /// Short side, and the video bitrate that still looks right at 60 fps.
 const LADDER: [(i64, f64); 4] = [(1080, 5500.), (720, 2200.), (540, 1200.), (480, 0.)];
 const LEAST: f64 = 350.;
 pub const AUDIO: i64 = 128;
-const FONT: &str = "C:/Windows/Fonts/seguisb.ttf";
 
 fn even(value: f64) -> i64 {
     ((value / 2.).round_ties_even() as i64 * 2).max(2)
@@ -52,12 +52,21 @@ pub struct Plan {
     rtx: bool,
     cuts: Vec<i64>,
     grade: Option<Vec<[f32; 3]>>,
+    /// Pieces with their own pace or view. Empty when all are alike.
+    pieces: Vec<Piece>,
+    glide: f64,
+}
+struct Piece {
+    frames: i64,
+    step: f64,
+    view: [f64; 4],
+    joined: bool,
 }
 /// None if the recorded frames already are what is wanted.
 pub fn plan(
     look: &Look,
     (width, height): (i64, i64),
-    spans: &[[i64; 2]],
+    (spans, parts): (&[[i64; 2]], &[Part]),
     fps: i64,
     rate: i64,
     total: i64,
@@ -78,12 +87,30 @@ pub fn plan(
         ((full - part) as f64 * f64::from(at) / 100.).round_ties_even() as i64
     };
     let step = fps as f64 * f64::from(look.speed) / 100. / rate as f64;
+    let mut pieces = vec![];
+    if parts
+        .iter()
+        .any(|p| (p.shot.speed, p.shot.zoom) != (100, 100))
+    {
+        let wide = f32::from(look.blurred && (ratio - whole).abs() > 0.01);
+        let mut last = None;
+        for part in parts {
+            let [x, y, w, h] = look.shot(&part.shot, ratio as f32, wide).map(f64::from);
+            pieces.push(Piece {
+                frames: part.span[1] - part.span[0],
+                step: step * f64::from(part.shot.speed) / 100.,
+                view: [x * 1920., y * 1080., w * 1920., h * 1080.],
+                joined: last == Some(part.span[0]),
+            });
+            last = Some(part.span[1]);
+        }
+    }
     let same = (w, h, width, height) == (1920, 1080, 1920, 1080) && step.fract() == 0.;
     let grade = (!look.grade.plain()).then(|| {
         let cube = look.grade.file.as_deref().and_then(grade::Cube::load);
         look.grade.table(cube.as_ref())
     });
-    if same && look.blur == 0 && look.sharpen == 0 && grade.is_none() {
+    if same && look.blur == 0 && look.sharpen == 0 && grade.is_none() && pieces.is_empty() {
         return None;
     }
     // Nothing moves from one side of a cut to the other.
@@ -102,6 +129,8 @@ pub fn plan(
         rtx: look.rtx,
         cuts: cuts.collect(),
         grade,
+        pieces,
+        glide: GLIDE * rate as f64,
     })
 }
 impl Plan {
@@ -113,7 +142,11 @@ impl Plan {
             self.size.0,
             self.size.1,
             self.step,
-            self.shutter,
+            if self.pieces.is_empty() {
+                self.shutter
+            } else {
+                self.shutter / self.step
+            },
             self.total,
             self.sharpen,
             if self.rtx { "rtx" } else { "clean" }
@@ -121,6 +154,18 @@ impl Plan {
         if !self.cuts.is_empty() {
             let cuts: Vec<_> = self.cuts.iter().map(i64::to_string).collect();
             args.extend(words(&format!("cuts {}", cuts.join(","))));
+        }
+        if !self.pieces.is_empty() {
+            let pieces = self.pieces.iter().map(|p| {
+                let [x, y, w, h] = p.view;
+                let joined = i32::from(p.joined);
+                format!(
+                    "{},{},{x:.3},{y:.3},{w:.3},{h:.3},{joined}",
+                    p.frames, p.step
+                )
+            });
+            let all = pieces.collect::<Vec<_>>().join(",");
+            args.extend(words(&format!("glide {} pieces {all}", self.glide)));
         }
         if let Some(table) = &self.grade {
             let file = work.join("grade");
@@ -139,14 +184,17 @@ impl Plan {
     pub fn stand_in(&self, work: &Path) -> Done<String> {
         let [x, y, w, h] = self.crop;
         let mut steps = vec![];
-        let mixed = (self.shutter.round_ties_even() as i64).min(64);
-        if mixed > 1 {
-            steps.push(format!("tmix=frames={mixed}"));
-        }
         let (width, height) = self.size;
-        steps.push(format!(
-            "crop={w}:{h}:{x}:{y},scale={width}:{height}:flags=lanczos"
-        ));
+        // Pieces of their own already have the right size and blur.
+        if self.pieces.is_empty() {
+            let mixed = (self.shutter.round_ties_even() as i64).min(64);
+            if mixed > 1 {
+                steps.push(format!("tmix=frames={mixed}"));
+            }
+            steps.push(format!(
+                "crop={w}:{h}:{x}:{y},scale={width}:{height}:flags=lanczos"
+            ));
+        }
         if let Some(table) = &self.grade {
             let mut cube = format!("LUT_3D_SIZE {}\n", grade::GRID);
             for [r, g, b] in table {
@@ -166,56 +214,156 @@ impl Plan {
         }
         Ok(steps.join(","))
     }
+    /// Pace and view of each piece for the stand-in, without gliding.
+    pub fn stand_ins(&self, fps: i64, rate: i64) -> Vec<String> {
+        let (mut time, mut made) = (0., 0);
+        let one = |p: &Piece| {
+            time += p.frames as f64 / p.step;
+            let count = (time.round() as i64 - made).max(1);
+            made += count;
+            let mixed = ((self.shutter / self.step * p.step).round() as i64).clamp(1, 64);
+            let [w, h] = [p.view[2], p.view[3]].map(even);
+            let x = (p.view[0] as i64).clamp(0, 1920 - w);
+            let y = (p.view[1] as i64).clamp(0, 1080 - h);
+            format!(
+                "tmix=frames={mixed},crop={w}:{h}:{x}:{y},scale={}:{}:flags=lanczos,\
+                 setpts=PTS/{},fps={rate},tpad=stop_mode=clone:stop=2,trim=end_frame={count}",
+                self.size.0,
+                self.size.1,
+                p.step * rate as f64 / fps as f64,
+            )
+        };
+        self.pieces.iter().map(one).collect()
+    }
 }
 
-/// Break a caption into lines that fit the picture.
-fn wrapped(text: &str, room: usize) -> String {
-    let mut lines: Vec<String> = vec![];
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + 1 + word.chars().count() <= room => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.into()),
+/// Overlays between finished frames and the encoder: where pieces meet, then
+/// words and pictures. Gives their inputs, filters and the last label.
+pub struct Over {
+    pub inputs: Args,
+    pub graph: Vec<String>,
+}
+/// Everything that lies over the frames `[from]`. `next` is the number of
+/// FFmpeg's next input. The result is `[out]`.
+pub fn over(
+    look: &Look,
+    parts: &[Part],
+    pace: &edit::Pace,
+    ((width, height), rate): ((i64, i64), i64),
+    (from, mut next): (&str, usize),
+    work: &Path,
+) -> Done<Over> {
+    let mut made = Over {
+        inputs: vec![],
+        graph: vec![],
+    };
+    let mut at = from.to_string();
+    let mut count = 0;
+    let mut cover = |graph: &mut Vec<String>, at: &mut String, color, start: f64, up: f64, down| {
+        let length = up + down;
+        let mut fades = String::new();
+        if up > 0. {
+            fades += &format!(",fade=t=in:st=0:d={up:.3}:alpha=1");
+        }
+        if down > 0. {
+            fades += &format!(",fade=t=out:st={up:.3}:d={down:.3}:alpha=1");
+        }
+        graph.push(format!(
+            "color=c={color}:s={width}x{height}:r={rate}:d={length:.3},format=yuva420p{fades},\
+             setpts=PTS+{start:.4}/TB[c{count}]"
+        ));
+        graph.push(format!("{at}[c{count}]overlay=eof_action=pass[o{count}]"));
+        *at = format!("[o{count}]");
+        count += 1;
+    };
+    for (i, part) in parts.iter().enumerate() {
+        let (before, after) = part.shot.enter.times();
+        if after > 0. {
+            let before = if i > 0 { before.min(pace.start(i)) } else { 0. };
+            let color = if part.shot.enter == edit::Enter::White {
+                "white"
+            } else {
+                "black"
+            };
+            let start = pace.start(i) - before;
+            cover(&mut made.graph, &mut at, color, start, before, after);
         }
     }
-    lines.join("\n")
+    let spans = || parts.iter().map(|p| p.span);
+    for (i, layer) in look.layers.iter().enumerate() {
+        let Some(seen) = edit::seen(spans(), [layer.from, layer.to]) else {
+            continue;
+        };
+        let [start, end] = seen.map(|f| pace.seconds(f as f64));
+        let end = if seen[1] >= spans().map(|[a, b]| b - a).sum() {
+            pace.length()
+        } else {
+            end
+        };
+        if let Some(file) = &layer.file {
+            require(file.is_file(), "A picture is missing")?;
+        }
+        let Some(drawing) = layer.draw(width as f32, height as f32) else {
+            require(layer.file.is_none(), "A picture cannot be read")?;
+            continue;
+        };
+        let name = work.join(format!("layer{i}.png"));
+        let (w, h) = (drawing.width as u32, drawing.height as u32);
+        image::RgbaImage::from_raw(w, h, drawing.pixels)
+            .and_then(|p| p.save(&name).ok())
+            .ok_or(Fail::Bad("Could not draw a layer"))?;
+        made.inputs.extend(words(&format!("-framerate {rate} -i")));
+        made.inputs.push(name.into());
+        let clear = f64::from(layer.opacity) / 100.;
+        let mut filters = "scale=out_color_matrix=bt709:out_range=tv,format=yuva420p".to_string();
+        if layer.opacity < 100 {
+            filters += &format!(",colorchannelmixer=aa={clear}");
+        }
+        let x = width as f64 * f64::from(layer.x) / 100. - f64::from(w) / 2.;
+        let y = height as f64 * f64::from(layer.y) / 100. - f64::from(h) / 2.;
+        let mut place = format!("x={x:.0}:y={y:.0}:enable='gte(t,{start:.4})*lt(t,{end:.4})'");
+        if layer.motion > 0 {
+            let first = (start * rate as f64).round() as i64;
+            let frames = ((end - start) * rate as f64).ceil().max(1.) as i64;
+            filters += &format!(
+                ",loop=loop={frames}:size=1:start=0,setpts=(N+{first})/({rate}*TB),\
+                 fade=t=in:st={start:.4}:d={MOVE}:alpha=1,\
+                 fade=t=out:st={:.4}:d={MOVE}:alpha=1",
+                (end - MOVE).max(start)
+            );
+            if layer.motion == 2 {
+                let far = RISE * height as f64;
+                place = format!(
+                    "x={x:.0}:y='{y:.0}+{far:.0}*pow(1-clip((t-{start:.4})/{MOVE},0,1),3)':\
+                     enable='gte(t,{start:.4})*lt(t,{end:.4})'"
+                );
+            }
+        }
+        made.graph.push(format!("[{next}:v:0]{filters}[l{i}]"));
+        made.graph.push(format!("{at}[l{i}]overlay={place}[p{i}]"));
+        at = format!("[p{i}]");
+        next += 1;
+    }
+    if look.ending {
+        let start = (pace.length() - edit::ENDING).max(0.);
+        cover(&mut made.graph, &mut at, "black", start, edit::ENDING, 0.2);
+    }
+    made.graph.push(format!("{at}format=yuv420p[out]"));
+    Ok(made)
 }
-/// What is left between finished frames and the encoder.
-pub fn frame_filters(
-    look: &Look,
-    (width, height): (i64, i64),
-    inner: (i64, i64),
-    work: &Path,
-) -> Done<String> {
-    let mut chain = String::new();
-    if inner != (width, height) {
-        let edge = even(inner.1 as f64 * width as f64 / height as f64);
-        let small = (even(width as f64 / 8.), even(height as f64 / 8.));
-        chain += &format!(
-            "split[back][front];[back]crop={edge}:{},scale={}:{},gblur=sigma=6,\
-             scale={width}:{height},eq=brightness=-.1[soft];\
-             [soft][front]overlay=(W-w)/2:(H-h)/2,",
-            inner.1, small.0, small.1
-        );
+/// A soft copy of the picture around one that keeps its full width.
+pub fn backdrop((width, height): (i64, i64), inner: (i64, i64)) -> String {
+    if inner == (width, height) {
+        return "null".into();
     }
-    let caption: String = look.caption.trim().chars().take(120).collect();
-    if !caption.is_empty() {
-        // Relative names need no escaping. FFmpeg runs inside this folder.
-        fs::copy(FONT, work.join("caption.ttf"))?;
-        let letters = width.min(height) as f64 * 0.052;
-        let room = (width as f64 * 0.86 / (letters * 0.54)) as usize;
-        fs::write(work.join("caption.txt"), wrapped(&caption, room))?;
-        chain += &format!(
-            "drawtext=fontfile=caption.ttf:textfile=caption.txt:expansion=none:\
-             fontsize={letters:.0}:fontcolor=white:borderw={}:bordercolor=black@.75:\
-             line_spacing=6:text_align=C:x=(w-text_w)/2:y=(h-text_h)*{:.3},",
-            (letters * 0.07).round_ties_even().max(2.),
-            f64::from(look.place) / 100.
-        );
-    }
-    Ok(chain + "format=yuv420p")
+    let edge = even(inner.1 as f64 * width as f64 / height as f64);
+    let small = (even(width as f64 / 8.), even(height as f64 / 8.));
+    format!(
+        "split[back][front];[back]crop={edge}:{},scale={}:{},gblur=sigma=6,\
+         scale={width}:{height},eq=brightness=-.1[soft];\
+         [soft][front]overlay=(W-w)/2:(H-h)/2",
+        inner.1, small.0, small.1
+    )
 }
 /// Change the pace of sound without its pitch. One step goes to half speed.
 pub fn tempo(mut speed: f64) -> String {
@@ -298,7 +446,14 @@ mod tests {
     #[test]
     fn untouched_frames_skip_the_tool() {
         let look = Look::default();
-        let make = |look: &Look, size| plan(look, size, &[[0, 60], [90, 120]], 120, 60, 45);
+        let make = |look: &Look, size| {
+            let parts = [[0, 60], [90, 120]].map(|span| Part {
+                span,
+                fades: vec![],
+                shot: Default::default(),
+            });
+            plan(look, size, (&[[0, 60], [90, 120]], &parts), 120, 60, 45)
+        };
         assert!(make(&look, (1920, 1080)).is_none());
         let tall = Look {
             shape: "tall".into(),
@@ -322,8 +477,24 @@ mod tests {
         assert_eq!(make(&soft, (1080, 1920)).unwrap().size, (1080, 608));
     }
     #[test]
-    fn captions_wrap_by_word() {
-        assert_eq!(wrapped("one two three four", 9), "one two\nthree\nfour");
-        assert_eq!(wrapped("extraordinarily", 5), "extraordinarily");
+    fn pieces_have_their_own_step_and_view() {
+        let mut parts = [[0, 60], [60, 120]].map(|span| Part {
+            span,
+            fades: vec![],
+            shot: Default::default(),
+        });
+        parts[1].shot.speed = 50;
+        parts[1].shot.zoom = 200;
+        let look = Look::default();
+        let made = plan(&look, (1920, 1080), (&[[0, 120]], &parts), 120, 60, 90).unwrap();
+        assert_eq!(
+            made.pieces.iter().map(|p| p.step).collect::<Vec<_>>(),
+            [2., 1.]
+        );
+        assert_eq!(made.pieces[1].view, [480., 270., 960., 540.]);
+        assert!(made.pieces[1].joined && !made.pieces[0].joined && made.cuts.is_empty());
+        let stand_ins = made.stand_ins(120, 60);
+        assert!(stand_ins[0].ends_with("trim=end_frame=30"));
+        assert!(stand_ins[1].contains("crop=960:540:480:270") && stand_ins[1].contains("PTS/0.5"));
     }
 }

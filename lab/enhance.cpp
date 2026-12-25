@@ -218,7 +218,25 @@ int main(int argc, char** argv) try {
     const double step = number("step", 1), shutter = number("shutter", 0);
     const long long frames = static_cast<long long>(number("frames", 1e12));
     const auto cuts = list("cuts");
-    const bool same = crop[0] == 0 && crop[1] == 0 && crop[2] == w && crop[3] == h && ow == w && oh == h;
+    // Pieces with their own pace and view: frames, step, view, and whether the
+    // view glides over from the piece before.
+    struct Piece { double from, to, first, step; std::array<double, 4> view; bool glide; };
+    std::vector<Piece> pieces;
+    const double glide = number("glide", 1);
+    bool views = false;
+    if (const auto v = list("pieces"); !v.empty()) {
+        if (v.size()%7) return 2;
+        double from = 0, first = 0;
+        for (size_t i = 0; i < v.size(); i += 7) {
+            Piece p{from, from+v[i], first, v[i+1], {v[i+2], v[i+3], v[i+4], v[i+5]}, v[i+6] != 0 && i > 0};
+            if (!(v[i] >= 1) || !(p.step > 0.001 && p.step < 1000) || !(p.view[2] >= 16) || !(p.view[3] >= 16)) return 2;
+            views = views || (i > 0 && p.view != pieces.back().view);
+            from = p.to; first += v[i]/p.step;
+            pieces.push_back(p);
+        }
+        for (int i = 0; i < 4; i++) crop[i] = pieces[0].view[i];
+    }
+    const bool same = !views && crop[0] == 0 && crop[1] == 0 && crop[2] == w && crop[3] == h && ow == w && oh == h;
 
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
@@ -267,7 +285,9 @@ int main(int argc, char** argv) try {
     Tex outY = gpu.texture(ow, oh, DXGI_FORMAT_R8_UNORM), outC = gpu.texture(ow/2, oh/2, DXGI_FORMAT_R8G8_UNORM);
     std::unique_ptr<Scaler> scaler;
     const bool larger = crop[2]*1.05 < ow || crop[3]*1.05 < oh;
-    if (larger && given["scaler"] != "clean") {
+    // The driver's scaler only knows whole pixels, which would make a moving
+    // view tremble.
+    if (larger && !views && given["scaler"] != "clean") {
         try {
             scaler = std::make_unique<Scaler>(gpu, w, h, a.crop, ow, oh, given["scaler"] != "plain");
             if (!scaler->super && given["scaler"] != "plain") scaler.reset();
@@ -276,7 +296,7 @@ int main(int argc, char** argv) try {
     fprintf(stderr, "scaler=%s\n", same ? "none" : !scaler ? "clean" : scaler->super ? "rtx" : "plain");
 
     // Frames that the shutter can still reach.
-    const bool moving = shutter > 0 || std::abs(step-std::round(step)) > 1e-9;
+    const bool moving = shutter > 0 || !pieces.empty() || std::abs(step-std::round(step)) > 1e-9;
     std::map<long long, Frame> kept;
     std::map<long long, Pair> pairs;
     std::vector<Frame> spare;
@@ -419,8 +439,23 @@ int main(int argc, char** argv) try {
 
     long long have = 0;
     bool more = true;
+    size_t piece = 0;
     while (made < frames) {
-        const double at = made*step, open = at-shutter/2, close = at+shutter/2;
+        double at = made*step, blur = shutter;
+        if (!pieces.empty()) {
+            while (piece+1 < pieces.size() && double(made) >= pieces[piece+1].first-1e-6) piece++;
+            const Piece& p = pieces[piece];
+            const double since = std::max(0., made-p.first);
+            at = std::min(p.from+since*p.step, p.to-1);
+            // `shutter` is a part of each output frame here.
+            blur = shutter*p.step;
+            if (views) {
+                double t = p.glide ? std::clamp(since/glide, 0., 1.) : 1;
+                t = t*t*(3-2*t);
+                for (int i = 0; i < 4; i++) a.crop[i] = float(t < 1 ? pieces[piece-1].view[i]*(1-t)+p.view[i]*t : p.view[i]);
+            }
+        }
+        const double open = at-blur/2, close = at+blur/2;
         const long long last = static_cast<long long>(std::ceil(close-1e-9));
         while (more && have <= last) {
             std::vector<BYTE> v;
@@ -438,14 +473,14 @@ int main(int argc, char** argv) try {
         long long from = home, to = home;
         while (from > std::floor(open) && from > kept.begin()->first && !cut(from-1)) from--;
         while (to < last && to < newest && !cut(to)) to++;
-        if (from == to || (shutter <= 0 && std::abs(at-home) < 1e-6)) {
+        if (from == to || (blur <= 0 && std::abs(at-home) < 1e-6)) {
             finish(kept.at(home).color.srv.get());
             continue;
         }
         const UINT dark[4]{};
         gpu.context->ClearUnorderedAccessViewUint(lightOut.get(), dark);
         const double lo = std::clamp(open, double(from), double(to)), hi = std::clamp(close, double(from), double(to));
-        const int moments = shutter > 0 ? std::clamp(int(std::ceil((hi-lo)*16)), 1, 96) : 1;
+        const int moments = blur > 0 ? std::clamp(int(std::ceil((hi-lo)*16)), 1, 96) : 1;
         // Spread the moments over the frames they fall between.
         const double each = (hi-lo)/moments;
         for (int i = 0; i < moments;) {

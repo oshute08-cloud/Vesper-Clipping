@@ -88,6 +88,41 @@ def compare(binary, source, folder):
     return valid
 
 
+def paced(binary, source, folder):
+    """Pieces at their own speed under a song. Stretched sound differs sample by
+    sample, so compare tones and clicks in short windows."""
+    tape, song = folder/'song.samples', folder/'song.wav'
+    sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=1000:r=48000:d=12', '-af', 'volume=1.6',
+            '-ac', '2', song], check=True, creationflags=HIDDEN)
+    sp.run([FF, '-v', 'error', '-y', '-i', song, '-f', 's16le', tape], check=True, creationflags=HIDDEN)
+    spans, speeds = [[0, 240], [240, 480], [480, 1440]], [100, 50, 200]
+    sounds = [dict(name=n, muted=False, level=100) for n in NAMES]
+    look = dict(song={'file': str(song), 'from': .5, 'at': 1., 'level': 100, 'clip': 50, 'fade': 1.})
+    made_by = export(dict(title='', source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
+                          frames=FRAMES, spans=[[0, 1440]], copy=False, sounds=sounds, look=look,
+                          parts=[dict(span=s, fades=[[0, 0]]*3, shot=dict(speed=v)) for s, v in zip(spans, speeds)]))
+    order, result = folder/'order.json', folder/'heard.f32'
+    order.write_text(json.dumps(dict(source=str(source), heard=0, weights=[1, 1, .4], tape=str(tape), edit=dict(
+        spans=spans, sounds=sounds, fades=[[[0, 0]]*3]*3, shots=[dict(speed=v) for v in speeds], copy=False,
+        share=True, look=look))))
+    env = dict(os.environ, VESPER_LISTEN_ORDER=str(order), VESPER_LISTEN_OUT=str(result))
+    sp.run([binary, 'render_like_the_export', '--ignored'], env=env, check=True, stdout=sp.DEVNULL, creationflags=HIDDEN)
+    live, made = array('f'), array('f')
+    live.frombytes(result.read_bytes())
+    made.frombytes(sp.run([FF, '-v', 'error', '-i', made_by, '-ac', '2', '-f', 'f32le', 'pipe:1'], check=True,
+                          stdout=sp.PIPE, creationflags=HIDDEN).stdout)
+    live, made = live[::2], made[::2]
+    worst = 0
+    for at in range(2400, 10*RATE-9600, 9600):
+        for hz in 440, 700, 1000:
+            a, b = (magnitude(v[at:at+9600], hz) for v in (live, made))
+            worst = max(worst, abs(a-b))
+            if abs(a-b) > .015:
+                print(f'         at {at/RATE:.2f} s, {hz} Hz: {a:.3f}, export {b:.3f}')
+    print(f'Paced    length {len(live)-10*RATE:+}, export {len(made)-10*RATE:+}, largest tone difference {worst:.4f}', flush=True)
+    return len(live) == 10*RATE and worst < .02
+
+
 def listen(binary, source):
     env = dict(os.environ, VESPER_PLAYER_TEST=str(source))
     clocks, ends, errors = {}, {}, {}
@@ -166,6 +201,7 @@ if __name__ == '__main__':
         if 'render' in parts:
             make(temp/'loud.mp4', temp, .2/12*4)
             results.append(compare(program, temp/'loud.mp4', temp))
+            results.append(paced(program, temp/'loud.mp4', temp))
         if 'speakers' in parts:
             make(temp/'quiet.mp4', temp, QUIET)
             results.append(listen(program, temp/'quiet.mp4'))

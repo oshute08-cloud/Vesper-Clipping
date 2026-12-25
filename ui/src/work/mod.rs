@@ -241,7 +241,7 @@ fn request<T: serde::de::DeserializeOwned>() -> Done<T> {
 }
 fn follow_window() {
     thread::spawn(|| {
-        let _ = io::stdin().read(&mut [0]);
+        while io::stdin().read(&mut [0]).is_ok_and(|n| n > 0) {}
         CANCELLED.store(true, Ordering::Relaxed);
     });
 }

@@ -153,6 +153,8 @@ pub struct Player {
     aim: Option<i64>,
     sent: Option<(i64, Instant)>,
     resume: bool,
+    /// Playback speed set by an edit.
+    pace: f64,
     speeds: bool,
     error: bool,
     pub fullscreen: bool,
@@ -263,6 +265,7 @@ impl Player {
             aim: None,
             sent: None,
             resume: false,
+            pace: 1.,
             speeds: false,
             signs: vec![],
             error: false,
@@ -438,6 +441,12 @@ impl Player {
             self.state = 3;
         }
     }
+    /// Play at an edit's speed.
+    pub fn pace(&mut self, speed: f64) {
+        if self.state > 0 && self.pace != speed && self.command(4, speed) {
+            self.pace = speed;
+        }
+    }
     /// The playback clock in seconds, as of the last `advance`.
     pub fn clock(&self) -> f64 {
         self.position
@@ -545,14 +554,13 @@ impl Player {
     /// Draw the picture and keep the page awake while it changes.
     pub fn stage(&mut self, ui: &Ui, area: Rect) -> Rect {
         let video = self.paint(ui, area);
-        self.pace(ui);
+        self.keep_awake(ui);
         video
     }
-    /// Draw the frame as a finished video will show it: its crop, blurred
-    /// edges and caption. `out` has the video's shape, and `whole` is one when
-    /// the full width stays between blurred edges.
-    pub fn rehearse(&mut self, ui: &Ui, out: Rect, look: &edit::Look, whole: f32) {
-        self.pace(ui);
+    /// Draw the kept part of the frame as a finished video will show it, with
+    /// its blurred edges. `out` has the video's shape.
+    pub fn rehearse(&mut self, ui: &Ui, out: Rect, [x, y, w, h]: [f32; 4]) {
+        self.keep_awake(ui);
         let Some(picture) = self.picture else {
             return;
         };
@@ -561,7 +569,6 @@ impl Player {
             p.add(epaint::RectShape::filled(r, radius, tint).with_texture(id, from));
         };
         let ratio = out.aspect_ratio();
-        let [x, y, w, h] = look.framed(ratio, whole);
         // The kept part over the full width. Shorter than the frame when it
         // holds more than the crop would.
         let height = out.width() * (h * 9.) / (w * 16.);
@@ -574,32 +581,8 @@ impl Player {
         } else {
             put(out, 12, picture.sharp, rect(x, y, w, h), Color32::WHITE);
         }
-        let caption = look.caption.trim();
-        if !caption.is_empty() {
-            let size = out.width().min(out.height()) * 0.052;
-            let font = FontId::proportional(size);
-            let ink = |color| {
-                let mut job = text::LayoutJob::simple(
-                    caption.into(),
-                    font.clone(),
-                    color,
-                    out.width() * 0.86,
-                );
-                job.halign = Align::Center;
-                p.layout_job(job)
-            };
-            let black = ink(Color32::from_black_alpha(190));
-            let top = (out.height() - black.size().y) * look.place as f32 / 100.;
-            let at = pos2(out.center().x, out.top() + top);
-            let edge = (size * 0.07).max(1.);
-            for i in 0..8 {
-                let turn = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
-                p.galley(at + turn * edge, black.clone(), WHITE);
-            }
-            p.galley(at, ink(Color32::WHITE), WHITE);
-        }
     }
-    fn pace(&self, ui: &Ui) {
+    fn keep_awake(&self, ui: &Ui) {
         // Follow the display while frames move. An idle clip needs no redraws.
         if self.state == 2 && ui.input(|i| i.focused) {
             ui.ctx().request_repaint();

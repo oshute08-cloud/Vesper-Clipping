@@ -1,6 +1,7 @@
 //! The decisions in one Studio edit. Frames count from zero. "Source" frames
 //! belong to the recording, "edit" frames to the shortened result.
 use super::grade;
+use super::layers::{self, Layer};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,6 +18,131 @@ pub type Fade = [i64; 2];
 pub struct Part {
     pub span: [i64; 2],
     pub fades: Vec<Fade>,
+    #[serde(default, skip_serializing_if = "Shot::plain")]
+    pub shot: Shot,
+}
+/// How a piece begins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Enter {
+    #[default]
+    Cut,
+    Black,
+    White,
+}
+impl Enter {
+    /// Seconds of cover before and after the join.
+    pub fn times(self) -> (f64, f64) {
+        match self {
+            Self::Cut => (0., 0.),
+            Self::Black => (0.2, 0.25),
+            Self::White => (0.06, 0.35),
+        }
+    }
+}
+/// How one piece of a finished video plays.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shot {
+    /// Percent, on top of the whole video's speed and zoom.
+    pub speed: u32,
+    pub zoom: u32,
+    /// Where a zoomed piece looks, from 0 to 100 percent.
+    pub x: f32,
+    pub y: f32,
+    pub enter: Enter,
+}
+impl Default for Shot {
+    fn default() -> Self {
+        Self {
+            speed: 100,
+            zoom: 100,
+            x: 50.,
+            y: 50.,
+            enter: Enter::Cut,
+        }
+    }
+}
+impl Shot {
+    pub fn plain(&self) -> bool {
+        self.speed == 100 && self.zoom == 100 && self.enter == Enter::Cut
+    }
+    pub fn fits(&self) -> bool {
+        (10..=400).contains(&self.speed)
+            && (100..=400).contains(&self.zoom)
+            && (0.0..=100.).contains(&self.x)
+            && (0.0..=100.).contains(&self.y)
+    }
+}
+/// A changed zoom glides for this many seconds where nothing was cut out.
+pub const GLIDE: f64 = 0.35;
+pub fn ease(t: f64) -> f64 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+/// The kept area for a zoom in percent: left, top, width and height from zero
+/// to one. `whole` runs from zero, which fills the frame, to one, which keeps
+/// the full width.
+fn window(zoom: f32, x: f32, y: f32, ratio: f32, whole: f32) -> [f32; 4] {
+    let zoom = zoom / 100.;
+    let part = (ratio * 9. / 16.).min(1.);
+    let (w, h) = ((part + (1. - part) * whole) / zoom, 1. / zoom);
+    [(1. - w) * x / 100., (1. - h) * y / 100., w, h]
+}
+/// Which finished second each edit frame falls on.
+pub struct Pace {
+    /// First and last edit frame, first second, and frames a second.
+    pieces: Vec<[f64; 4]>,
+}
+impl Pace {
+    /// From the length and speed of each piece.
+    pub fn new(pieces: impl Iterator<Item = (i64, u32)>, all: u32, fps: f64) -> Self {
+        let (mut at, mut time) = (0., 0.);
+        let pieces = pieces.map(|(length, speed)| {
+            let rate = fps * f64::from(speed) / 100. * f64::from(all) / 100.;
+            let (from, start) = (at, time);
+            at += length as f64;
+            time += length as f64 / rate;
+            [from, at, start, rate]
+        });
+        Self {
+            pieces: pieces.collect(),
+        }
+    }
+    pub fn seconds(&self, frame: f64) -> f64 {
+        let piece = self.pieces.iter().find(|p| frame < p[1]);
+        let Some([from, _, start, rate]) = piece.or(self.pieces.last()) else {
+            return 0.;
+        };
+        start + (frame - from) / rate
+    }
+    pub fn frame(&self, seconds: f64) -> f64 {
+        let piece = self.pieces.iter().rev().find(|p| seconds >= p[2]);
+        let Some([from, _, start, rate]) = piece.or(self.pieces.first()) else {
+            return 0.;
+        };
+        from + (seconds - start) * rate
+    }
+    pub fn length(&self) -> f64 {
+        self.pieces
+            .last()
+            .map_or(0., |p| p[2] + (p[1] - p[0]) / p[3])
+    }
+    pub fn start(&self, piece: usize) -> f64 {
+        self.pieces[piece][2]
+    }
+}
+/// The first and last edit frame that show a range of source frames.
+pub fn seen(spans: impl Iterator<Item = [i64; 2]>, [from, to]: [i64; 2]) -> Option<[i64; 2]> {
+    let (mut at, mut found) = (0, None);
+    for [a, b] in spans {
+        let (first, last) = (a.max(from), b.min(to));
+        if first < last {
+            let start = found.map_or(at + first - a, |[start, _]: [i64; 2]| start);
+            found = Some([start, at + last - a]);
+        }
+        at += b - a;
+    }
+    found
 }
 /// A song or any other sound file over a finished video.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +207,10 @@ pub struct Look {
     pub caption: String,
     pub place: u32,
     pub song: Option<Song>,
+    /// Words and pictures over the video, the last on top.
+    pub layers: Vec<Layer>,
+    /// Fade out at the end.
+    pub ending: bool,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -102,6 +232,8 @@ impl Default for Look {
             caption: String::new(),
             place: 88,
             song: None,
+            layers: vec![],
+            ending: false,
         }
     }
 }
@@ -122,10 +254,30 @@ impl Look {
     /// The same for a frame that is still changing shape. `whole` runs from
     /// zero, which fills the frame, to one, which keeps the full width.
     pub fn framed(&self, ratio: f32, whole: f32) -> [f32; 4] {
-        let zoom = self.zoom as f32 / 100.;
-        let part = (ratio * 9. / 16.).min(1.);
-        let (w, h) = ((part + (1. - part) * whole) / zoom, 1. / zoom);
-        [(1. - w) * self.x / 100., (1. - h) * self.y / 100., w, h]
+        window(self.zoom as f32, self.x, self.y, ratio, whole)
+    }
+    /// The same for one piece.
+    pub fn shot(&self, shot: &Shot, ratio: f32, whole: f32) -> [f32; 4] {
+        let close = shot.zoom > 100;
+        let (x, y) = if close {
+            (shot.x, shot.y)
+        } else {
+            (self.x, self.y)
+        };
+        let zoom = self.zoom as f32 * shot.zoom as f32 / 100.;
+        window(zoom, x, y, ratio, whole)
+    }
+    /// Captions were a single line before there were layers.
+    pub fn upgraded(mut self) -> Self {
+        let caption = std::mem::take(&mut self.caption);
+        if !caption.trim().is_empty() {
+            self.layers.push(Layer {
+                text: caption,
+                y: self.place as f32,
+                ..Layer::default()
+            });
+        }
+        self
     }
     /// Move the kept area by a fraction of the picture.
     pub fn slide(&mut self, x: f32, y: f32) {
@@ -153,9 +305,13 @@ impl Look {
             && (25..=200).contains(&self.speed)
             && self.place <= 100
             && self.song.as_ref().is_none_or(Song::fits)
+            && self.layers.len() <= layers::MOST
+            && self.layers.iter().all(Layer::fits)
     }
 }
 
+/// Seconds of fade at the end of a video.
+pub const ENDING: f64 = 0.8;
 /// The export worker accepts this many separate cuts.
 pub const MOST_PIECES: usize = 64;
 
@@ -167,6 +323,9 @@ pub struct Edit {
     /// Fades by piece, then by sound track. Edits saved before fades have none.
     #[serde(default)]
     fades: Vec<Vec<Fade>>,
+    /// How each piece plays. Edits saved before this have none.
+    #[serde(default)]
+    shots: Vec<Shot>,
     /// Keep the recorded picture packets and start cuts on keyframes.
     pub copy: bool,
     /// Render a finished video with `look` instead of a clip to edit again.
@@ -191,6 +350,7 @@ impl Edit {
                 })
                 .collect(),
             fades: vec![vec![[0; 2]; names.len()]],
+            shots: vec![Shot::default()],
             copy: false,
             share: false,
             look: Look::default(),
@@ -209,6 +369,7 @@ impl Edit {
     /// Replace every piece and drop the fades.
     pub fn set_spans(&mut self, spans: Vec<[i64; 2]>) {
         self.fades = vec![vec![[0; 2]; self.sounds.len()]; spans.len()];
+        self.shots = vec![Shot::default(); spans.len()];
         self.spans = spans;
     }
     /// Give an edit saved before fades its empty ones.
@@ -216,6 +377,8 @@ impl Edit {
         if self.fades.is_empty() {
             self.set_spans(self.spans.clone());
         }
+        self.shots.resize(self.spans.len(), Shot::default());
+        self.look = self.look.upgraded();
         self
     }
     /// Saved edits are only used with a clip they fit.
@@ -231,6 +394,8 @@ impl Edit {
             && self.sounds.iter().map(|s| &s.name).eq(names)
             && self.sounds.iter().all(|s| s.level <= 200)
             && self.look.fits()
+            && (self.shots.is_empty() || self.shots.len() == self.spans.len())
+            && self.shots.iter().all(Shot::fits)
             && self.markers.len() <= 200
             && self.markers.iter().all(|m| (0..frames).contains(m))
             && (self.fades.is_empty()
@@ -330,6 +495,11 @@ impl Edit {
             right[0] = 0;
         }
         self.fades.insert(i + 1, right);
+        let shot = Shot {
+            enter: Enter::Cut,
+            ..self.shots[i]
+        };
+        self.shots.insert(i + 1, shot);
         true
     }
     /// Remove a piece and close the gap.
@@ -339,6 +509,7 @@ impl Edit {
         }
         self.spans.remove(index);
         self.fades.remove(index);
+        self.shots.remove(index);
         true
     }
     /// Drop everything before an edit frame.
@@ -346,6 +517,7 @@ impl Edit {
         let (i, frame) = self.source(at);
         self.spans.drain(..i);
         self.fades.drain(..i);
+        self.shots.drain(..i);
         self.spans[0][0] = frame;
     }
     /// Drop everything after an edit frame.
@@ -353,6 +525,7 @@ impl Edit {
         let (i, frame) = self.source(at);
         self.spans.truncate(i + 1);
         self.fades.truncate(i + 1);
+        self.shots.truncate(i + 1);
         self.spans[i][1] = frame + 1;
     }
     /// Move one edge of a piece without crossing its neighbours.
@@ -378,6 +551,97 @@ impl Edit {
     pub fn copied(&self, keys: &[i64]) -> Vec<[i64; 2]> {
         joined(self.spans.iter().map(|&[a, b]| [keyframe(keys, a), b]))
     }
+    pub fn shot(&self, piece: usize) -> &Shot {
+        &self.shots[piece]
+    }
+    pub fn shot_mut(&mut self, piece: usize) -> &mut Shot {
+        &mut self.shots[piece]
+    }
+    /// The finished video's time for every edit frame.
+    pub fn pace(&self, fps: u32) -> Pace {
+        let speeds = self.spans.iter().zip(&self.shots);
+        let (all, share) = (self.look.speed, self.share);
+        Pace::new(
+            speeds.map(|([a, b], s)| (b - a, if share { s.speed } else { 100 })),
+            if share { all } else { 100 },
+            f64::from(fps),
+        )
+    }
+    /// How fast a piece plays in the result.
+    pub fn speed(&self, piece: usize) -> f64 {
+        if self.share {
+            f64::from(self.look.speed * self.shots[piece].speed) / 10000.
+        } else {
+            1.
+        }
+    }
+    /// Whether a piece goes on from the one before it.
+    pub fn joins(&self, piece: usize) -> bool {
+        piece > 0 && self.spans[piece - 1][1] == self.spans[piece][0]
+    }
+    /// The kept area at an edit frame, with zooms on their way.
+    pub fn framing(&self, at: f64, pace: &Pace, ratio: f32, whole: f32) -> [f32; 4] {
+        let i = self.source(at as i64).0;
+        let here = self.look.shot(&self.shots[i], ratio, whole);
+        let since = (pace.seconds(at) - pace.start(i)) / GLIDE;
+        if since >= 1. || !self.joins(i) {
+            return here;
+        }
+        let from = self.look.shot(&self.shots[i - 1], ratio, whole);
+        let t = ease(since) as f32;
+        std::array::from_fn(|k| from[k] + (here[k] - from[k]) * t)
+    }
+    /// The colour over the picture where pieces meet, and how much of it.
+    pub fn cover(&self, at: f64, pace: &Pace) -> Option<(Enter, f32)> {
+        let now = pace.seconds(at);
+        let mut most = None;
+        for (i, shot) in self.shots.iter().enumerate() {
+            let (before, after) = shot.enter.times();
+            let by = now - pace.start(i);
+            let part = if after == 0. {
+                0.
+            } else if by >= 0. {
+                1. - by / after
+            } else if i > 0 {
+                1. + by / before
+            } else {
+                0.
+            };
+            if part > most.map_or(0., |(_, p)| p) {
+                most = Some((shot.enter, part));
+            }
+        }
+        most.map(|(enter, part)| (enter, part.clamp(0., 1.) as f32))
+    }
+    /// How dark the end of the video is.
+    pub fn dusk(&self, at: f64, pace: &Pace) -> f32 {
+        let left = pace.length() - pace.seconds(at);
+        if self.look.ending {
+            (1. - left / ENDING).clamp(0., 1.) as f32
+        } else {
+            0.
+        }
+    }
+    /// End every piece on the nearest of these finished seconds.
+    pub fn follow_beats(&mut self, beats: &[f64], fps: u32, frames: i64) {
+        let mut time = 0.;
+        for i in 0..self.spans.len() {
+            let rate = f64::from(fps) * self.speed(i);
+            let [a, b] = self.spans[i];
+            let most = self.spans.get(i + 1).map_or(frames, |s| s[0]);
+            let end = time + (b - a) as f64 / rate;
+            let reach = time + (most - a) as f64 / rate;
+            let near = (beats.iter())
+                .filter(|t| **t >= time + 0.2 && **t <= reach + 1e-6)
+                .min_by(|x, y| (**x - end).abs().total_cmp(&(**y - end).abs()));
+            if let Some(beat) = near {
+                let length = ((beat - time) * rate).round() as i64;
+                self.spans[i][1] = (a + length).clamp(a + 1, most);
+            }
+            let [a, b] = self.spans[i];
+            time += (b - a) as f64 / rate;
+        }
+    }
     /// Every piece with its fades, or nothing when there are none. `keys` are
     /// given when cuts move back to keyframes. The added sound joins the fade
     /// in, so it cannot play at full level before the fade starts.
@@ -396,13 +660,19 @@ impl Edit {
                         [if rise > 0 { rise + a - start } else { 0 }, fall]
                     })
                     .collect();
+                let shot = if self.share && keys.is_none() {
+                    self.shots[i]
+                } else {
+                    Shot::default()
+                };
                 Part {
                     span: [start, b],
                     fades,
+                    shot,
                 }
             })
             .collect();
-        let any = parts.iter().any(|p| p.fades.iter().any(|f| *f != [0; 2]));
+        let any = (parts.iter()).any(|p| !p.shot.plain() || p.fades.iter().any(|f| *f != [0; 2]));
         if any { parts } else { vec![] }
     }
 }
@@ -581,6 +851,69 @@ mod tests {
             edit(&[[0, 100], [250, 300]]).copied(&keys),
             [[0, 100], [240, 300]]
         );
+    }
+    #[test]
+    fn pieces_keep_their_own_pace() {
+        let mut e = edit(&[[0, 1000]]);
+        assert!(e.split(200) && e.split(400));
+        e.shot_mut(1).speed = 50;
+        e.shot_mut(1).zoom = 200;
+        // Only a finished video plays pieces differently.
+        assert_eq!(e.pace(100).length(), 10.);
+        assert!(e.parts(None).is_empty());
+        e.share = true;
+        let pace = e.pace(100);
+        assert_eq!(pace.length(), 12.);
+        for (frame, second) in [(0., 0.), (200., 2.), (300., 4.), (400., 6.), (1000., 12.)] {
+            assert_eq!(pace.seconds(frame), second);
+            assert_eq!(pace.frame(second), frame);
+        }
+        // The zoom glides in, because nothing was removed there.
+        let width = |e: &Edit, at| e.framing(at, &pace, 16. / 9., 0.)[2];
+        assert_eq!((width(&e, 199.), width(&e, 200.)), (1., 1.));
+        assert!((width(&e, 300.) - 0.5).abs() < 1e-6);
+        assert!((0.5..1.0).contains(&width(&e, 208.)));
+        e.trim(1, false, 210, 1000);
+        assert!((width(&e, 200.) - 0.5).abs() < 1e-6);
+        // A split keeps the pace on both sides, but not the way in.
+        e.shot_mut(1).enter = Enter::White;
+        assert!(e.split(300));
+        assert_eq!((e.shot(2).speed, e.shot(2).enter), (50, Enter::Cut));
+        assert_eq!(e.parts(None).len(), 4);
+        let pace = e.pace(100);
+        assert_eq!(e.cover(200., &pace), Some((Enter::White, 1.)));
+        assert_eq!(e.cover(100., &pace), None);
+        assert!(e.remove(1) && e.shots.len() == 3 && e.fits(1000, &["Game".into(), "Mic".into()]));
+    }
+    #[test]
+    fn cuts_land_on_beats() {
+        let mut e = edit(&[[0, 130], [200, 290], [400, 420]]);
+        e.share = true;
+        e.shot_mut(1).speed = 50;
+        let beats: Vec<f64> = (0..20).map(|i| f64::from(i) * 0.5).collect();
+        e.follow_beats(&beats, 100, 1000);
+        // The slow piece takes twice as long. Tiny pieces grow to one beat.
+        assert_eq!(e.spans, [[0, 150], [200, 300], [400, 450]]);
+        e.follow_beats(&[], 100, 1000);
+        assert_eq!(e.spans[0], [0, 150]);
+    }
+    #[test]
+    fn layers_follow_their_source_frames() {
+        let spans = || [[100, 200], [300, 400]].into_iter();
+        assert_eq!(seen(spans(), [0, 1000]), Some([0, 200]));
+        assert_eq!(seen(spans(), [150, 350]), Some([50, 150]));
+        assert_eq!(seen(spans(), [200, 300]), None);
+        assert_eq!(seen(spans(), [350, i64::MAX]), Some([150, 200]));
+    }
+    #[test]
+    fn captions_become_layers() {
+        let look = Look {
+            caption: "Hi".into(),
+            ..Look::default()
+        };
+        let look = look.upgraded();
+        assert!(look.caption.is_empty() && look.layers[0].text == "Hi" && look.fits());
+        assert_eq!(look.clone().upgraded(), look);
     }
     #[test]
     fn saved_edits_must_fit_their_clip() {

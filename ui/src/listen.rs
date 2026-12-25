@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn vesper_listen_run(p: *mut c_void);
     fn vesper_listen_stop(p: *mut c_void);
     fn vesper_listen_plan(p: *mut c_void, gains: *const f32, pieces: *const Piece, count: i32);
+    fn vesper_listen_song(p: *mut c_void, tape: *const u16, song: *const Song);
     fn vesper_listen_follow(p: *mut c_void, position: f64, rolling: i32);
     fn vesper_listen_state(p: *mut c_void, error: *mut f64) -> i32;
     #[cfg(test)]
@@ -32,12 +33,44 @@ struct Piece {
     to: i64,
     rise: [i64; MOST],
     fall: [i64; MOST],
+    /// The finished sample it starts on, and its speed.
+    out: f64,
+    rate: f64,
+}
+/// A song in finished samples, laid out as in listen.cpp.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Song {
+    at: i64,
+    from: i64,
+    end: i64,
+    rise: i64,
+    fall: i64,
+    level: f32,
+    clip: f32,
+}
+/// The same numbers as the exporter's filters.
+fn song(edit: &Edit, fps: u32) -> Option<Song> {
+    let song = edit.look.song.as_ref().filter(|_| edit.share)?;
+    let sample = |seconds: f64| (seconds * 48000.).round() as i64;
+    let all = edit.pace(fps).length();
+    let start = f64::from(song.at).min(all);
+    Some(Song {
+        at: sample(start),
+        from: sample(song.from.into()),
+        end: sample(all),
+        rise: sample(if song.at > 0. { 0.15 } else { 0.02 }),
+        fall: sample(f64::from(song.fade).min(all - start).max(0.001)),
+        level: song.level as f32 / 100.,
+        clip: song.clip as f32 / 100.,
+    })
 }
 /// The same rounding as the exporter.
 fn sample(frame: i64, fps: u32) -> i64 {
     (frame as f64 * 48000. / f64::from(fps)).round() as i64
 }
 fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
+    let pace = edit.pace(fps);
     (0..edit.spans.len())
         .map(|i| {
             let [a, b] = edit.spans[i];
@@ -47,6 +80,8 @@ fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
                 to,
                 rise: [0; MOST],
                 fall: [0; MOST],
+                out: pace.start(i) * 48000.,
+                rate: edit.speed(i),
             };
             for track in 0..edit.sounds.len().min(MOST) {
                 let [rise, fall] = edit.fade(i, track);
@@ -70,6 +105,7 @@ impl Drop for Handle {
 pub struct Listener {
     handle: Arc<Handle>,
     sent: (Vec<f32>, Vec<Piece>),
+    sung: Option<(std::path::PathBuf, Song)>,
 }
 impl Listener {
     fn new(path: &Path, streams: &[Source]) -> Option<Self> {
@@ -79,6 +115,7 @@ impl Listener {
         Some(Self {
             handle: Arc::new(Handle(NonNull::new(handle)?)),
             sent: (vec![], vec![]),
+            sung: None,
         })
     }
     /// Read the tracks on the kept thread until this is dropped.
@@ -100,6 +137,21 @@ impl Listener {
                 );
             }
             self.sent = plan;
+        }
+    }
+    /// Play a prepared song along, or none.
+    pub fn sing(&mut self, edit: &Edit, fps: u32, tape: Option<&Path>) {
+        let wanted = tape.and_then(|t| Some((t.to_owned(), song(edit, fps)?)));
+        if wanted != self.sung {
+            let p = self.handle.0.as_ptr();
+            match &wanted {
+                Some((tape, song)) => {
+                    let tape: Vec<u16> = tape.as_os_str().encode_wide().chain([0]).collect();
+                    unsafe { vesper_listen_song(p, tape.as_ptr(), song) }
+                }
+                None => unsafe { vesper_listen_song(p, std::ptr::null(), std::ptr::null()) },
+            }
+            self.sung = wanted;
         }
     }
     /// Report where the picture is, in source seconds.
@@ -140,6 +192,7 @@ mod tests {
         let order: serde_json::Value =
             serde_json::from_slice(&std::fs::read(read("VESPER_LISTEN_ORDER")).unwrap()).unwrap();
         let edit: Edit = serde_json::from_value(order["edit"].clone()).unwrap();
+        let edit = edit.upgraded();
         let weights: Vec<f32> = serde_json::from_value(order["weights"].clone()).unwrap();
         let path = std::path::PathBuf::from(order["source"].as_str().unwrap());
         let heard = order["heard"].as_u64().unwrap() as usize;
@@ -149,9 +202,11 @@ mod tests {
         });
         let mut listener = Listener::new(&path, &sources).unwrap();
         listener.plan(&edit, 120, edit.gains(&weights, heard));
+        let tape = order["tape"].as_str().map(std::path::PathBuf::from);
+        listener.sing(&edit, 120, tape.as_deref());
         let mut out = vec![];
         for piece in pieces(&edit, 120) {
-            let count = (piece.to - piece.from) as usize;
+            let count = ((piece.to - piece.from) as f64 / piece.rate).round() as usize;
             let mut block = vec![0_f32; count * 2];
             let handle = listener.handle.0.as_ptr();
             let ok = unsafe {

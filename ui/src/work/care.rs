@@ -305,6 +305,7 @@ fn report(clips: &Path, target: &Path) -> Done {
         let mark = if point.good { "OK  " } else { "FAIL" };
         lines.push(format!("{mark}  {}: {}", point.name, point.detail));
     }
+    checkpoint()?;
     lines.extend([String::new(), "[Settings]".into()]);
     for name in SAFE {
         let text = fs::read_to_string(library::settings().join(name));

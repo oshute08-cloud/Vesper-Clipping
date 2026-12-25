@@ -254,14 +254,15 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
         ComPtr<IFileOpenDialog> dialog;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&dialog)))) return -1;
-        const bool picture=pick==2 || pick==3, table=pick==4;
-        if (FAILED(dialog->SetOptions((picture || table ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) |
+        const bool picture=pick==2 || pick==3 || pick==6, table=pick==4, song=pick==5, file=picture || table || song;
+        if (FAILED(dialog->SetOptions((file ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) |
                     FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT))) return -1;
         const COMDLG_FILTERSPEC files[]={{L"Pictures",L"*.png;*.jpg;*.jpeg"}};
         const COMDLG_FILTERSPEC tables[]={{L"Colour tables",L"*.cube"}};
-        if ((picture || table) && FAILED(dialog->SetFileTypes(1,table ? tables : files))) return -1;
-        dialog->SetTitle(table ? L"Choose a colour table" : pick==3 ? L"Choose a clip overlay" : picture ? L"Choose a Vesper background" : L"Choose Vesper clip folder");
-        dialog->SetOkButtonLabel(table ? L"Use table" : picture ? L"Use picture" : L"Use folder");
+        const COMDLG_FILTERSPEC songs[]={{L"Songs and sounds",L"*.mp3;*.m4a;*.aac;*.wav;*.flac;*.ogg;*.opus;*.wma;*.mp4;*.mov;*.webm;*.mkv"}};
+        if (file && FAILED(dialog->SetFileTypes(1,song ? songs : table ? tables : files))) return -1;
+        dialog->SetTitle(song ? L"Choose a song" : pick==6 ? L"Choose a picture" : table ? L"Choose a colour table" : pick==3 ? L"Choose a clip overlay" : picture ? L"Choose a Vesper background" : L"Choose Vesper clip folder");
+        dialog->SetOkButtonLabel(song ? L"Use song" : table ? L"Use table" : picture ? L"Use picture" : L"Use folder");
         const HRESULT hr = dialog->Show(owner);
         if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;
         ComPtr<IShellItem> item;

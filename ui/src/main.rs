@@ -33,6 +33,8 @@ mod join;
 #[cfg(test)]
 mod keyboard_tests;
 #[cfg(windows)]
+mod layers;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod listen;
@@ -63,6 +65,8 @@ mod studio;
 mod tests;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod tune;
 #[cfg(test)]
 mod walkthrough_tests;
 mod widgets;

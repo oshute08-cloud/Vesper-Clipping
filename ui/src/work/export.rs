@@ -7,16 +7,11 @@
 //! once in both modes. A look renders one finished video for sharing instead.
 use super::{media::*, *};
 use crate::export::Order;
-use edit::{Fade, Look, Sound};
+use edit::{Fade, Look, Pace, Part, Sound};
 use std::{ffi::OsString, io::Write};
 
 const RATE: i64 = sound::RATE;
 type Span = [i64; 2];
-/// A range, and the fades of each track inside it.
-struct Part {
-    span: Span,
-    fades: Vec<Fade>,
-}
 
 fn sample(frame: i64, fps: i64) -> i64 {
     (frame as f64 * RATE as f64 / fps as f64).round_ties_even() as i64
@@ -106,6 +101,8 @@ struct Job<'a> {
     parts: &'a [Part],
     fps: i64,
     frames: i64,
+    /// Finished time, when pieces have speeds of their own.
+    pace: Option<&'a Pace>,
 }
 impl Job<'_> {
     fn sound(&self, name: &str) -> &Sound {
@@ -155,6 +152,20 @@ impl Job<'_> {
                 if fall > 0 {
                     let at = sample(b - fall, fps);
                     shape += &format!(",afade=t=out:ss={}:ns={}", at - start, end - at);
+                }
+                if let Some(pace) = self.pace {
+                    let time = |i: usize| (pace.start(i) * RATE as f64).round() as i64;
+                    let end = if k + 1 < parts.len() {
+                        time(k + 1)
+                    } else {
+                        (pace.length() * RATE as f64).round() as i64
+                    };
+                    let length = (end - time(k)).max(1);
+                    let speed = (b - a) as f64 * RATE as f64 / fps as f64 / length as f64;
+                    if (speed - 1.).abs() > 1e-4 {
+                        shape += &format!(",{}", look::tempo(speed));
+                    }
+                    shape += &format!(",apad=whole_len={length},atrim=end_sample={length}");
                 }
                 graph.push(format!(
                     "[{label}{k}]atrim=start_sample={start}:end_sample={end},\
@@ -215,8 +226,14 @@ impl Job<'_> {
     }
 }
 
-/// Filters that join exact frame ranges as [v], and their inputs.
-fn cut_video(source: &Path, spans: &[Span], fps: i64) -> (Vec<String>, Args) {
+/// Filters that join exact frame ranges as [v], and their inputs. `extra`
+/// holds a filter for each range which makes frames at the given rate.
+fn cut_video(
+    source: &Path,
+    spans: &[Span],
+    fps: i64,
+    extra: Option<(&[String], i64)>,
+) -> (Vec<String>, Args) {
     let (mut graph, mut inputs, mut all) = (vec![], vec![], String::new());
     for (i, [a, b]) in spans.iter().enumerate() {
         if *a > 0 {
@@ -227,13 +244,15 @@ fn cut_video(source: &Path, spans: &[Span], fps: i64) -> (Vec<String>, Args) {
         inputs.extend(words(&format!("-t {length:.6}")));
         inputs.extend(input(source));
         graph.push(format!(
-            "[{i}:v:0]trim=end_frame={},setpts=N/({fps}*TB)[v{i}]",
-            b - a
+            "[{i}:v:0]trim=end_frame={},setpts=N/({fps}*TB){}[v{i}]",
+            b - a,
+            extra.map_or(String::new(), |(all, _)| format!(",{}", all[i]))
         ));
         all += &format!("[v{i}]");
     }
     // Number frames after joining. A one-frame span has no known duration, so
     // the next one would otherwise replace it.
+    let fps = extra.map_or(fps, |(_, rate)| rate);
     graph.push(format!(
         "{all}concat=n={}:v=1:a=0,setpts=N/({fps}*TB),fps={fps}[v]",
         spans.len()
@@ -304,7 +323,17 @@ fn finished(
     let (fps, source) = (job.fps, job.source);
     let count: i64 = spans.iter().map(|[a, b]| b - a).sum();
     let speed = f64::from(look.speed) / 100.;
-    let seconds = count as f64 / fps as f64 / speed;
+    let lengths = job
+        .parts
+        .iter()
+        .map(|p| (p.span[1] - p.span[0], p.shot.speed));
+    let pace = Pace::new(lengths, look.speed, fps as f64);
+    let own = job.parts.iter().any(|p| p.shot.speed != 100);
+    let job = &Job {
+        pace: own.then_some(&pace),
+        ..*job
+    };
+    let seconds = pace.length();
     let timeout = 180 + (count as f64 / fps as f64) as i64 * 20;
     let (mut kilobits, mut short) = (0, i64::from(look.height));
     let mut rate = fps.min(look.rate.into());
@@ -314,8 +343,8 @@ fn finished(
     }
     let size = look::canvas(&look.shape, short);
     let total = ((seconds * rate as f64).round_ties_even() as i64).max(1);
-    let plan = look::plan(look, size, spans, fps, rate, total);
-    let (pictures, cuts) = cut_video(source, spans, fps);
+    let plan = look::plan(look, size, (spans, job.parts), fps, rate, total);
+    let (pictures, cuts) = cut_video(source, spans, fps, None);
     let inner = plan.as_ref().map_or(size, |p| p.size);
     let tool = match &plan {
         Some(plan) if !simple => Some(plan.arguments(work)?),
@@ -333,14 +362,27 @@ fn finished(
         next = 1;
     } else {
         let stand_in = match &plan {
-            Some(plan) => plan.stand_in(work)? + ",",
+            Some(plan) => plan.stand_in(work)?,
             None => String::new(),
         };
-        first = format!("[v]{stand_in}setpts=PTS/{speed},fps={rate},");
-        (graph, inputs, next) = (pictures.clone(), cuts.clone(), spans.len());
+        let comma = if stand_in.is_empty() { "" } else { "," };
+        let stand_in = stand_in + comma;
+        let own = plan.as_ref().map_or(vec![], |p| p.stand_ins(fps, rate));
+        if own.is_empty() {
+            first = format!("[v]{stand_in}setpts=PTS/{speed},fps={rate},");
+            (graph, inputs, next) = (pictures.clone(), cuts.clone(), spans.len());
+        } else {
+            let all: Vec<Span> = job.parts.iter().map(|p| p.span).collect();
+            first = format!("[v]{stand_in}");
+            (graph, inputs) = cut_video(source, &all, fps, Some((&own, rate)));
+            next = all.len();
+        }
     }
-    let last = look::frame_filters(look, size, inner, work)?;
-    graph.push(format!("{first}{last}[out]"));
+    graph.push(format!("{first}{}[made]", look::backdrop(size, inner)));
+    let over = look::over(look, job.parts, &pace, (size, rate), ("[made]", next), work)?;
+    next += over.inputs.iter().filter(|a| *a == "-i").count();
+    inputs.extend(over.inputs);
+    graph.extend(over.graph);
     let mut heard = false;
     if !job.names.is_empty() {
         inputs.extend(input(source));
@@ -348,11 +390,15 @@ fn finished(
         next += 1;
         graph.extend(sound.graph);
         if let Some(((name, label), rest)) = sound.tracks.split_first() {
-            let pace = if look.speed == 100 {
+            let mut pace = if own || look.speed == 100 {
                 String::new()
             } else {
                 look::tempo(speed) + ","
             };
+            if look.ending {
+                let start = (seconds - edit::ENDING).max(0.);
+                pace += &format!("afade=t=out:st={start:.3}:d={},", edit::ENDING);
+            }
             let right = i32::from(name != "Mic");
             graph.push(format!("{label}{pace}pan=stereo|c0=c0|c1=c{right}[heard]"));
             graph.extend(rest.iter().map(|(_, l)| format!("{l}anullsink")));
@@ -440,6 +486,7 @@ fn check_parts(order: &Order) -> Done<Vec<Part>> {
         let whole = |span: &Span| Part {
             span: *span,
             fades: vec![],
+            shot: Default::default(),
         };
         return Ok(order.spans.iter().map(whole).collect());
     }
@@ -448,7 +495,10 @@ fn check_parts(order: &Order) -> Done<Vec<Part>> {
         let [a, b] = part.span;
         let fits = |f: &Fade| f[0] >= 0 && f[1] >= 0 && f[0] + f[1] <= b - a;
         require(
-            a < b && part.fades.len() == order.sounds.len() && part.fades.iter().all(fits),
+            a < b
+                && part.shot.fits()
+                && part.fades.len() == order.sounds.len()
+                && part.fades.iter().all(fits),
             "Invalid fades",
         )?;
         match joined.last_mut() {
@@ -460,14 +510,7 @@ fn check_parts(order: &Order) -> Done<Vec<Part>> {
         joined == order.spans && order.parts.len() <= edit::MOST_PIECES,
         "The fades do not match the picture",
     )?;
-    Ok(order
-        .parts
-        .iter()
-        .map(|p| Part {
-            span: p.span,
-            fades: p.fades.clone(),
-        })
-        .collect())
+    Ok(order.parts.clone())
 }
 
 pub fn main(order: &Order) -> Done {
@@ -495,7 +538,8 @@ pub fn main(order: &Order) -> Done {
         require(sound.is_some_and(|s| s.level <= 200), "Unknown sound")?;
     }
     let parts = check_parts(order)?;
-    if let Some(look) = &order.look {
+    let look = order.look.clone().map(Look::upgraded);
+    if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
     }
     // The same edit always gets the same name, so a repeat cannot duplicate it.
@@ -541,8 +585,9 @@ pub fn main(order: &Order) -> Done {
         parts: &parts,
         fps,
         frames,
+        pace: None,
     };
-    if let Some(look) = &order.look {
+    if let Some(look) = &look {
         let result = finished(&job, look, spans, &work.0, &output, false);
         if matches!(result, Err(Fail::Tool)) {
             checkpoint()?;
@@ -606,7 +651,7 @@ fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) 
             }
             Err(Fail::Cancelled) => return Err(Fail::Cancelled),
             Err(_) => {
-                (graph, inputs) = cut_video(source, spans, fps);
+                (graph, inputs) = cut_video(source, spans, fps, None);
                 used = spans.len();
                 video = words(&format!(
                     "-map [v] -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 21 -b:v 0 \

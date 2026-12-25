@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 21] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 24] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -24,6 +24,9 @@ const SHOTS: [(&str, bool, Option<Pos2>); 21] = [
     ("Studio-vertical", false, None),
     ("Studio-look", false, None),
     ("Studio-colour", false, None),
+    ("Studio-layers", false, None),
+    ("Studio-song", false, None),
+    ("Studio-piece", false, None),
 ];
 #[derive(Default)]
 pub struct Reel {
@@ -324,11 +327,21 @@ impl App {
             // Studio opens it too, with its waveforms.
             0 if self.tab == 3 && after(200) => {
                 if let Some(path) = clip {
+                    // Never touch the user's own edits.
+                    let home = self.review.as_ref().unwrap().join("studio");
+                    self.desk.move_home(home);
                     self.desk.open(path, "Clip".into());
                 }
                 next(self, 8);
             }
-            8 if after(900) => {
+            // Words, a song and pieces, so all of it must be released again.
+            8 if !after(1500) => {
+                if self.desk.review() {
+                    self.desk.pose("Studio-layers");
+                    self.desk.pose("Studio-song");
+                }
+            }
+            8 => {
                 self.log_switch(ctx, "studio");
                 next(self, 2);
             }

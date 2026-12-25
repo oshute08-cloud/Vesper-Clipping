@@ -340,6 +340,60 @@ class Export(unittest.TestCase):
             self.look(((0, 480),), song=wish | dict(file=str(self.folder/'gone.mp3'), **{'from': 0}))
         song.unlink()
 
+    def pieces(self, *shots, vesper=VESPER, **choices):
+        order = self.order([[0, 120*len(shots)]], parts=[
+            dict(span=[120*i, 120*i+120], fades=[[0, 0]]*3, shot=shot) for i, shot in enumerate(shots)])
+        out = export(order | dict(look=choices), vesper)
+        self.addCleanup(out.unlink, True)
+        return out
+
+    def test_pieces_play_at_their_own_speed(self):
+        plain = self.without_tool()
+        for vesper in (VESPER, plain):
+            out = self.pieces({}, dict(speed=50), dict(speed=200), vesper=vesper)
+            made = numbers(out)
+            wanted = [*range(0, 120, 2), *range(120, 240), *range(240, 360, 4)]
+            if vesper == VESPER:
+                self.assertEqual(made, wanted)
+            else:
+                # Without the tool a frame can be off by one.
+                self.assertEqual(len(made), len(wanted))
+                self.assertLessEqual(max(abs(a-b) for a, b in zip(made, wanted)), 2)
+            pcm = sound(out, 0)
+            self.assertAlmostEqual(len(pcm)/48000, 3.5, delta=.03)
+            self.assertGreater(level(pcm[48000:], 440), .1)
+            out.unlink()
+
+    def test_a_piece_zooms_where_it_looks(self):
+        # The last blocks are black and white. Zoomed there, half is white.
+        shade = lambda path, at: run_bytes([FF, '-v', 'error', '-ss', str(at), '-i', path, '-frames:v', '1', '-vf',
+                                            'scale=8:1:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1'])
+        for vesper in (VESPER, self.without_tool()):
+            out = self.pieces({}, dict(zoom=400, x=100, y=50), vesper=vesper)
+            self.assertEqual([v > 125 for v in shade(out, 1.7)][4:], [False, False, True, True])
+            out.unlink()
+
+    def test_joins_and_layers_cover_the_right_frames(self):
+        mark = self.folder/'mark.png'
+        sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=64x64', '-frames:v', '1', mark], check=True)
+        out = self.pieces({}, dict(enter='White'), dict(enter='Black'), layers=[
+            dict(file=str(mark), size=10, x=50, y=25, **{'from': 60, 'to': 180}),
+            dict(text="it's 100%: ok, \u00e9", y=75, motion=2, style=1, **{'from': 260, 'to': 330})], ending=True)
+        raw = run_bytes([FF, '-v', 'error', '-i', out, '-vf',
+                         'scale=16:9:flags=area:in_color_matrix=bt709:in_range=tv,format=rgb24', '-f', 'rawvideo', 'pipe:1'])
+        size = 16*9*3
+        frame = lambda i: raw[i*size:(i+1)*size]
+        self.assertEqual(len(raw)//size, 180)
+        self.assertGreater(min(frame(60)[:48]), 225)
+        self.assertLess(max(frame(120)[:48]), 45)
+        self.assertLess(max(frame(179)), 40)
+        red = lambda i: (lambda p: p[0]-p[1])(frame(i)[(2*16+8)*3:][:3])
+        self.assertLess(red(28), 60)
+        self.assertGreater(red(32), 80)
+        self.assertGreater(red(80), 80)
+        self.assertLess(red(92), 60)
+        mark.unlink()
+
     def test_looks_reject_unknown_or_extreme_settings(self):
         for bad in (dict(zoom=900), dict(shape='round'), dict(height=1079), dict(speed=-1), dict(caption=5)):
             with self.assertRaises(ValueError):

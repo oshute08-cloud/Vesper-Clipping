@@ -1,7 +1,8 @@
 //! Edit one recorded clip. The project holds decisions, never media, and the
 //! recording is only read. Leaving the page releases the decoder and waveforms.
 use super::*;
-use edit::{Edit, Sound};
+use edit::{Edit, Enter, Sound};
+use layers::Layer;
 use player::{InLayer, Scrub, icon_button};
 use std::{
     io::Read,
@@ -110,18 +111,20 @@ enum Page {
     Share,
     Picture,
     Color,
+    Layers,
 }
 impl Page {
-    const ALL: [(&'static str, Self); 4] = [
+    const ALL: [(&'static str, Self); 5] = [
         ("Edit", Self::Edit),
         ("Format", Self::Share),
         ("Motion", Self::Picture),
         ("Colour", Self::Color),
+        ("Layers", Self::Layers),
     ];
     /// What to show beside this page when there is room for two.
     fn companion(self) -> (&'static str, Self) {
         Self::ALL[match self {
-            Self::Edit | Self::Picture => 1,
+            Self::Edit | Self::Picture | Self::Layers => 1,
             _ => 2,
         }]
     }
@@ -166,6 +169,29 @@ struct Pull {
     x: f32,
     from: i64,
 }
+/// What the Layers page works on.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Pick {
+    #[default]
+    Nothing,
+    Song,
+    Layer(usize),
+}
+/// A bar being dragged on the timeline, or one of its ends.
+struct Shift {
+    pick: Pick,
+    /// Zero for the whole bar, one for its start and two for its end.
+    part: usize,
+    x: f32,
+    /// The layer's range, or the song's start in milliseconds.
+    from: [i64; 2],
+}
+/// A layer drawn for one frame size, and its part of that frame.
+struct Face {
+    layer: Layer,
+    frame: [u32; 2],
+    texture: Option<(TextureHandle, Vec2)>,
+}
 /// Progress of a review run.
 #[derive(Default)]
 pub struct Trial {
@@ -197,6 +223,17 @@ pub struct Studio {
     /// Plays the edit's own levels and fades. The player itself stays silent.
     sound: Option<listen::Listener>,
     speaker: worker::Worker,
+    /// The edit's song, decoded for playback.
+    tune: Option<tune::Tune>,
+    tuning: Option<Receiver<Option<tune::Tune>>>,
+    /// A song that could not be read, so it is not tried again.
+    deaf: Option<PathBuf>,
+    composer: worker::Worker,
+    pick: Pick,
+    shift: Option<Shift>,
+    faces: Vec<Face>,
+    /// The Motion page changes one piece instead of the whole video.
+    single: bool,
     /// The tracks cannot be mixed, so the player's own sound is used.
     plain: bool,
     /// Checks run without sound.
@@ -226,6 +263,61 @@ pub struct Studio {
     pub owner: usize,
 }
 
+/// A layer's place on the timeline, in edit frames.
+struct Bar {
+    layer: usize,
+    row: usize,
+    at: [i64; 2],
+}
+/// Rows for the layers. Those that show at the same time get another row.
+fn stacked(edit: &Edit) -> Vec<Bar> {
+    let mut ends: Vec<i64> = vec![];
+    let mut bars = vec![];
+    for (layer, l) in edit.look.layers.iter().enumerate() {
+        let Some(at) = edit::seen(edit.spans.iter().copied(), [l.from, l.to]) else {
+            continue;
+        };
+        let free = bars
+            .iter()
+            .fold(vec![true; ends.len().min(3)], |mut free, b: &Bar| {
+                free[b.row] &= b.at[1] <= at[0] || at[1] <= b.at[0];
+                free
+            });
+        let row = free.iter().position(|f| *f).unwrap_or(ends.len()).min(2);
+        if row == ends.len() {
+            ends.push(at[1]);
+        }
+        bars.push(Bar { layer, row, at });
+    }
+    bars
+}
+fn bar(painter: &Painter, r: Rect, lit: bool) {
+    painter.rect(
+        r,
+        7,
+        Color32::from_white_alpha(if lit { 34 } else { 15 }),
+        Stroke::new(1_f32, Color32::from_white_alpha(if lit { 190 } else { 60 })),
+        StrokeKind::Inside,
+    );
+}
+/// A piece's length with whatever makes it special.
+fn told(edit: &Edit, piece: usize, mut length: String) -> String {
+    if edit.share {
+        let shot = edit.shot(piece);
+        match shot.enter {
+            Enter::Cut => {}
+            Enter::Black => length = format!("◐ {length}"),
+            Enter::White => length = format!("○ {length}"),
+        }
+        if shot.speed != 100 {
+            length += &format!("  ·  {}%", shot.speed);
+        }
+        if shot.zoom != 100 {
+            length += &format!("  ·  {:.1}×", shot.zoom as f32 / 100.);
+        }
+    }
+    length
+}
 fn tool(name: &str) -> Command {
     let mut command = Command::new(recorder::root().join(".tools").join(name));
     command
@@ -332,7 +424,12 @@ fn usual_weights(names: &[String]) -> Vec<f32> {
 /// Ask the exporter how loud each track is in the recorded Mix.
 fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>> {
     use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
-    let mut child = Command::new(std::env::current_exe().ok()?)
+    let own = if cfg!(test) {
+        recorder::root().join("target/release/Vesper.exe")
+    } else {
+        std::env::current_exe().ok()?
+    };
+    let mut child = Command::new(own)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .args(["--work", "weights"])
         .arg(path)
@@ -357,7 +454,7 @@ fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>>
     let found: Vec<f32> = serde_json::from_slice(&out).ok()?;
     (status.success() && found.len() == names.len()).then_some(found)
 }
-fn identity(path: &Path) -> Option<(String, u64)> {
+pub(super) fn identity(path: &Path) -> Option<(String, u64)> {
     let data = path.metadata().ok()?;
     let time = data.modified().ok()?;
     let time = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -365,7 +462,7 @@ fn identity(path: &Path) -> Option<(String, u64)> {
     Some((format!("{name}:{}:{time}", data.len()), data.len()))
 }
 /// A stable file name for an edit (64-bit FNV-1a).
-fn file_name(id: &str) -> String {
+pub(super) fn file_name(id: &str) -> String {
     let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -392,12 +489,18 @@ impl Studio {
             ..Self::default()
         }
     }
+    /// Keep edits somewhere else, for review runs.
+    pub fn move_home(&mut self, home: PathBuf) {
+        self.home = home;
+    }
     pub fn open(&mut self, path: PathBuf, title: String) {
         self.close();
         self.project = None;
         self.parked = None;
         self.view = (0., 0.);
         self.heard = 0;
+        self.pick = Pick::Nothing;
+        self.deaf = None;
         self.moments.clear();
         self.note.clear();
         self.chosen = Some((path, title));
@@ -427,6 +530,10 @@ impl Studio {
         self.stop.store(true, Ordering::Relaxed);
         self.loading = None;
         self.waves = vec![];
+        self.tune = None;
+        self.tuning = None;
+        self.faces = vec![];
+        self.shift = None;
     }
     /// Reopen the clip when the page is visible again.
     fn wake(&mut self, ctx: &Context) {
@@ -579,7 +686,8 @@ impl Studio {
         let (Some(p), Some(movie)) = (&self.project, &mut self.movie) else {
             return;
         };
-        if self.plain || self.quiet || p.clip.names.is_empty() {
+        let song = p.edit.share && p.edit.look.song.is_some();
+        if self.plain || self.quiet || p.clip.names.is_empty() && !song {
             return;
         }
         if self.sound.is_none() {
@@ -589,6 +697,8 @@ impl Studio {
         match &mut self.sound {
             Some(sound) if !sound.failed() => {
                 sound.plan(&p.edit, p.clip.fps, p.edit.gains(&p.weights.0, self.heard));
+                let tune = self.tune.as_ref().filter(|_| song && self.heard == 0);
+                sound.sing(&p.edit, p.clip.fps, tune.map(|t| &*t.tape));
                 sound.follow(movie.clock(), movie.rolling());
             }
             _ => {
@@ -597,6 +707,45 @@ impl Studio {
                 movie.unsilence();
             }
         }
+    }
+    /// Decode the edit's song when it has a new one.
+    fn compose(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.tuning
+            && let Ok(tune) = rx.try_recv()
+        {
+            self.tuning = None;
+            self.tune = tune;
+            let song = self
+                .project
+                .as_ref()
+                .and_then(|p| p.edit.look.song.as_ref());
+            if let Some(song) = song.filter(|_| self.tune.is_none()) {
+                self.deaf = Some(song.file.clone());
+                self.note = "This song cannot be read".into();
+            }
+        }
+        let song = (self.project.as_ref())
+            .filter(|p| p.edit.share)
+            .and_then(|p| p.edit.look.song.as_ref());
+        let Some(song) = song else {
+            self.tune = None;
+            return;
+        };
+        if self.tune.as_ref().is_some_and(|t| t.file != song.file) {
+            self.tune = None;
+        }
+        let failed = self.deaf.as_ref() == Some(&song.file);
+        if self.tune.is_some() || self.tuning.is_some() || failed {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.tuning = Some(rx);
+        let (file, home) = (song.file.clone(), self.home.clone());
+        let (stop, ctx) = (self.stop.clone(), ctx.clone());
+        self.composer.run(move || {
+            let _ = tx.send(tune::Tune::load(&file, &home, &stop));
+            ctx.request_repaint();
+        });
     }
     /// The track being heard, when there is a choice.
     fn hearing(&self) -> Option<String> {
@@ -654,6 +803,7 @@ impl Studio {
     fn finish(&mut self) {
         self.grip = None;
         self.pull = None;
+        self.shift = None;
         if let (Some(old), Some(p)) = (self.before.take(), &mut self.project)
             && old != p.edit
         {
@@ -710,6 +860,11 @@ impl Studio {
             }
         }
     }
+    /// The piece under the playhead.
+    fn piece(&self) -> usize {
+        let at = self.position() as i64;
+        self.project.as_ref().map_or(0, |p| p.edit.source(at).0)
+    }
     /// Move the playhead by edit frames, across cuts.
     fn nudge(&mut self, by: i64, pause: bool) {
         let at = self.position() as i64;
@@ -720,6 +875,10 @@ impl Studio {
     }
     /// Jump over removed parts while playing.
     fn follow(&mut self) {
+        let piece = self.piece();
+        if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
+            movie.pace(p.edit.speed(piece));
+        }
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie)
             && movie.rolling()
         {
@@ -756,6 +915,7 @@ impl Studio {
         }
         self.wake(ctx);
         self.receive();
+        self.compose(ctx);
         self.follow();
         self.listen();
     }
@@ -787,9 +947,22 @@ impl Studio {
             "Studio-format" | "Studio-vertical" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
+            "Studio-layers" | "Studio-song" => Page::Layers,
+            "Studio-piece" => Page::Picture,
             _ => return,
         };
-        if page == self.page && name != "Studio-vertical" {
+        if page == self.page && name != "Studio-vertical" && name != "Studio-song" {
+            return;
+        }
+        self.single = name == "Studio-piece";
+        if name == "Studio-song" || self.single {
+            let file = std::env::var_os("VESPER_REVIEW_SONG").map(PathBuf::from);
+            self.touch(|e| {
+                e.look.shape = "wide".into();
+                e.look.song = file.map(edit::Song::new);
+            });
+            self.pick = Pick::Song;
+            self.page = page;
             return;
         }
         self.page = page;
@@ -806,12 +979,31 @@ impl Studio {
             }
             e.look.blurred = name == "Studio-vertical";
             e.look.megabytes = 10;
-            e.look.caption = if name == "Studio-format" {
-                String::new()
-            } else {
-                "Wait for the last one".into()
-            };
+            e.look.layers.clear();
+            if name != "Studio-format" {
+                e.look.layers.push(Layer {
+                    text: "Wait for the last one".into(),
+                    ..Layer::default()
+                });
+            }
+            if name == "Studio-layers" {
+                let frames = e.spans[0][1];
+                e.look.layers.push(Layer {
+                    text: "Clutch".into(),
+                    font: 2,
+                    color: 1,
+                    size: 14.,
+                    y: 18.,
+                    to: frames,
+                    ..Layer::default()
+                });
+                e.shot_mut(0).speed = 50;
+                e.shot_mut(1).zoom = 150;
+            }
         });
+        if name == "Studio-layers" {
+            self.pick = Pick::Layer(1);
+        }
     }
     /// The decoder gave up on the clip.
     pub fn fail(&mut self) {
@@ -923,7 +1115,11 @@ impl Studio {
             let id = viewer.id().with("studio-picture");
             // Drag the picture inside its new frame to choose what is kept.
             let window = look.as_ref().map(|l| l.window());
-            let loose = window.is_some_and(|w| w[2] < 0.999 || w[3] < 0.999);
+            let near = self.project.as_ref().is_some_and(|p| {
+                let at = p.edit.place(movie.head()).max(0.);
+                p.edit.share && p.edit.shot(p.edit.source(at as i64).0).zoom > 100
+            });
+            let loose = near || window.is_some_and(|w| w[2] < 0.999 || w[3] < 0.999);
             let hit = if loose {
                 viewer
                     .interact(screen, id, Sense::click_and_drag())
@@ -942,19 +1138,43 @@ impl Studio {
             if look.is_some() || moving {
                 let usual = edit::Look::default();
                 let look = look.as_ref().unwrap_or(&usual);
-                movie.rehearse(&viewer, out, look, plan.whole);
+                let ratio = out.aspect_ratio();
+                let mut part = look.framed(ratio, plan.whole);
+                let mut close = false;
+                if let Some(p) = self.project.as_ref().filter(|p| p.edit.share) {
+                    let last = (p.edit.len() - 1) as f64;
+                    let at = p.edit.place(movie.head()).clamp(0., last);
+                    part = p
+                        .edit
+                        .framing(at, &p.edit.pace(p.clip.fps), ratio, plan.whole);
+                    close = p.edit.shot(p.edit.source(at as i64).0).zoom > 100;
+                }
+                movie.rehearse(&viewer, out, part);
                 if hit.dragged() && !blocked {
                     let map = viewer
                         .ctx()
                         .layer_transform_to_global(viewer.layer_id())
                         .unwrap_or_default();
                     let by = hit.drag_delta() / map.scaling;
-                    let [_, _, w, _] = look.window();
+                    let [_, _, w, h] = part;
                     // Both directions show the same scale of the recording.
                     let across = out.width() / w;
                     let down = across * 9. / 16.;
                     self.panning = true;
-                    self.touch(|e| e.look.slide(-by.x / across, -by.y / down));
+                    let by = vec2(-by.x / across, -by.y / down);
+                    if close {
+                        let piece = self.piece();
+                        self.touch(|e| {
+                            let shot = e.shot_mut(piece);
+                            let slide = |at: f32, by: f32, size: f32| {
+                                (at + by / (1. - size).max(0.01) * 100.).clamp(0., 100.)
+                            };
+                            shot.x = slide(shot.x, by.x, w);
+                            shot.y = slide(shot.y, by.y, h);
+                        });
+                    } else {
+                        self.touch(|e| e.look.slide(by.x, by.y));
+                    }
                 }
             } else {
                 movie.stage(&viewer, out);
@@ -964,6 +1184,9 @@ impl Studio {
             }
             if hit.clicked() && self.project.is_some() && !blocked {
                 self.toggle();
+            }
+            if look.is_some() && self.project.is_some() {
+                self.cover(&viewer, out, blocked);
             }
         }
         if self.project.is_none() {
@@ -1001,6 +1224,137 @@ impl Studio {
             self.finish();
         }
         library
+    }
+    /// Draw what lies over the picture. Layers can be moved with the pointer.
+    fn cover(&mut self, ui: &Ui, out: Rect, blocked: bool) {
+        let at = self.position();
+        let p = self.project.as_ref().unwrap();
+        let pace = p.edit.pace(p.clip.fps);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        if let Some((enter, part)) = p.edit.cover(at, &pace) {
+            let shade = if enter == Enter::White { 255 } else { 0 };
+            painter.rect_filled(out, 12, Color32::from_gray(shade).gamma_multiply(part));
+        }
+        let layers = p.edit.look.layers.clone();
+        let dusk = p.edit.dusk(at, &pace);
+        let spans = p.edit.spans.clone();
+        let ends: Vec<_> = (layers.iter())
+            .map(|l| {
+                let [a, b] = edit::seen(spans.iter().copied(), [l.from, l.to])?;
+                let now = pace.seconds(at);
+                (a as f64 <= at && at < b as f64).then(|| {
+                    let last = pace.seconds(b as f64 - 1e-6);
+                    (now - pace.seconds(a as f64), last - now)
+                })
+            })
+            .collect();
+        // Steps keep a moving panel from drawing the words again every frame.
+        let scale = ui.ctx().pixels_per_point()
+            * ui.ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default()
+                .scaling;
+        let tall = ((out.height() * scale / 120.).ceil() * 120.).clamp(240., 2160.);
+        let frame = [(tall * out.aspect_ratio()).round() as u32, tall as u32];
+        self.faces.truncate(layers.len());
+        let map = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        let mut moved = None;
+        for (i, layer) in layers.iter().enumerate() {
+            let face = layer.face();
+            let fresh = (self.faces.get(i)).is_none_or(|f| f.layer != face || f.frame != frame);
+            if fresh {
+                let made = layer.draw(frame[0] as f32, frame[1] as f32).map(|d| {
+                    let picture =
+                        ColorImage::from_rgba_unmultiplied([d.width, d.height], &d.pixels);
+                    let part = vec2(
+                        d.width as f32 / frame[0] as f32,
+                        d.height as f32 / frame[1] as f32,
+                    );
+                    let name = format!("studio-layer-{i}");
+                    (
+                        ui.ctx().load_texture(name, picture, TextureOptions::LINEAR),
+                        part,
+                    )
+                });
+                let made = Face {
+                    layer: face,
+                    frame,
+                    texture: made,
+                };
+                if i < self.faces.len() {
+                    self.faces[i] = made;
+                } else {
+                    self.faces.push(made);
+                }
+            }
+            let (Some((since, left)), Some((texture, part))) = (ends[i], &self.faces[i].texture)
+            else {
+                continue;
+            };
+            let (alpha, below) = layer.pose(since, left);
+            let middle = out.min + vec2(layer.x, layer.y + below * 100.) / 100. * out.size();
+            let r = Rect::from_center_size(middle, *part * out.size());
+            let alpha = alpha * layer.opacity as f32 / 100.;
+            let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            painter.image(texture.id(), r, whole, Color32::WHITE.gamma_multiply(alpha));
+            let hit = ui
+                .interact(
+                    r.intersect(out),
+                    ui.id().with(("studio-layer", i)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::Move);
+            if hit.hovered() || self.pick == Pick::Layer(i) && self.page == Page::Layers {
+                let ink = Color32::from_white_alpha(if hit.hovered() { 200 } else { 110 });
+                let edge = Stroke::new(1.2_f32, ink);
+                painter.rect_stroke(r.expand(3.), 6, edge, StrokeKind::Inside);
+            }
+            if blocked {
+                continue;
+            }
+            if hit.clicked() || hit.drag_started() {
+                self.pick = Pick::Layer(i);
+                self.page = Page::Layers;
+            }
+            if hit.dragged() {
+                moved = Some((i, hit.drag_delta() / map.scaling / out.size() * 100.));
+            }
+        }
+        if dusk > 0. {
+            painter.rect_filled(out, 12, Color32::BLACK.gamma_multiply(dusk));
+        }
+        if let Some((i, by)) = moved {
+            let free = ui.input(|i| i.modifiers.alt);
+            self.touch(|e| {
+                let layer = &mut e.look.layers[i];
+                layer.x = (layer.x + by.x).clamp(0., 100.);
+                layer.y = (layer.y + by.y).clamp(0., 100.);
+            });
+            let now = &self.project.as_ref().unwrap().edit.look.layers[i];
+            if !free && (now.x - 50.).abs() < 1.2 {
+                let line = Stroke::new(1_f32, Color32::from_white_alpha(140));
+                painter.vline(out.center().x, out.y_range(), line);
+            }
+        } else if self.panning_layer(ui) && !ui.input(|i| i.modifiers.alt) {
+            // Let go near the middle to centre it.
+            if let Pick::Layer(i) = self.pick {
+                self.touch(|e| {
+                    if let Some(layer) = e.look.layers.get_mut(i)
+                        && (layer.x - 50.).abs() < 1.2
+                    {
+                        layer.x = 50.;
+                    }
+                });
+                self.finish();
+            }
+        }
+    }
+    /// A layer was let go in this frame.
+    fn panning_layer(&self, ui: &Ui) -> bool {
+        self.before.is_some() && ui.input(|i| i.pointer.any_released())
     }
     fn empty(&mut self, viewer: &mut Ui, tools: &mut Ui, screen: Rect, area: Rect) -> bool {
         let (x, w) = (area.left() + 28., area.width() - 57.);
@@ -1063,7 +1417,10 @@ impl Studio {
             self.split(at);
         }
         if press(plain, Key::Delete) {
-            self.delete(at);
+            let taken = self.page == Page::Layers && self.discard();
+            if !taken {
+                self.delete(at);
+            }
         }
         if press(plain, Key::I) {
             self.trim_start(at);
@@ -1341,14 +1698,26 @@ impl Studio {
         let width = f64::from(area.width());
         let x_of = |at: f64| area.left() + ((at - start) / length * width) as f32;
         let film = Rect::from_x_y_ranges(area.x_range(), area.top() + 22.0..=area.top() + 64.);
-        let lane = |i: usize| {
-            let top = film.bottom() + 8. + i as f32 * (LANE + 4.);
-            Rect::from_x_y_ranges(area.x_range(), top..=top + LANE)
+        // Sound tracks, then the song, then layers. More rows are lower.
+        let tracks = p.clip.names.len();
+        let song = p.edit.look.song.as_ref().filter(|_| p.edit.share);
+        let bars = if p.edit.share {
+            stacked(&p.edit)
+        } else {
+            vec![]
         };
-        let bottom = if p.clip.names.is_empty() {
+        let stack = bars.iter().map(|b| b.row + 1).max().unwrap_or(0);
+        let rows = tracks + usize::from(song.is_some()) + stack;
+        let room = area.bottom() - film.bottom() - 8.;
+        let height = ((room + 4.) / rows.max(1) as f32 - 4.).min(LANE);
+        let lane = |i: usize| {
+            let top = film.bottom() + 8. + i as f32 * (height + 4.);
+            Rect::from_x_y_ranges(area.x_range(), top..=top + height)
+        };
+        let bottom = if rows == 0 {
             film.bottom()
         } else {
-            lane(p.clip.names.len() - 1).bottom()
+            lane(rows - 1).bottom()
         };
         let body = Rect::from_min_max(area.min, pos2(area.right(), bottom));
         let painter = ui.painter().with_clip_rect(body.expand2(vec2(7., 2.)));
@@ -1415,7 +1784,7 @@ impl Studio {
                     .text(
                         pos2(r.left().max(area.left()) + 13., r.center().y),
                         Align2::LEFT_CENTER,
-                        time((b - a) as f64, fps),
+                        told(&p.edit, i, time((b - a) as f64, fps)),
                         FontId::proportional(15.),
                         WHITE,
                     );
@@ -1441,7 +1810,7 @@ impl Studio {
                     // A square root keeps quiet speech visible.
                     let fade = p.edit.faded(i, j, from + per);
                     let loud = (peak * fade * sound.level as f32 / 100.).min(1.).sqrt();
-                    let half = (loud * (LANE * 0.5 - 3.)).max(0.5);
+                    let half = (loud * (height * 0.5 - 3.)).max(0.5);
                     mesh.add_colored_rect(
                         Rect::from_x_y_ranges(
                             x..=(x + 1.3).min(shown.max),
@@ -1476,6 +1845,100 @@ impl Studio {
             );
         }
         text(ui, area.left() - 86., film.center().y, "Clip", 16., WHITE);
+        let pace = p.edit.pace(p.clip.fps);
+        let mut long = vec![];
+        if let Some(song) = song {
+            let row = lane(tracks);
+            text(ui, area.left() - 86., row.center().y, "Song", 16., WHITE);
+            let all = pace.length();
+            let seconds = self
+                .tune
+                .as_ref()
+                .map_or(all, |t| f64::from(t.seconds() - song.from).max(0.1));
+            let first = f64::from(song.at).min(all);
+            let last = (first + seconds).min(all);
+            let r = Rect::from_x_y_ranges(
+                x_of(pace.frame(first)) + 1.0..=x_of(pace.frame(last)) - 1.,
+                row.y_range(),
+            );
+            let lit = self.pick == Pick::Song && self.page == Page::Layers;
+            bar(&painter, r, lit);
+            if let Some(tune) = &self.tune {
+                let shown = r.x_range().intersection(area.x_range());
+                let second = |x: f32| {
+                    let frame = start + f64::from(x - area.left()) / width * length;
+                    pace.seconds(frame) - first + f64::from(song.from)
+                };
+                let mut mesh = Mesh::default();
+                let mut x = r.left() + ((shown.min - r.left()) / 2.).floor().max(0.) * 2.;
+                let mut from = second(x);
+                while x < shown.max {
+                    let to = second(x + 2.);
+                    let bucket = |t: f64| (t * PEAKS as f64) as usize;
+                    let (lo, hi) = (bucket(from), bucket(to) + 1);
+                    let data = &tune.peaks;
+                    let peak = data
+                        .get(lo.min(data.len())..hi.clamp(lo.min(data.len()), data.len()))
+                        .and_then(|w| w.iter().max())
+                        .map_or(0., |&v| f32::from(v) / 255.);
+                    let half = (peak * song.level as f32 / 100.).min(1.) * (height * 0.5 - 3.);
+                    mesh.add_colored_rect(
+                        Rect::from_x_y_ranges(
+                            x..=(x + 1.3).min(shown.max),
+                            r.center().y - half.max(0.5)..=r.center().y + half.max(0.5),
+                        ),
+                        Color32::from_white_alpha(120),
+                    );
+                    x += 2.;
+                    from = to;
+                }
+                painter.add(mesh);
+                // Beats show once they are far enough apart to read.
+                let gap = tune.pace.map_or(0., |p| 60. / f64::from(p) * fps);
+                if gap / length * width > 9. {
+                    for beat in &tune.beats {
+                        let at = f64::from(*beat - song.from) + first;
+                        let x = x_of(pace.frame(at));
+                        if at >= first && shown.contains(x) {
+                            let ink = Color32::from_white_alpha(150);
+                            painter.vline(x, r.bottom() - 6.0..=r.bottom() - 1., (1.2_f32, ink));
+                        }
+                    }
+                }
+            } else {
+                let state = if self.tuning.is_some() {
+                    "Reading the song…"
+                } else {
+                    "No song"
+                };
+                let at = pos2(r.left().max(area.left()) + 12., r.center().y);
+                let font = FontId::proportional(13.);
+                painter.text(at, Align2::LEFT_CENTER, state, font, MUTED);
+            }
+            long.push((Pick::Song, r));
+        }
+        if stack > 0 {
+            let row = lane(rows - stack);
+            text(ui, area.left() - 86., row.center().y, "Layers", 16., WHITE);
+        }
+        for bar_ in &bars {
+            let row = lane(rows - stack + bar_.row);
+            let [a, b] = bar_.at.map(|f| x_of(f as f64));
+            let r = Rect::from_x_y_ranges(a + 1.0..=(b - 1.).max(a + 4.), row.y_range());
+            let pick = Pick::Layer(bar_.layer);
+            bar(&painter, r, self.pick == pick && self.page == Page::Layers);
+            let layer = &p.edit.look.layers[bar_.layer];
+            painter
+                .with_clip_rect(r.shrink2(vec2(6., 0.)).intersect(painter.clip_rect()))
+                .text(
+                    pos2(r.left().max(area.left()) + 10., r.center().y),
+                    Align2::LEFT_CENTER,
+                    layer.name(),
+                    FontId::proportional(13_f32.min(height - 3.)),
+                    WHITE,
+                );
+            long.push((pick, r));
+        }
 
         // Suggested moments and markers sit between the ruler and the film.
         let row = area.top() + 17.;
@@ -1625,6 +2088,42 @@ impl Studio {
                 }
             }
         }
+        // Bars of the song and the layers, with their ends on top.
+        let mut slid = None;
+        for (i, (pick, r)) in long.iter().enumerate() {
+            let r = r.intersect(area.expand2(vec2(3., 0.)));
+            if !r.is_positive() {
+                continue;
+            }
+            let edges = if *pick == Pick::Song { 1 } else { 3 };
+            for part in 0..edges {
+                let reach = 8_f32.min(r.width() * 0.25);
+                let zone = match part {
+                    0 => r,
+                    1 => r.with_max_x(r.left() + reach),
+                    _ => r.with_min_x(r.right() - reach),
+                };
+                let cursor = if part == 0 {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::ResizeHorizontal
+                };
+                let hit = ui
+                    .interact(
+                        zone,
+                        ui.id().with(("bar", i, part)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(cursor);
+                if part > 0 && (hit.hovered() || hit.dragged()) {
+                    let grip = Rect::from_center_size(zone.center(), vec2(3., r.height() * 0.5));
+                    painter.rect_filled(grip, 2, WHITE);
+                }
+                if hit.is_pointer_button_down_on() && !blocked {
+                    slid = Some((*pick, part));
+                }
+            }
+        }
         let x = x_of(head);
         painter.vline(x, area.top() + 16.0..=bottom, Stroke::new(1.6_f32, WHITE));
         painter.add(Shape::convex_polygon(
@@ -1684,7 +2183,59 @@ impl Studio {
                 }
             });
             ui.ctx().request_repaint();
-        } else if self.pull.take().is_some() {
+        } else if let (Some((pick, part)), Some(x)) = (slid, pointer) {
+            let p = self.project.as_ref().unwrap();
+            let look = &p.edit.look;
+            let from = match pick {
+                Pick::Layer(i) => [look.layers[i].from, look.layers[i].to.min(frames)],
+                _ => [look.song.as_ref().map_or(0, |s| (s.at * 1000.) as i64), 0],
+            };
+            self.pick = pick;
+            self.page = Page::Layers;
+            let shift = self.shift.get_or_insert(Shift {
+                pick,
+                part,
+                x,
+                from,
+            });
+            let by = f64::from(x - shift.x) * per;
+            if shift.pick == pick && (by.abs() > 2. * per || self.before.is_some()) {
+                let ([a, b], part) = (shift.from, shift.part);
+                if let Pick::Layer(i) = pick {
+                    let least = (fps * 0.1) as i64;
+                    // Move in what is seen, then return to source frames.
+                    let to = |frame: i64| {
+                        let at = p.edit.place(frame as f64) + by;
+                        p.edit.source(at.round() as i64).1
+                    };
+                    let (a, b) = match part {
+                        0 => {
+                            let by = (to(a) - a).max(-a).min(frames - b);
+                            (a + by, b + by)
+                        }
+                        1 => (to(a).min(b - least).max(0), b),
+                        _ => (a, (to(b - 1) + 1).max(a + least).min(frames)),
+                    };
+                    self.touch(|e| {
+                        let layer = &mut e.look.layers[i];
+                        (layer.from, layer.to) = (a, b.max(a + 1));
+                    });
+                } else {
+                    let at = pace.frame(a as f64 / 1000.) + by;
+                    let last = pace.length() - 0.5;
+                    let mut at = pace.seconds(at.max(0.)).clamp(0., last.max(0.));
+                    if at < 0.08 {
+                        at = 0.;
+                    }
+                    self.touch(|e| {
+                        if let Some(song) = &mut e.look.song {
+                            song.at = at as f32;
+                        }
+                    });
+                }
+            }
+            ui.ctx().request_repaint();
+        } else if self.shift.take().is_some() || self.pull.take().is_some() {
             self.finish();
         } else if self.grip.take().is_some() {
             if self.view.1 >= total {
@@ -1794,7 +2345,7 @@ impl Studio {
     fn share_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
         let p = self.project.as_ref().unwrap();
         let (share, look) = (p.edit.share, p.edit.look.clone());
-        let seconds = p.edit.len() as f64 / f64::from(p.clip.fps) * 100. / f64::from(look.speed);
+        let seconds = p.edit.pace(p.clip.fps).length();
         let now = if !share {
             0
         } else {
@@ -1912,20 +2463,33 @@ impl Studio {
             .show_value(false);
         let bar = rect(r.left() + 80., y - 14., track, 28.);
         let moved = ui.put(bar, slider);
-        right(ui, r.right() - 2., y, at.round(), 15., WHITE);
+        let shown = if step < 1. {
+            format!("{at:.1}")
+        } else {
+            format!("{at:.0}")
+        };
+        right(ui, r.right() - 2., y, shown, 15., WHITE);
         if moved.double_clicked() {
             return Some(usual);
         }
         moved.changed().then_some(value)
     }
     /// Movement, size and words in a finished video.
-    fn picture_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
+    fn picture_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
         let look = self.project.as_ref().unwrap().edit.look.clone();
         type Change = Box<dyn FnOnce(&mut edit::Look)>;
         let mut edited: Option<Change> = None;
-        text(ui, x, 231., "Motion blur", 15., MUTED);
+        let halves = [("Whole video", false), ("This piece", true)];
+        if let Some(single) = Self::choices(ui, (x, 214., w), Some(self.single), &halves) {
+            self.single = single;
+        }
+        if self.single {
+            self.shot_page(ui, x, w);
+            return;
+        }
+        text(ui, x, 271., "Motion blur", 15., MUTED);
         let blurs = [("Off", 0), ("Light", 25), ("Natural", 50), ("Full", 100)];
-        if let Some(blur) = Self::choices(ui, (x + 92., 214., w - 92.), Some(look.blur), &blurs) {
+        if let Some(blur) = Self::choices(ui, (x + 92., 254., w - 92.), Some(look.blur), &blurs) {
             self.change(|e| {
                 e.share = true;
                 e.look.blur = blur;
@@ -1935,9 +2499,9 @@ impl Studio {
         let cell = |i: usize| {
             rect(
                 x + (i % 2) as f32 * (half + 14.),
-                254. + (i / 2) as f32 * 34.,
+                292. + (i / 2) as f32 * 30.,
                 half,
-                32.,
+                28.,
             )
         };
         let zoom = look.zoom as f32;
@@ -1964,30 +2528,326 @@ impl Studio {
                 e.look.rtx = !e.look.rtx;
             });
         }
-        let field = rect(x, 330., w, 36.);
+        if button(ui, cell(4), "Fade out at the end", look.ending) {
+            self.change(|e| {
+                e.share = true;
+                e.look.ending = !e.look.ending;
+            });
+        }
+    }
+    /// Speed, zoom and start of the piece under the playhead.
+    fn shot_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
+        let piece = self.piece();
+        let shot = *self.project.as_ref().unwrap().edit.shot(piece);
+        let speeds = [
+            ("10%", 10),
+            ("25%", 25),
+            ("50%", 50),
+            ("100%", 100),
+            ("200%", 200),
+            ("400%", 400),
+        ];
+        if let Some(speed) = Self::choices(ui, (x, 254., w), Some(shot.speed), &speeds) {
+            self.change(|e| {
+                e.share = true;
+                e.shot_mut(piece).speed = speed;
+            });
+        }
+        let half = (w - 14.) * 0.5;
+        let cell = |i: usize| rect(x + i as f32 * (half + 14.), 294., half, 32.);
+        let speed = shot.speed as f32;
+        if let Some(v) = Self::slide(ui, cell(0), "Speed %", speed, 10.0..=400., (5., 100.)) {
+            self.touch(|e| {
+                e.share = true;
+                e.shot_mut(piece).speed = v as u32;
+            });
+        }
+        let zoom = shot.zoom as f32;
+        if let Some(v) = Self::slide(ui, cell(1), "Zoom %", zoom, 100.0..=400., (5., 100.)) {
+            self.touch(|e| {
+                e.share = true;
+                e.shot_mut(piece).zoom = v as u32;
+            });
+        }
+        text(ui, x, 351., "Starts with", 15., MUTED);
+        let ways = [
+            ("Cut", Enter::Cut),
+            ("Black", Enter::Black),
+            ("Flash", Enter::White),
+        ];
+        if let Some(enter) = Self::choices(ui, (x + 92., 334., w - 92.), Some(shot.enter), &ways) {
+            self.change(|e| {
+                e.share = true;
+                e.shot_mut(piece).enter = enter;
+            });
+        }
+    }
+    /// Remove the chosen song or layer.
+    fn discard(&mut self) -> bool {
+        let pick = std::mem::take(&mut self.pick);
+        let p = self.project.as_ref().unwrap();
+        match pick {
+            Pick::Song if p.edit.look.song.is_some() => self.change(|e| e.look.song = None),
+            Pick::Layer(i) if i < p.edit.look.layers.len() => {
+                self.faces.clear();
+                self.change(|e| {
+                    e.look.layers.remove(i);
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+    /// Put a new layer at the playhead for a few seconds.
+    fn add_layer(&mut self, layer: Layer) {
+        let p = self.project.as_ref().unwrap();
+        if p.edit.look.layers.len() >= layers::MOST {
+            self.note = "There is no room for more layers".into();
+            return;
+        }
+        let from = p.edit.source(self.position() as i64).1;
+        let to = (from + i64::from(p.clip.fps) * 3).min(p.clip.frames);
+        self.pick = Pick::Layer(p.edit.look.layers.len());
+        self.change(|e| {
+            e.share = true;
+            e.look.layers.push(Layer {
+                from: from.min(to - 1),
+                to,
+                motion: 1,
+                ..layer
+            });
+        });
+    }
+    /// Choose a song, or another one for the same place.
+    fn add_song(&mut self) {
+        let Ok(Some(file)) = player::pick(self.owner, 5) else {
+            return;
+        };
+        self.deaf = None;
+        self.pick = Pick::Song;
+        self.change(|e| {
+            e.share = true;
+            let song = match e.look.song.take() {
+                Some(old) => edit::Song {
+                    file,
+                    from: 0.,
+                    ..old
+                },
+                None => edit::Song::new(file),
+            };
+            e.look.song = Some(song);
+        });
+    }
+    fn add_picture(&mut self, instead: Option<usize>) {
+        let Ok(Some(file)) = player::pick(self.owner, 6) else {
+            return;
+        };
+        if let Some(i) = instead {
+            self.change(|e| e.look.layers[i].file = Some(file));
+        } else {
+            self.add_layer(Layer {
+                file: Some(file),
+                size: 30.,
+                y: 50.,
+                ..Layer::default()
+            });
+        }
+    }
+    /// Words, pictures and a song over a finished video.
+    fn layers_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
+        let look = self.project.as_ref().unwrap().edit.look.clone();
+        let third = |i: usize, y: f32| rect(x + i as f32 * (w + 6.) / 3., y, (w - 12.) / 3., 34.);
+        if button(ui, third(0, 214.), "Add text", false) {
+            self.add_layer(Layer {
+                text: "Your text".into(),
+                size: 8.,
+                y: 70.,
+                ..Layer::default()
+            });
+            return;
+        }
+        if button(ui, third(1, 214.), "Add picture", false) {
+            self.add_picture(None);
+            return;
+        }
+        let sung = look.song.is_some();
+        if button(
+            ui,
+            third(2, 214.),
+            if sung { "Song" } else { "Add song" },
+            false,
+        ) {
+            if sung {
+                self.pick = Pick::Song;
+            } else {
+                self.add_song();
+            }
+            return;
+        }
+        let half = (w - 14.) * 0.5;
+        let cell = |i: usize, y: f32| rect(x + i as f32 * (half + 14.), y, half, 30.);
+        match self.pick {
+            Pick::Song if sung => {
+                let song = look.song.unwrap();
+                let name = song.file.file_stem().unwrap_or_default().to_string_lossy();
+                let room = (w / 9.) as usize;
+                text(ui, x, 264., recorder::short(&name, room), 15., WHITE);
+                if let Some(pace) = self.tune.as_ref().and_then(|t| t.pace) {
+                    right(ui, x + w, 264., format!("{pace:.0} BPM"), 14., MUTED);
+                }
+                let most = (self.tune.as_ref()).map_or(60., |t| (t.seconds() - 1.).max(1.));
+                type Change = fn(&mut edit::Song, f32);
+                type Row = (&'static str, f32, f32, (f64, f32), Change);
+                let sliders: [Row; 4] = [
+                    ("Song %", song.level as f32, 200., (5., 80.), |s, v| {
+                        s.level = v as u32
+                    }),
+                    ("Clip %", song.clip as f32, 200., (5., 60.), |s, v| {
+                        s.clip = v as u32
+                    }),
+                    ("Start at", song.from, most, (0.1, 0.), |s, v| s.from = v),
+                    ("Fade out", song.fade, 10., (0.1, 1.), |s, v| s.fade = v),
+                ];
+                for (i, (name, now, most, step, set)) in sliders.into_iter().enumerate() {
+                    let r = cell(i % 2, 278. + (i / 2) as f32 * 30.);
+                    let now = now.min(most);
+                    if let Some(v) = Self::slide(ui, r, name, now, 0.0..=most, step) {
+                        self.touch(|e| {
+                            if let Some(song) = &mut e.look.song {
+                                set(song, v);
+                            }
+                        });
+                    }
+                }
+                let ready = self.tune.as_ref().is_some_and(|t| t.pace.is_some());
+                let cut = ui
+                    .add_enabled_ui(ready, |ui| {
+                        button(ui, third(0, 340.), "Cut on beats", false)
+                    })
+                    .inner;
+                if cut {
+                    self.cut_on_beats();
+                }
+                if button(ui, third(1, 340.), "Other song", false) {
+                    self.add_song();
+                }
+                if button(ui, third(2, 340.), "Remove", false) {
+                    self.discard();
+                }
+            }
+            Pick::Layer(i) if i < look.layers.len() => {
+                let layer = look.layers[i].clone();
+                let quarter =
+                    |k: usize, y: f32| rect(x + k as f32 * (w + 6.) / 4., y, (w - 18.) / 4., 34.);
+                if layer.file.is_some() {
+                    let name = recorder::short(&layer.name(), (w / 9.) as usize);
+                    text(ui, x, 270., name, 16., WHITE);
+                } else {
+                    self.words(ui, rect(x, 252., w, 36.), i, &layer, blocked);
+                }
+                let set = |s: &mut Self, change: &dyn Fn(&mut Layer)| {
+                    s.touch(|e| change(&mut e.look.layers[i]));
+                };
+                let range = if layer.file.is_some() {
+                    5.0..=100.
+                } else {
+                    2.0..=30.
+                };
+                let usual = if layer.file.is_some() { 30. } else { 8. };
+                let y = 293.;
+                if let Some(v) =
+                    Self::slide(ui, cell(0, y), "Size %", layer.size, range, (0.5, usual))
+                {
+                    set(self, &|l| l.size = v);
+                }
+                if layer.file.is_some() {
+                    let now = layer.opacity as f32;
+                    if let Some(v) =
+                        Self::slide(ui, cell(1, y), "Opacity", now, 0.0..=100., (5., 100.))
+                    {
+                        set(self, &|l| l.opacity = v as u32);
+                    }
+                    if button(ui, quarter(0, 330.), "Replace", false) {
+                        self.add_picture(Some(i));
+                    }
+                } else {
+                    let step = half / layers::COLORS.len() as f32;
+                    for (k, [r, g, b]) in layers::COLORS.into_iter().enumerate() {
+                        let middle = pos2(cell(1, y).left() + (k as f32 + 0.5) * step, y + 15.);
+                        let spot = Rect::from_center_size(middle, Vec2::splat(step));
+                        let hit = interaction(ui, spot, &format!("Colour {}", k + 1));
+                        let size = if hit.hovered() { 9. } else { 8. };
+                        let ring = if layer.color == k { 255 } else { 60 };
+                        let edge = Stroke::new(1.6_f32, Color32::from_white_alpha(ring));
+                        ui.painter()
+                            .circle(middle, size, Color32::from_rgb(r, g, b), edge);
+                        if hit.clicked() {
+                            set(self, &|l| l.color = k);
+                        }
+                    }
+                    if button(ui, quarter(0, 330.), layers::FONTS[layer.font].0, false) {
+                        set(self, &|l| l.font = (l.font + 1) % layers::FONTS.len());
+                    }
+                    if button(ui, quarter(1, 330.), layers::STYLES[layer.style], false) {
+                        set(self, &|l| l.style = (l.style + 1) % layers::STYLES.len());
+                    }
+                }
+                if button(ui, quarter(2, 330.), layers::MOTIONS[layer.motion], false) {
+                    set(self, &|l| l.motion = (l.motion + 1) % layers::MOTIONS.len());
+                }
+                if button(ui, quarter(3, 330.), "Remove", false) {
+                    self.discard();
+                }
+            }
+            _ => {
+                for (i, line) in [
+                    "Put words, pictures or a song over the video.",
+                    "Drag them on the picture and on the timeline.",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    text(ui, x, 276. + i as f32 * 22., line, 15., MUTED);
+                }
+            }
+        }
+    }
+    fn words(&mut self, ui: &mut Ui, field: Rect, i: usize, layer: &Layer, blocked: bool) {
         surface(ui, field, 18, Surface::Well);
-        let mut caption = look.caption.clone();
+        let mut words = layer.text.clone();
         let entry = ui.add_enabled_ui(!blocked, |ui| {
             ui.put(
                 field,
-                TextEdit::singleline(&mut caption)
-                    .id_salt("studio-caption")
+                TextEdit::singleline(&mut words)
+                    .id_salt(("studio-words", i))
                     .frame(false)
-                    .char_limit(120)
+                    .char_limit(200)
                     .margin(Margin::symmetric(16, 8))
-                    .hint_text(RichText::new("Caption").color(MUTED))
+                    .hint_text(RichText::new("Words").color(MUTED))
                     .font(FontId::proportional(16.)),
             )
         });
         if entry.inner.changed() {
-            self.touch(|e| {
-                e.share = true;
-                e.look.caption = caption;
-            });
+            self.touch(|e| e.look.layers[i].text = words);
         }
         if entry.inner.lost_focus() {
             self.finish();
         }
+    }
+    /// Move the end of every piece to the nearest beat of the song.
+    fn cut_on_beats(&mut self) {
+        let (Some(p), Some(tune)) = (&self.project, &self.tune) else {
+            return;
+        };
+        let Some(song) = &p.edit.look.song else {
+            return;
+        };
+        let beats: Vec<f64> = (tune.beats.iter())
+            .map(|b| f64::from(b - song.from + song.at))
+            .filter(|b| *b > 0.)
+            .collect();
+        let (fps, frames) = (p.clip.fps, p.clip.frames);
+        self.change(|e| e.follow_beats(&beats, fps, frames));
     }
     fn regrade(&mut self, action: impl FnOnce(&mut grade::Grade)) {
         self.touch(|e| {
@@ -2133,8 +2993,9 @@ impl Studio {
         match page {
             Page::Edit => self.edit_page(ui, x, w, rest.0),
             Page::Share => self.share_page(ui, x, w),
-            Page::Picture => self.picture_page(ui, x, w, rest.1),
+            Page::Picture => self.picture_page(ui, x, w),
             Page::Color => self.color_page(ui, x, w, tall),
+            Page::Layers => self.layers_page(ui, x, w, rest.1),
         }
     }
     fn tools(&mut self, ui: &mut Ui, area: Rect, folder: &Path, blocked: bool) -> bool {
@@ -2150,7 +3011,7 @@ impl Studio {
         let pieces = p.edit.spans.len();
         let summary = format!(
             "{} of {}   ·   {} piece{}   ·   Original kept",
-            time(p.edit.len() as f64, fps),
+            time(p.edit.pace(p.clip.fps).length() * fps, fps),
             time(p.clip.frames as f64, fps),
             pieces,
             if pieces == 1 { "" } else { "s" }
@@ -2207,7 +3068,11 @@ impl Studio {
                     "AV1 is sharper in small files. Old devices can't play it.".into()
                 }
                 Page::Share if share => "Drag the picture to choose what stays in view.".into(),
-                Page::Picture => "Blur, speed and sharpening show in the exported file.".into(),
+                Page::Picture if self.single => {
+                    "These belong to the piece under the playhead.".into()
+                }
+                Page::Picture => "Blur and sharpening show in the exported file.".into(),
+                Page::Layers => "Hold Alt to place a layer without snapping.".into(),
                 Page::Color => "Drag a wheel towards a colour. Double-click resets.".into(),
                 _ => String::new(),
             }
@@ -2241,7 +3106,7 @@ impl Studio {
             );
         }
         for (i, Sound { name, muted, level }) in sounds.iter().enumerate() {
-            let y = 230. + i as f32 * 36.;
+            let y = 230. + i as f32 * (102. / sounds.len() as f32).min(36.);
             text(ui, x, y, name, 17., if *muted { MUTED } else { WHITE });
             let mut value = *level as f32;
             ui.spacing_mut().slider_width = w - 207.;

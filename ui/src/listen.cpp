@@ -16,6 +16,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -26,10 +27,27 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr int RATE=48000, MOST=4;
 
-struct Piece { int64_t from, to, rise[MOST], fall[MOST]; };  // Source samples.
+// Source samples, then the finished sample it starts on and its speed.
+struct Piece { int64_t from, to, rise[MOST], fall[MOST]; double out, rate; };
+// A song in finished samples. `from` is where it starts inside its file.
+struct Song { int64_t at, from, end, rise, fall; float level, clip; };
 struct Plan {
     float gain[MOST]{};
     std::vector<Piece> pieces;
+    std::wstring tape;  // Raw 16-bit stereo. Empty without a song.
+    Song song{};
+    const Piece* piece(double source) const {
+        for (const auto& p:pieces) if (source<double(p.to)) return &p;
+        return pieces.empty() ? nullptr : &pieces.back();
+    }
+    double rate(double source) const { const auto* p=piece(source); return p ? p->rate : 1; }
+    double finished(double source) const {
+        const auto* p=piece(source);
+        return p ? p->out+std::max(0.,source-double(p->from))/p->rate : source;
+    }
+    bool paced() const {
+        return std::any_of(pieces.begin(),pieces.end(),[](const Piece& p) { return std::abs(p.rate-1)>1e-3; });
+    }
 };
 
 struct Media {
@@ -144,7 +162,7 @@ public:
                 FAILED(reader->SetCurrentMediaType(t.stream,nullptr,type.Get())) || !describe(t)) return false;
             tracks.push_back(std::move(t));
         }
-        return !tracks.empty();
+        return tracks.size()==wanted.size();
     }
     // Decode ahead, so a start or jump does not hold up the audio stream.
     void prepare(int64_t from, int count) {
@@ -189,6 +207,134 @@ public:
         }
     }
     void settle(const Plan& plan) { std::copy(plan.gain,plan.gain+MOST,level); }
+};
+
+// Plays the blend at each piece's speed without changing its pitch. Short
+// overlapping grains continue where they match the last one best.
+class Stretch {
+    static constexpr int HOP=960, REACH=480;
+    Blend& blend;
+    std::vector<float> in, ready, tail;  // Stereo.
+    float window[HOP]{};
+    int64_t base{}, follow{};
+    double at{};
+    bool paced{}, fresh=true;
+
+    const float* sample(int64_t i) const { return &in[size_t(i-base)*2]; }
+    void pull(const Plan& plan, int64_t until) {
+        const int64_t have=base+int64_t(in.size()/2);
+        if (until<=have) return;
+        in.resize(size_t(until-base)*2);
+        blend.mix(plan,have,int(until-have),&in[size_t(have-base)*2]);
+    }
+    int64_t best(int64_t want) const {
+        int64_t found=want;
+        double most=-1e30;
+        for (int64_t p=std::max(base,want-REACH);p<=want+REACH;p+=4) {
+            double match=0, power=1e-6;
+            for (int i=0;i<HOP;i+=6) {
+                const float *a=sample(p+i), *b=sample(follow+i);
+                const double x=a[0]+a[1], y=b[0]+b[1];
+                match+=x*y;
+                power+=x*x;
+            }
+            match/=std::sqrt(power);
+            if (match>most) { most=match; found=p; }
+        }
+        return found;
+    }
+    void grain(const Plan& plan) {
+        const double rate=plan.rate(at);
+        const int64_t want=std::llround(at);
+        pull(plan,std::max(follow+HOP,want+REACH+2*HOP));
+        const int64_t from=fresh ? want : std::abs(rate-1)<1e-3 && std::abs(follow-want)<=REACH ? follow : best(want);
+        const size_t old=ready.size();
+        ready.resize(old+HOP*2);
+        for (int i=0;i<HOP;++i) for (int c=0;c<2;++c) {
+            const float now=sample(from+i)[c], later=sample(from+HOP+i)[c];
+            ready[old+size_t(i)*2+c]=fresh ? now : tail[size_t(i)*2+c]+now*window[i];
+            tail[size_t(i)*2+c]=later*(1-window[i]);
+        }
+        fresh=false;
+        follow=from+HOP;
+        at+=HOP*rate;
+        const int64_t keep=std::max(base,std::min(follow,std::llround(at)-REACH));
+        in.erase(in.begin(),in.begin()+ptrdiff_t(std::min<int64_t>(keep-base,int64_t(in.size()/2))*2));
+        base=keep;
+    }
+public:
+    explicit Stretch(Blend& b) : blend(b), tail(HOP*2) {
+        for (int i=0;i<HOP;++i) window[i]=.5f-.5f*std::cos(3.14159265f*(i+.5f)/HOP);
+    }
+    void start(const Plan& plan, double source) {
+        at=std::max(0.,source);
+        paced=plan.paced();
+        fresh=true;
+        in.clear();
+        ready.clear();
+        base=follow=std::llround(at);
+    }
+    bool suits(const Plan& plan) const { return paced==plan.paced(); }
+    // The source sample that comes next.
+    double next(const Plan& plan) const { return at-double(ready.size()/2)*plan.rate(at); }
+    void mix(const Plan& plan, int count, float* out) {
+        if (!paced) {
+            blend.mix(plan,std::llround(at),count,out);
+            at+=count;
+            return;
+        }
+        while (ready.size()<size_t(count)*2) grain(plan);
+        std::copy_n(ready.begin(),size_t(count)*2,out);
+        ready.erase(ready.begin(),ready.begin()+ptrdiff_t(count)*2);
+    }
+};
+
+// A song as raw samples in a file, read as it plays.
+class Tape {
+    std::wstring path;
+    FILE* file{};
+    int64_t at=-1;
+    std::vector<int16_t> block;
+    float limit=1;
+    void close() { if (file) fclose(file); file=nullptr; at=-1; }
+public:
+    ~Tape() { close(); }
+    void mix(const Plan& plan, int64_t from, int count, float* out) {
+        if (path!=plan.tape) {
+            close();
+            path=plan.tape;
+            if (!path.empty() && _wfopen_s(&file,path.c_str(),L"rb")) file=nullptr;
+        }
+        if (!file) return;
+        const Song& s=plan.song;
+        const int64_t start=std::max(from,s.at), end=std::min(from+count,s.end);
+        size_t got=0;
+        if (start<end) {
+            const int64_t place=s.from+start-s.at;
+            block.resize(size_t(end-start)*2);
+            if (place!=at && _fseeki64(file,place*4,SEEK_SET)) { close(); return; }
+            got=fread(block.data(),4,size_t(end-start),file);
+            at=place+int64_t(got);
+        }
+        const float recover=1-std::exp(-1.f/(RATE*.05f));
+        for (int i=0;i<count;++i) {
+            float* o=out+size_t(i)*2;
+            o[0]*=s.clip;
+            o[1]*=s.clip;
+            const int64_t now=from+i, k=now-start;
+            if (k>=0 && k<int64_t(got)) {
+                float gain=s.level/32768;
+                if (now-s.at<s.rise) gain*=float(now-s.at)/s.rise;
+                if (s.end-now<s.fall) gain*=float(s.end-now)/s.fall;
+                o[0]+=block[size_t(k)*2]*gain;
+                o[1]+=block[size_t(k)*2+1]*gain;
+            }
+            const float peak=std::max(std::abs(o[0]),std::abs(o[1]));
+            limit=std::min(peak>.95f ? .95f/peak : 1.f,limit+(1-limit)*recover);
+            o[0]*=limit;
+            o[1]*=limit;
+        }
+    }
 };
 
 double now() {
@@ -250,7 +396,7 @@ class Listener {
     bool wanted(double ahead, double& sample) {
         const std::lock_guard lock(guard);
         const double age=now()-stamp;
-        sample=(position+age+ahead)*RATE;
+        sample=(position+(age+ahead)*plan.rate(position*RATE))*RATE;
         return rolling && age<1;  // Do not run on when the window hangs.
     }
 public:
@@ -261,6 +407,11 @@ public:
         const std::lock_guard lock(guard);
         std::copy(gain,gain+streams.size(),plan.gain);
         plan.pieces.assign(pieces,pieces+count);
+    }
+    void sing(const wchar_t* tape, const Song* song) {
+        const std::lock_guard lock(guard);
+        plan.tape=tape ? tape : L"";
+        if (song) plan.song=*song;
     }
     void follow(double at, bool on) {
         {
@@ -282,7 +433,15 @@ public:
         if (!blend.open(path.c_str(),streams)) return false;
         blend.settle(plan);
         // The same block size as playback, so jumps and joins are covered.
-        for (int i=0;i<count;i+=480) blend.mix(plan,from+i,std::min(480,count-i),out+size_t(i)*2);
+        Stretch sound(blend);
+        Tape tape;
+        sound.start(plan,double(from));
+        const auto begin=std::llround(plan.finished(double(from)));
+        for (int i=0;i<count;i+=480) {
+            const int part=std::min(480,count-i);
+            sound.mix(plan,part,out+size_t(i)*2);
+            tape.mix(plan,begin+i,part,out+size_t(i)*2);
+        }
         return true;
     }
     void run() {
@@ -294,8 +453,10 @@ public:
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
         Device device;
         Plan current;
+        Stretch sound(blend);
+        Tape tape;
         std::vector<float> block;
-        int64_t next{};
+        int64_t finished{};
         double drift{};
         float volume{};
         bool active{};
@@ -331,20 +492,22 @@ public:
                 blend.settle(current);
                 // Decoding took a moment, so ask again.
                 on=wanted(ahead,target);
-                next=std::llround(target);
+                sound.start(current,target);
+                finished=std::llround(current.finished(target));
                 drift=0;
                 active=on;
             } else if (on) {
-                const double off=target-double(next);
+                const double off=(target-sound.next(current))/std::max(1.,current.rate(target));
                 drift+=(off-drift)*std::min(1.,count/(RATE*.3));
                 error=drift/RATE;
                 // Both run on the audio clock. A larger gap means a jump.
-                if (std::abs(off)>RATE*.1 || std::abs(drift)>RATE*.03) on=false;
+                if (std::abs(off)>RATE*.1 || std::abs(drift)>RATE*.03 || !sound.suits(current)) on=false;
             }
             block.assign(size_t(count)*2,0.f);
             if (active) {
-                blend.mix(current,next,count,block.data());
-                next+=count;
+                sound.mix(current,count,block.data());
+                tape.mix(current,finished,count,block.data());
+                finished+=count;
                 for (int i=0;i<count;++i) {
                     volume=std::clamp(volume+(on ? 1.f : -1.f)/(RATE*.004f),0.f,1.f);
                     block[size_t(i)*2]*=volume;
@@ -368,7 +531,7 @@ public:
 
 extern "C" {
 void* vesper_listen_new(const wchar_t* path, const Source* streams, int count) {
-    if (count<1 || count>MOST) return nullptr;
+    if (count<0 || count>MOST) return nullptr;
     return new(std::nothrow) Listener(path,streams,count);
 }
 void vesper_listen_free(void* p) { delete static_cast<Listener*>(p); }
@@ -376,6 +539,9 @@ void vesper_listen_run(void* p) { static_cast<Listener*>(p)->run(); }
 void vesper_listen_stop(void* p) { static_cast<Listener*>(p)->stop(); }
 void vesper_listen_plan(void* p, const float* gains, const void* pieces, int count) {
     static_cast<Listener*>(p)->set(gains,static_cast<const Piece*>(pieces),count);
+}
+void vesper_listen_song(void* p, const wchar_t* tape, const void* song) {
+    static_cast<Listener*>(p)->sing(tape,static_cast<const Song*>(song));
 }
 void vesper_listen_follow(void* p, double position, int rolling) {
     static_cast<Listener*>(p)->follow(position,rolling!=0);
