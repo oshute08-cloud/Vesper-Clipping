@@ -37,6 +37,8 @@ pub struct Extras {
     pub lead: bool,
     /// Remember keys and buttons for the input overlay.
     pub inputs: bool,
+    /// The name of the webcam to record beside clips. Empty for none.
+    pub webcam: String,
 }
 impl Default for Extras {
     fn default() -> Self {
@@ -49,6 +51,7 @@ impl Default for Extras {
             fresh: false,
             lead: false,
             inputs: false,
+            webcam: String::new(),
         }
     }
 }
@@ -92,6 +95,7 @@ impl Extras {
             .env("VESPER_NO_OVERLAP", if self.fresh { "1" } else { "0" })
             .env("VESPER_LEAD", if self.lead { "1" } else { "0" })
             .env("VESPER_INPUTS", if self.inputs { "1" } else { "0" })
+            .env("VESPER_WEBCAM", &self.webcam)
             .env("VESPER_GAME", game(exe))
             .env("VESPER_NOTES", super::details::notes_file());
     }

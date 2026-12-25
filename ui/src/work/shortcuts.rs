@@ -174,6 +174,7 @@ pub struct Extras {
     pub muted: Arc<AtomicBool>,
     /// For the input overlay, when it was asked for.
     inputs: Option<pressed::Pressed>,
+    webcam: Option<webcam::Webcam>,
     wishes: Mutex<Wishes>,
     listener: AtomicU32,
     /// Counts sounds. Only the newest one that waits is played.
@@ -207,6 +208,11 @@ impl Extras {
             marks: Mutex::default(),
             muted: Arc::default(),
             inputs: (read("VESPER_INPUTS") == "1").then(Default::default),
+            webcam: (!read("VESPER_WEBCAM").is_empty()).then(|| {
+                let profile = read("VESPER_PROFILE");
+                let history = profile.split(',').nth(2).and_then(|v| v.parse().ok());
+                webcam::Webcam::new(read("VESPER_WEBCAM"), history.unwrap_or(60))
+            }),
             wishes: Mutex::default(),
             listener: AtomicU32::new(0),
             sounds: AtomicU64::new(0),
@@ -300,6 +306,13 @@ impl Extras {
         if let (Some(inputs), Some(notes)) = (&self.inputs, &self.notes) {
             inputs.watch(&self.over, game);
             pressed::tidy(notes);
+        }
+    }
+    /// Keep the webcam on until `close`, if one was chosen.
+    pub fn hold_webcam(&self) {
+        if let (Some(camera), Some(notes)) = (&self.webcam, &self.notes) {
+            camera.watch(&self.over);
+            webcam::tidy(notes);
         }
     }
     pub fn close(&self) {
@@ -445,8 +458,8 @@ impl Extras {
     pub fn covered(&self, last: i64) {
         self.covered.store(last, Ordering::Relaxed);
     }
-    /// Keep what was pressed during a saved clip.
-    pub fn keep_inputs(
+    /// Keep what was pressed during a saved clip, and its webcam.
+    pub fn keep_beside(
         &self,
         clip: &Path,
         first: i64,
@@ -455,11 +468,16 @@ impl Extras {
         clock: i64,
         fps: i64,
     ) {
-        if let (Some(inputs), Some(notes)) = (&self.inputs, &self.notes) {
-            let when = |slot: i64| {
-                origin + (i128::from(slot) * i128::from(clock) / i128::from(fps)) as i64
-            };
+        let Some(notes) = &self.notes else {
+            return;
+        };
+        let when =
+            |slot: i64| origin + (i128::from(slot) * i128::from(clock) / i128::from(fps)) as i64;
+        if let Some(inputs) = &self.inputs {
             inputs.save(notes, clip, when(first), when(last + 1));
+        }
+        if let Some(camera) = &self.webcam {
+            camera.save(notes, clip, when(first), when(last + 1));
         }
     }
     /// Remember the game and the bookmarks of a saved file.

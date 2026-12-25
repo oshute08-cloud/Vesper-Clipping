@@ -21,6 +21,11 @@ const ABOUT: [&str; 7] = [
 ];
 const STEP: f32 = 58.;
 
+/// The webcams of this PC, and the search for them.
+pub struct Webcams {
+    names: Vec<String>,
+    asked: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+}
 /// Lays out one setting under another: name, a short explanation, control.
 struct Rows<'a> {
     ui: &'a mut Ui,
@@ -274,6 +279,42 @@ impl App {
             extras.inputs,
         ) {
             extras.inputs = !extras.inputs;
+        }
+        // Looked for once, when this page is first seen.
+        let found = self.webcams.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = rows.ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(live::cameras());
+                ctx.request_repaint();
+            });
+            Webcams {
+                names: vec![],
+                asked: Some(rx),
+            }
+        });
+        if let Some(Ok(names)) = found.asked.as_ref().map(|rx| rx.try_recv()) {
+            (found.names, found.asked) = (names, None);
+        }
+        let mut names = found.names.clone();
+        // One that is not plugged in stays chosen.
+        if !extras.webcam.is_empty() && !names.contains(&extras.webcam) {
+            names.push(extras.webcam.clone());
+        }
+        let short: Vec<_> = names.iter().map(|n| recorder::short(n, 22)).collect();
+        let mut options = vec![(0, "Off")];
+        options.extend(short.iter().enumerate().map(|(i, n)| (i + 1, n.as_str())));
+        let now = names
+            .iter()
+            .position(|n| *n == extras.webcam)
+            .map_or(0, |i| i + 1);
+        let hint = if found.asked.is_none() && names.is_empty() {
+            "No webcam found."
+        } else {
+            "On only while capture runs. Kept beside each clip. Studio shows or hides it."
+        };
+        if let Some(i) = rows.choice("Webcam", hint, now, &options) {
+            extras.webcam = i.checked_sub(1).map_or(String::new(), |i| names[i].clone());
         }
         const LENGTHS: [(u32, &str); 4] = [
             (10, "10 seconds"),

@@ -81,6 +81,8 @@ mod tray;
 mod tune;
 #[cfg(test)]
 mod walkthrough_tests;
+#[cfg(windows)]
+mod webcam;
 mod widgets;
 #[cfg(windows)]
 mod work;
@@ -394,6 +396,9 @@ struct App {
     section: usize,
     #[serde(skip)]
     section_since: f64,
+    #[cfg(windows)]
+    #[serde(skip)]
+    webcams: Option<settings::Webcams>,
     /// Whether Vesper starts with Windows, and when that was read.
     #[serde(skip)]
     starts: Option<(bool, f64)>,
@@ -536,6 +541,8 @@ impl App {
             draft: None,
             settings: false,
             section: 0,
+            #[cfg(windows)]
+            webcams: None,
             section_since: 0.,
             starts: None,
             #[cfg(windows)]

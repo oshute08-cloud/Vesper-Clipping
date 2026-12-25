@@ -309,6 +309,7 @@ impl Session {
                 let game = || self.target.lock().unwrap().pid;
                 self.extras.hold_inputs(game);
             });
+            scope.spawn(|| self.extras.hold_webcam());
             scope.spawn(|| self.air.watch());
             let result = self.attempts(digits);
             self.extras.close();

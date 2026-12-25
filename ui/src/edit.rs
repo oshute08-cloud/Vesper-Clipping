@@ -1,7 +1,7 @@
 //! The decisions in one Studio edit. Frames count from zero. "Source" frames
 //! belong to the recording, "edit" frames to the shortened result.
 use super::layers::{self, Layer};
-use super::{grade, inputs};
+use super::{grade, inputs, webcam};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -337,6 +337,9 @@ pub struct Look {
     /// Keys and buttons over the video, when they were remembered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys: Option<inputs::Place>,
+    /// The webcam over the video, when there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cam: Option<webcam::Place>,
     /// Fade out at the end.
     pub ending: bool,
 }
@@ -365,6 +368,7 @@ impl Default for Look {
             songs: vec![],
             layers: vec![],
             keys: None,
+            cam: None,
             ending: false,
         }
     }
@@ -443,6 +447,7 @@ impl Look {
             && self.layers.len() <= layers::MOST
             && self.layers.iter().all(Layer::fits)
             && self.keys.as_ref().is_none_or(inputs::Place::fits)
+            && self.cam.as_ref().is_none_or(webcam::Place::fits)
     }
 }
 

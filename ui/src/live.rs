@@ -43,6 +43,14 @@ extern "C" fn add_device(out: *mut c_void, name: *const u16, id: *const u16) {
     }
 }
 
+/// The names of all webcams. Opens none of them. Slow, so not for the window's
+/// thread.
+pub fn cameras() -> Vec<String> {
+    let mut list = Vec::<Device>::new();
+    unsafe { vesper_cameras((&mut list as *mut Vec<Device>).cast(), add_device) };
+    list.into_iter().map(|d| d.name).collect()
+}
+
 struct Feed {
     handle: *mut c_void,
     pixels: Vec<u8>,

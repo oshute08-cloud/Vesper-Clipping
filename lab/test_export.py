@@ -503,6 +503,39 @@ class Export(unittest.TestCase):
         with self.assertRaises(Exception):
             export(self.order([[0, 60]]) | dict(look=dict(keys=keys)))
 
+    def test_the_webcam_follows_cuts_and_shapes(self):
+        # Red for the clip's first second, then green, then blue. One camera picture is 4 frames.
+        camera = self.folder/'camera.mp4'
+        run_bytes([FF, '-v', 'error', '-y', *sum((['-f', 'lavfi', '-i', f'color={c}:s=640x360:r=30:d={d}'] for c, d in
+                   (('red', 1.5), ('lime', 1), ('blue', 1))), []), '-filter_complex',
+                   '[0][1][2]concat=n=3,scale=out_color_matrix=bt709,format=yuv420p', '-colorspace', 'bt709', '-color_range', 'tv',
+                   '-c:v', 'h264_nvenc', '-bf', '0', '-g', '30', camera])
+        about = self.folder/'webcam of a clip.json'
+        # It began half a second before the clip, and stopped before its end.
+        about.write_text(json.dumps(dict(clip=str(self.source), wide=16/9, parts=[
+            {'file': str(camera), 'at': -.5, 'from': 0, 'to': 3}])))
+        place = dict(file=str(about), size=25, x=0, y=100, round=False, mirror=False, wide=16/9)
+        spans = [[60, 180], [300, 480]]
+        def colours(out, at, size):
+            raw = run_bytes([FF, '-v', 'error', '-i', out, '-vf', f'crop={size}:{size}:{at[0]}:{at[1]},scale=1:1:flags=area,format=rgb24',
+                             '-f', 'rawvideo', 'pipe:1'])
+            return [max(range(3), key=lambda c: raw[i+c]) if max(raw[i:i+3]) > 120 > sorted(raw[i:i+3])[1] else None
+                    for i in range(0, len(raw), 3)]
+        # A rectangle of 480 by 270 in the lower left corner of a wide video.
+        out, _ = self.look(spans, cam=place)
+        seen = colours(out, (200, 900), 40)
+        self.assertEqual(len(seen), 150)
+        want = [0]*30+[1]*30+[2]*30+[None]*60
+        wrong = [n for n in range(150) if n not in (29, 30, 31, 89, 90, 91) and seen[n] != want[n]]
+        self.assertFalse(wrong, [(n, seen[n], want[n]) for n in wrong[:6]])
+        out.unlink()
+        # A circle has empty corners, and stays inside a tall video.
+        out, _ = self.look(spans, shape='tall', cam=place | dict(round=True))
+        middle, corner = colours(out, (220, 1660), 40), colours(out, (4, 1444), 12)
+        self.assertEqual(middle[10], 0)
+        self.assertNotEqual(corner[10], 0)
+        out.unlink()
+
     def test_a_frame_stands_still(self):
         plain = self.without_tool()
         for vesper in (VESPER, plain):

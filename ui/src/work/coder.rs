@@ -24,7 +24,8 @@ fn translated<T: From<&'static str> + From<String> + AsRef<OsStr>>(args: Vec<T>)
         return args;
     }
     // Options that only NVIDIA's encoder has. Each has a value.
-    const OWN: [&str; 12] = [
+    const OWN: [&str; 13] = [
+        "-delay",
         "-preset",
         "-tune",
         "-multipass",
@@ -44,7 +45,7 @@ fn translated<T: From<&'static str> + From<String> + AsRef<OsStr>>(args: Vec<T>)
     };
     let quality = value("-cq").and_then(|v| v.parse::<f64>().ok());
     // The cards take pictures in one form only. Those already there have it.
-    let plain = !args.iter().any(|a| text(a) == "hwupload");
+    let plain = !args.iter().any(|a| text(a).ends_with("hwupload"));
     let steady = value("-rc").is_some_and(|v| v == "cbr");
     let mut out: Vec<T> = Vec::with_capacity(args.len());
     let (mut skip, mut found) = (false, false);

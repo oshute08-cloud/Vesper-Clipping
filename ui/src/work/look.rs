@@ -2,7 +2,9 @@
 //! the frame, colour, speed or file size. It always encodes the picture and
 //! carries one mixed sound track, which is what chat apps and phones play.
 use super::{media::*, *};
+use crate::webcam as film;
 use edit::{GLIDE, Look, Part};
+use inputs::Floating;
 use layers::{MOVE, RISE};
 
 /// Short side, and the video bitrate that still looks right at 60 fps.
@@ -297,6 +299,24 @@ pub fn over(
             cover(&mut made.graph, &mut at, color, start, before, after);
         }
     }
+    if let Some(place) = &look.cam {
+        let frame = (width as f32, height as f32);
+        let made_of = filmed(place, parts, (pace, fps), frame, rate, work)?;
+        for file in [made_of.video, made_of.mask] {
+            made.inputs.extend(["-i".into(), file.into()]);
+        }
+        made.graph.push(format!("[{next}:v:0]format=yuv420p[cam]"));
+        made.graph
+            .push(format!("[{}:v:0]format=gray[round]", next + 1));
+        made.graph.push("[cam][round]alphamerge[webcam]".into());
+        let [x, y] = made_of.at;
+        made.graph.push(format!(
+            "{at}[webcam]overlay=x={x}:y={y}:eof_action=repeat{}[filmed]",
+            made_of.when
+        ));
+        at = "[filmed]".into();
+        next += 2;
+    }
     if let Some(place) = &look.keys {
         let frame = (width as f32, height as f32);
         let ([x, y], made_of) = pressed(place, parts, (pace, fps), frame, rate, work)?;
@@ -390,6 +410,165 @@ pub fn over(
     made.graph.push(format!("{at}format=yuv420p[out]"));
     Ok(made)
 }
+/// The recorded frame on screen in every finished one.
+fn shown(parts: &[Part], pace: &edit::Pace, rate: i64) -> Vec<i64> {
+    let count = ((pace.length() * rate as f64).round_ties_even() as i64).max(1);
+    let last = parts.iter().map(|p| p.span[1] - p.span[0]).sum::<i64>() - 1;
+    let frame = |n: i64| {
+        // The one that is on screen, not one between two.
+        let at = pace.frame((n as f64 + 0.01) / rate as f64) as i64;
+        let mut left = at.clamp(0, last);
+        let found = parts.iter().find_map(|p| {
+            let long = p.span[1] - p.span[0];
+            let here = (left < long).then_some(p.span[0] + left);
+            left -= long;
+            here
+        });
+        found.unwrap_or(0)
+    };
+    (0..count).map(frame).collect()
+}
+/// Give pictures to a new video in the work folder, one after another.
+fn draw_video(
+    args: Args,
+    output: &Path,
+    mut pictures: impl FnMut(&mut std::process::ChildStdin) -> io::Result<()>,
+) -> Done {
+    let mut child = Command::new(ffmpeg())
+        .args(coder::suited(args))
+        .arg(output)
+        .creation_flags(QUIET)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut pipe = child.stdin.take().unwrap();
+    let result = pictures(&mut pipe);
+    drop(pipe);
+    if CANCELLED.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Fail::Cancelled);
+    }
+    require(
+        child.wait()?.success() && result.is_ok(),
+        "Could not draw an overlay",
+    )
+}
+struct Filmed {
+    video: PathBuf,
+    /// White where the camera shows.
+    mask: PathBuf,
+    at: [i64; 2],
+    /// An option for the overlay, when there is not always a picture.
+    when: String,
+}
+/// The webcam as a video of its own that follows the cuts and speeds.
+fn filmed(
+    place: &film::Place,
+    parts: &[Part],
+    (pace, fps): (&edit::Pace, i64),
+    (width, height): (f32, f32),
+    rate: i64,
+    work: &Path,
+) -> Done<Filmed> {
+    use std::io::Write;
+    const LOST: Fail = Fail::Bad("The webcam of this clip is missing");
+    let track = film::Track::open(&place.file).ok_or(LOST)?;
+    let [x, y, w, h] = place.lies(width, height);
+    let (w, h) = (even(w.into()).max(16) as u32, even(h.into()).max(16) as u32);
+    let [l, t, r, b] = place.view();
+    // As large as it gets, so nothing is enlarged twice.
+    let whole = even(f64::from(w) / f64::from((r - l).abs())).clamp(64, 1280) as u32;
+    let pictures = film::Film::load(&track, whole, 3).ok_or(LOST)?;
+    let frames = shown(parts, pace, rate);
+    let numbers: Vec<_> = (frames.iter())
+        .map(|f| track.picture(*f as f64 / fps as f64))
+        .collect();
+    let mut when = String::new();
+    if numbers.iter().any(Option::is_none) {
+        let mut runs = vec![];
+        let mut start = None;
+        for (n, there) in (numbers.iter().map(Option::is_some))
+            .chain([false])
+            .enumerate()
+        {
+            match (start, there) {
+                (None, true) => start = Some(n),
+                (Some(a), false) => {
+                    runs.push(format!("between(n,{a},{})", n - 1));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        let never = "0".to_string();
+        let all = if runs.is_empty() {
+            never
+        } else {
+            runs.join("+")
+        };
+        when = format!(":enable='{all}'");
+    }
+    let mask = work.join("webcam.png");
+    let corner = place.corner(w as f32, h as f32);
+    let white = image::GrayImage::from_fn(w, h, |px, py| {
+        let from = |v: u32, size: u32| {
+            ((v as f32 + 0.5 - size as f32 / 2.).abs() - size as f32 / 2. + corner).max(0.)
+        };
+        let far = from(px, w).hypot(from(py, h)) - corner;
+        image::Luma([((0.5 - far).clamp(0., 1.) * 255.) as u8])
+    });
+    white
+        .save(&mask)
+        .map_err(|_| Fail::Bad("Could not draw an overlay"))?;
+    let video = work.join("webcam.mp4");
+    let args = words(&format!(
+        "-v error -xerror -nostdin -n -f rawvideo -pix_fmt rgb24 -s {w}x{h} -r {rate} -i pipe:0 \
+         -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -c:v h264_nvenc -preset p5 \
+         -rc vbr -cq 14 -b:v 0 -maxrate 60M -bufsize 120M -bf 0 -g {rate} {COLOURS}"
+    ));
+    let (mut last, mut pixels) = (None, vec![0; (w * h * 3) as usize]);
+    draw_video(args, &video, |pipe| {
+        for number in &numbers {
+            if CANCELLED.load(Ordering::Relaxed) {
+                break;
+            }
+            if number.is_some() && *number != last {
+                if let Some(picture) = number.and_then(|n| pictures.picture(n)) {
+                    pixels = framed(&picture, [l, t, r, b], (w, h));
+                }
+                last = *number;
+            }
+            pipe.write_all(&pixels)?;
+        }
+        Ok(())
+    })?;
+    let at = [x, y].map(|v| v.round() as i64);
+    Ok(Filmed {
+        video,
+        mask,
+        at,
+        when,
+    })
+}
+/// The chosen part of a picture at this size, turned if its sides are.
+fn framed(picture: &image::RgbImage, [l, t, r, b]: [f32; 4], (w, h): (u32, u32)) -> Vec<u8> {
+    let (full_w, full_h) = (picture.width() as f32, picture.height() as f32);
+    let (left, right) = (l.min(r) * full_w, l.max(r) * full_w);
+    let (x, y) = (left.round() as u32, (t * full_h).round() as u32);
+    let (cw, ch) = (
+        ((right - left).round() as u32).max(1),
+        (((b - t) * full_h).round() as u32).max(1),
+    );
+    let part = image::imageops::crop_imm(picture, x, y, cw, ch).to_image();
+    let filter = image::imageops::FilterType::Triangle;
+    let mut out = image::imageops::resize(&part, w, h, filter);
+    if l > r {
+        image::imageops::flip_horizontal_in_place(&mut out);
+    }
+    out.into_raw()
+}
 /// The input overlay as a video of its own, with a clear background, and where
 /// it lies.
 fn pressed(
@@ -406,56 +585,26 @@ fn pressed(
     let [x, y, w, _] = place.lies(width, height);
     let mut board = inputs::Board::new(w.round() as usize).ok_or(Fail::Bad("No font"))?;
     let output = work.join("keys.mov");
-    let mut args = words(&format!(
+    let args = words(&format!(
         "-v error -xerror -nostdin -n -f rawvideo -pix_fmt rgba -s {}x{} -r {rate} -i pipe:0 \
          -c:v qtrle -f mov",
         board.width, board.height
     ));
-    args.push(output.clone().into());
-    let mut child = Command::new(ffmpeg())
-        .args(args)
-        .creation_flags(QUIET)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut pipe = child.stdin.take().unwrap();
-    let count = ((pace.length() * rate as f64).round_ties_even() as i64).max(1);
-    let last = parts.iter().map(|p| p.span[1] - p.span[0]).sum::<i64>() - 1;
-    let (mut shown, mut pixels) = (None, vec![]);
-    let mut result = Ok(());
-    for n in 0..count {
-        // The frame that is on screen, not one between two frames.
-        let at = pace.frame((n as f64 + 0.01) / rate as f64) as i64;
-        let mut left = at.clamp(0, last);
-        let source = (parts.iter())
-            .find_map(|p| {
-                let long = p.span[1] - p.span[0];
-                let here = (left < long).then_some(p.span[0] + left);
-                left -= long;
-                here
-            })
-            .unwrap_or(0);
-        let pose = track.pose(source as f64 / fps as f64);
-        if shown.as_ref() != Some(&pose) {
-            board.plain(&pose, place.opacity as f32 / 100., &mut pixels);
-            shown = Some(pose);
+    let (mut last, mut pixels) = (None, vec![]);
+    draw_video(args, &output, |pipe| {
+        for frame in shown(parts, pace, rate) {
+            if CANCELLED.load(Ordering::Relaxed) {
+                break;
+            }
+            let pose = track.pose(frame as f64 / fps as f64);
+            if last.as_ref() != Some(&pose) {
+                board.plain(&pose, place.opacity as f32 / 100., &mut pixels);
+                last = Some(pose);
+            }
+            pipe.write_all(&pixels)?;
         }
-        result = pipe.write_all(&pixels);
-        if result.is_err() || CANCELLED.load(Ordering::Relaxed) {
-            break;
-        }
-    }
-    drop(pipe);
-    if CANCELLED.load(Ordering::Relaxed) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(Fail::Cancelled);
-    }
-    require(
-        child.wait()?.success() && result.is_ok(),
-        "Could not draw the inputs",
-    )?;
+        Ok(())
+    })?;
     Ok(([x, y].map(|v| v.round() as i64), output))
 }
 /// A soft copy of the picture around one that keeps its full width.

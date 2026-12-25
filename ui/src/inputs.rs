@@ -184,6 +184,36 @@ impl Pose {
     }
 }
 
+/// Something with a place and a size on the video that can be dragged there.
+pub trait Floating {
+    /// The middle in percent of the frame, and the width in percent of the
+    /// frame's longer side.
+    fn spot(&mut self) -> [&mut f32; 3];
+    fn where_to(&self) -> [f32; 3];
+    /// Width divided by height.
+    fn ratio(&self) -> f32;
+    /// Left, top, width and height in a frame of this size. All of it stays
+    /// inside, also when the frame gets another shape.
+    fn lies(&self, width: f32, height: f32) -> [f32; 4] {
+        let [x, y, size] = self.where_to();
+        let ratio = self.ratio();
+        let w = (width.max(height) * size / 100.)
+            .min(width * 0.96)
+            .min(height * 0.96 * ratio);
+        let h = w / ratio;
+        let at = |middle: f32, room: f32, own: f32| {
+            (room * middle / 100. - own / 2.).clamp(0., (room - own).max(0.))
+        };
+        [at(x, width, w), at(y, height, h), w, h]
+    }
+    /// Take the place that `lies` gives, so a drag never starts outside.
+    fn settle(&mut self, width: f32, height: f32) {
+        let [x, y, w, h] = self.lies(width, height);
+        let [own_x, own_y, _] = self.spot();
+        *own_x = (x + w / 2.) / width * 100.;
+        *own_y = (y + h / 2.) / height * 100.;
+    }
+}
 /// Where it lies in a finished video, and how large it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -217,20 +247,16 @@ impl Place {
             && SIZES.contains(&self.size)
             && self.opacity <= 100
     }
-    /// Left, top, width and height in a frame of this size. All of it stays
-    /// inside, also when the frame gets another shape.
-    pub fn lies(&self, width: f32, height: f32) -> [f32; 4] {
-        let w = (width.max(height) * self.size / 100.).min(width * 0.96);
-        let h = w * TALL / WIDE;
-        let at = |middle: f32, room: f32, own: f32| {
-            (room * middle / 100. - own / 2.).clamp(0., (room - own).max(0.))
-        };
-        [at(self.x, width, w), at(self.y, height, h), w, h]
+}
+impl Floating for Place {
+    fn spot(&mut self) -> [&mut f32; 3] {
+        [&mut self.x, &mut self.y, &mut self.size]
     }
-    /// Take the place that `lies` gives, so a drag never starts outside.
-    pub fn settle(&mut self, width: f32, height: f32) {
-        let [x, y, w, h] = self.lies(width, height);
-        (self.x, self.y) = ((x + w / 2.) / width * 100., (y + h / 2.) / height * 100.);
+    fn where_to(&self) -> [f32; 3] {
+        [self.x, self.y, self.size]
+    }
+    fn ratio(&self) -> f32 {
+        WIDE / TALL
     }
 }
 

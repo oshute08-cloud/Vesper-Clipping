@@ -2,6 +2,7 @@
 //! recording is only read. Leaving the page releases the decoder and waveforms.
 use super::*;
 use edit::{Edit, Enter, Sound};
+use inputs::Floating;
 use layers::Layer;
 use player::{InLayer, Scrub, icon_button};
 use std::{
@@ -260,6 +261,7 @@ enum Pick {
     Song(usize),
     Layer(usize),
     Inputs,
+    Webcam,
 }
 /// A bar being dragged on the timeline, or one of its ends.
 #[derive(Clone, Copy)]
@@ -344,6 +346,9 @@ pub struct Studio {
     /// The clip's inputs, if it has any.
     pressed: Option<PathBuf>,
     overlay: overlay::Overlay,
+    /// The clip's webcam, if it has one.
+    filmed: Option<PathBuf>,
+    camera: overlay::Camera,
     /// The Motion page changes one piece instead of the whole video.
     single: bool,
     /// The tracks cannot be mixed, so the player's own sound is used.
@@ -713,6 +718,7 @@ impl Studio {
         self.tuning = None;
         self.faces = vec![];
         self.overlay = overlay::Overlay::default();
+        self.camera = overlay::Camera::default();
         self.shift = None;
     }
     /// Reopen the clip when the page is visible again.
@@ -833,6 +839,8 @@ impl Studio {
         };
         self.pressed = inputs::file(&details::notes_file(), &path)
             .filter(|file| inputs::Track::open(file).is_some());
+        self.filmed = webcam::file(&details::notes_file(), &path)
+            .filter(|file| webcam::Track::open(file).is_some());
         let mut edit = library::read::<Saved>(&self.home.join(file_name(&id)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
             .map_or_else(
@@ -848,6 +856,10 @@ impl Studio {
                         edit.share = true;
                         edit.look.keys = Some(self.usual_place());
                     }
+                    if self.filmed.is_some() {
+                        edit.share = true;
+                        edit.look.cam = Some(self.usual_camera());
+                    }
                     edit
                 },
                 |s| s.edit.upgraded(),
@@ -855,6 +867,8 @@ impl Studio {
         // The clip may have become a longer one with a file of its own.
         edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
             .map(|(place, file)| inputs::Place { file, ..place });
+        edit.look.cam = (edit.look.cam.take().zip(self.filmed.clone()))
+            .map(|(place, file)| webcam::Place { file, ..place });
         if let Some(movie) = &mut self.movie {
             movie.show_frame(edit.spans[0][0]);
         }
@@ -880,6 +894,22 @@ impl Studio {
         }
         inputs::Place {
             file: place.file,
+            ..Default::default()
+        }
+    }
+    /// Where the webcam was put last, for this clip.
+    fn usual_camera(&self) -> webcam::Place {
+        let last = library::read::<webcam::Place>(&self.home.join("webcam.json"));
+        let file = self.filmed.clone().unwrap_or_default();
+        let wide = webcam::Track::open(&file).map_or(16. / 9., |t| t.wide);
+        let mut place = last.unwrap_or_default();
+        (place.file, place.wide) = (file.clone(), wide);
+        if place.fits() {
+            return place;
+        }
+        webcam::Place {
+            file,
+            wide,
             ..Default::default()
         }
     }
@@ -989,6 +1019,9 @@ impl Studio {
         // The next clip starts with the overlay in the same place.
         if let Some(place) = &p.edit.look.keys {
             let _ = library::store(&self.home.join("inputs.json"), place);
+        }
+        if let Some(place) = &p.edit.look.cam {
+            let _ = library::store(&self.home.join("webcam.json"), place);
         }
     }
     /// Change the edit as one undo step.
@@ -1330,7 +1363,9 @@ impl Studio {
             "Studio-format" | "Studio-vertical" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
-            "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" => Page::Layers,
+            "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" | "Studio-webcam" => {
+                Page::Layers
+            }
             "Studio-piece" => Page::Picture,
             _ => return,
         };
@@ -1351,6 +1386,41 @@ impl Studio {
                     size: 38.,
                     x: 22.,
                     y: 78.,
+                    ..Default::default()
+                });
+            });
+            self.page = page;
+            return;
+        }
+        if name == "Studio-webcam" {
+            // `VESPER_REVIEW_WEBCAM` is a video that stands in for a camera.
+            let video = std::env::var_os("VESPER_REVIEW_WEBCAM").map(PathBuf::from);
+            let file = self.home.join(format!("{name}.json"));
+            let Some(video) = video.filter(|_| self.filmed.as_ref() != Some(&file)) else {
+                return;
+            };
+            let part = webcam::Part {
+                file: video,
+                at: 0.,
+                from: 0.,
+                to: 3600.,
+            };
+            let track = webcam::Track {
+                clip: PathBuf::new(),
+                wide: 16. / 9.,
+                parts: vec![part],
+            };
+            let _ = library::store(&file, &track);
+            self.filmed = Some(file.clone());
+            self.pick = Pick::Webcam;
+            self.touch(|e| {
+                e.share = true;
+                e.look.layers.clear();
+                e.look.cam = Some(webcam::Place {
+                    file,
+                    size: 30.,
+                    x: 98.,
+                    y: 4.,
                     ..Default::default()
                 });
             });
@@ -1732,6 +1802,7 @@ impl Studio {
             let shade = if enter == Enter::White { 255 } else { 0 };
             painter.rect_filled(out, 12, Color32::from_gray(shade).gamma_multiply(part));
         }
+        self.webcam(ui, out, at, blocked);
         self.inputs(ui, out, at, blocked);
         let p = self.project.as_ref().unwrap();
         let layers = p.edit.look.layers.clone();
@@ -1851,7 +1922,7 @@ impl Studio {
             }
         }
     }
-    /// Draw the input overlay. Drag it to move it, and its corner to resize it.
+    /// Draw the input overlay.
     fn inputs(&mut self, ui: &Ui, out: Rect, at: f64, blocked: bool) {
         let p = self.project.as_ref().unwrap();
         let Some(place) = p.edit.look.keys.clone() else {
@@ -1859,61 +1930,119 @@ impl Studio {
         };
         let seconds = p.edit.source(at as i64).1 as f64 / f64::from(p.clip.fps);
         let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
-        let [x, y, w, h] = place.lies(out.width(), out.height());
-        let r = Rect::from_min_size(out.min + vec2(x, y), vec2(w, h));
-        let wide = w * ui.ctx().pixels_per_point() * global.scaling;
-        let picture = (self.overlay).picture(ui.ctx(), &place.file, seconds, wide);
-        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
-        if let Some(id) = picture {
+        let r = Self::floats(&place, out);
+        let wide = r.width() * ui.ctx().pixels_per_point() * global.scaling;
+        if let Some(id) = (self.overlay).picture(ui.ctx(), &place.file, seconds, wide) {
             let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
             let clear = Color32::WHITE.gamma_multiply(place.opacity as f32 / 100.);
+            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
             painter.image(id, r, whole, clear);
         }
+        self.drag_float(ui, out, r, Pick::Inputs, blocked);
+    }
+    /// Draw the webcam.
+    fn webcam(&mut self, ui: &Ui, out: Rect, at: f64, blocked: bool) {
+        let p = self.project.as_ref().unwrap();
+        let Some(place) = p.edit.look.cam.clone() else {
+            return;
+        };
+        let seconds = p.edit.source(at as i64).1 as f64 / f64::from(p.clip.fps);
+        let r = Self::floats(&place, out);
+        let round = place.corner(r.width(), r.height()) as u8;
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        if let Some(id) = self.camera.picture(ui.ctx(), &place.file, seconds) {
+            let [left, top, right, bottom] = place.view();
+            let part = Rect {
+                min: pos2(left, top),
+                max: pos2(right, bottom),
+            };
+            painter.add(epaint::RectShape::filled(r, round, Color32::WHITE).with_texture(id, part));
+        } else if self.camera.waits() {
+            painter.rect_filled(r, round, Color32::from_black_alpha(120));
+        }
+        self.drag_float(ui, out, r, Pick::Webcam, blocked);
+    }
+    fn floats(place: &dyn Floating, out: Rect) -> Rect {
+        let [x, y, w, h] = place.lies(out.width(), out.height());
+        Rect::from_min_size(out.min + vec2(x, y), vec2(w, h))
+    }
+    fn floating(look: &mut edit::Look, pick: Pick) -> Option<&mut dyn Floating> {
+        match pick {
+            Pick::Webcam => look.cam.as_mut().map(|p| p as &mut dyn Floating),
+            _ => look.keys.as_mut().map(|p| p as &mut dyn Floating),
+        }
+    }
+    /// Drag something at `r` to move it, and its corner to resize it.
+    fn drag_float(&mut self, ui: &Ui, out: Rect, r: Rect, pick: Pick, blocked: bool) {
+        let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        let id = ui.id().with(("studio-float", pick == Pick::Webcam));
         let hit = ui
-            .interact(r, ui.id().with("studio-inputs"), Sense::click_and_drag())
+            .interact(r, id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::Move);
-        let picked = self.pick == Pick::Inputs && self.page == Page::Layers;
-        let corner = Rect::from_center_size(r.right_top(), Vec2::splat(22.));
+        // The corner that has the most room around it.
+        let high = r.center().y > out.center().y;
+        let right = r.center().x < out.center().x;
+        let x = if right { r.right() } else { r.left() };
+        let y = if high { r.top() } else { r.bottom() };
         let pull = ui
-            .interact(corner, ui.id().with("studio-inputs-size"), Sense::drag())
-            .on_hover_cursor(CursorIcon::ResizeNeSw);
+            .interact(
+                Rect::from_center_size(pos2(x, y), Vec2::splat(22.)),
+                id.with("size"),
+                Sense::drag(),
+            )
+            .on_hover_cursor(if high == right {
+                CursorIcon::ResizeNeSw
+            } else {
+                CursorIcon::ResizeNwSe
+            });
+        let picked = self.pick == pick && self.page == Page::Layers;
         if hit.hovered() || pull.hovered() || pull.dragged() || picked {
             let ink = Color32::from_white_alpha(if hit.hovered() { 200 } else { 110 });
             let edge = Stroke::new(1.2_f32, ink);
             painter.rect_stroke(r, 6, edge, StrokeKind::Inside);
-            painter.circle(r.right_top(), 5., WHITE, Stroke::new(1_f32, Color32::BLACK));
+            let dot = Stroke::new(1_f32, Color32::BLACK);
+            painter.circle(pos2(x, y), 5., WHITE, dot);
         }
         if blocked {
             return;
         }
         if hit.clicked() || hit.drag_started() || pull.drag_started() {
-            self.pick = Pick::Inputs;
+            self.pick = pick;
             self.page = Page::Layers;
         }
         let size = out.size();
         let moved = |drag: Vec2| drag / global.scaling;
         if pull.dragged() {
             // The opposite corner stays where it is.
-            let by = moved(pull.drag_delta()).x;
+            let by = moved(pull.drag_delta()).x * if right { 1. } else { -1. };
+            let fixed =
+                vec2(r.left() + r.right() - x, r.top() + r.bottom() - y) - out.min.to_vec2();
             self.touch(|e| {
-                let Some(place) = &mut e.look.keys else {
+                let Some(place) = Self::floating(&mut e.look, pick) else {
                     return;
                 };
-                let (left, bottom) = (r.left() - out.left(), r.bottom() - out.top());
-                let new = (w + by) / size.max_elem() * 100.;
-                place.size = new.clamp(*inputs::SIZES.start(), *inputs::SIZES.end());
+                let new = (r.width() + by) / size.max_elem() * 100.;
+                *place.spot()[2] = new.clamp(*inputs::SIZES.start(), *inputs::SIZES.end());
                 let [.., w, h] = place.lies(size.x, size.y);
-                place.x = ((left + w / 2.) / size.x * 100.).clamp(0., 100.);
-                place.y = ((bottom - h / 2.) / size.y * 100.).clamp(0., 100.);
+                let middle = fixed
+                    + vec2(
+                        if right { w } else { -w } / 2.,
+                        if high { -h } else { h } / 2.,
+                    );
+                let [px, py, _] = place.spot();
+                *px = (middle.x / size.x * 100.).clamp(0., 100.);
+                *py = (middle.y / size.y * 100.).clamp(0., 100.);
                 place.settle(size.x, size.y);
             });
         } else if hit.dragged() {
             let by = moved(hit.drag_delta()) / size * 100.;
             self.touch(|e| {
-                if let Some(place) = &mut e.look.keys {
+                if let Some(place) = Self::floating(&mut e.look, pick) {
                     place.settle(size.x, size.y);
-                    place.x = (place.x + by.x).clamp(0., 100.);
-                    place.y = (place.y + by.y).clamp(0., 100.);
+                    let [px, py, _] = place.spot();
+                    *px = (*px + by.x).clamp(0., 100.);
+                    *py = (*py + by.y).clamp(0., 100.);
                     place.settle(size.x, size.y);
                 }
             });
@@ -2984,7 +3113,7 @@ impl Studio {
                     let (_, at) = staves(&p.edit, &self.tunes, pace.length())[i];
                     at.map(|t| (t * 1000.).round() as i64)
                 }
-                Pick::Nothing | Pick::Inputs => [0; 2],
+                Pick::Nothing | Pick::Inputs | Pick::Webcam => [0; 2],
             };
             let skip = match pick {
                 Pick::Song(i) => look.songs[i].from,
@@ -3633,6 +3762,7 @@ impl Studio {
                 });
             }
             Pick::Inputs if p.edit.look.keys.is_some() => self.change(|e| e.look.keys = None),
+            Pick::Webcam if p.edit.look.cam.is_some() => self.change(|e| e.look.cam = None),
             _ => return false,
         }
         true
@@ -3908,6 +4038,20 @@ impl Studio {
             ..Layer::default()
         });
     }
+    /// Put the webcam on the video, or take it off.
+    fn toggle_webcam(&mut self) {
+        let on = (self.project.as_ref()).is_some_and(|p| p.edit.look.cam.is_some());
+        if !on && self.filmed.is_none() {
+            self.note = "This clip has no webcam. Choose one in Settings before you play.".into();
+            return;
+        }
+        let place = (!on).then(|| self.usual_camera());
+        self.pick = if on { Pick::Nothing } else { Pick::Webcam };
+        self.change(|e| {
+            e.share |= !on;
+            e.look.cam = place;
+        });
+    }
     /// Put the input overlay on the video, or take it off.
     fn toggle_inputs(&mut self) {
         let on = (self.project.as_ref()).is_some_and(|p| p.edit.look.keys.is_some());
@@ -3930,7 +4074,11 @@ impl Studio {
     fn layers_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
         let look = self.project.as_ref().unwrap().edit.look.clone();
         let third = |i: usize, y: f32| rect(x + i as f32 * (w + 6.) / 3., y, (w - 12.) / 3., 34.);
-        let part = |i: usize| rect(x + i as f32 * (w + 6.) / 5., 214., (w - 24.) / 5., 34.);
+        let part = |i: usize| rect(x + i as f32 * (w + 6.) / 6., 214., (w - 30.) / 6., 34.);
+        if button(ui, part(5), "Webcam", look.cam.is_some()) {
+            self.toggle_webcam();
+            return;
+        }
         if button(ui, part(4), "Inputs", look.keys.is_some()) {
             self.toggle_inputs();
             return;
@@ -4080,6 +4228,49 @@ impl Studio {
                     set(self, &|l| l.motion = (l.motion + 1) % layers::MOTIONS.len());
                 }
                 if button(ui, quarter(3, 330.), "Remove", false) {
+                    self.discard();
+                }
+            }
+            Pick::Webcam if look.cam.is_some() => {
+                let place = look.cam.clone().unwrap();
+                text(ui, x, 270., "Your webcam", 16., WHITE);
+                if let Some(v) = Self::slide(
+                    ui,
+                    cell(0, 293.),
+                    "Size %",
+                    place.size,
+                    inputs::SIZES,
+                    (1., 22.),
+                ) {
+                    self.touch(|e| e.look.cam.iter_mut().for_each(|p| p.size = v));
+                }
+                let quarter =
+                    |i: usize| rect(x + i as f32 * (w + 6.) / 4., 330., (w - 18.) / 4., 34.);
+                if button(ui, quarter(0), "Circle", place.round) {
+                    self.change(|e| e.look.cam.iter_mut().for_each(|p| p.round = !p.round));
+                }
+                if button(ui, quarter(1), "Mirror", place.mirror) {
+                    self.change(|e| e.look.cam.iter_mut().for_each(|p| p.mirror = !p.mirror));
+                }
+                if button(ui, quarter(2), "Next corner", false) {
+                    let ratio = look.ratio();
+                    self.change(|e| {
+                        let Some(place) = &mut e.look.cam else {
+                            return;
+                        };
+                        // Clockwise, a little away from the edges.
+                        (place.x, place.y) = match (place.x > 50., place.y > 50.) {
+                            (false, false) => (100., 0.),
+                            (true, false) => (100., 100.),
+                            (true, true) => (0., 100.),
+                            (false, true) => (0., 0.),
+                        };
+                        place.settle(ratio, 1.);
+                        place.x += (50. - place.x).signum() * 1.5;
+                        place.y += (50. - place.y).signum() * 1.5 * ratio.max(1.);
+                    });
+                }
+                if button(ui, quarter(3), "Remove", false) {
                     self.discard();
                 }
             }
@@ -4428,8 +4619,8 @@ impl Studio {
                     "These belong to the piece under the playhead.".into()
                 }
                 Page::Picture => "Blur and sharpening show in the exported file.".into(),
-                Page::Layers if self.pick == Pick::Inputs => {
-                    "Drag the overlay to move it, or its corner to resize it.".into()
+                Page::Layers if matches!(self.pick, Pick::Inputs | Pick::Webcam) => {
+                    "Drag it to move it, or its corner to resize it.".into()
                 }
                 Page::Layers => "Hold Alt to place a layer without snapping.".into(),
                 Page::Color => "Drag a wheel towards a colour. Double-click resets.".into(),

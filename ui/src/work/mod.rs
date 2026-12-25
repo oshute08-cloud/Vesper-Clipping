@@ -39,6 +39,7 @@ mod sound;
 mod stream;
 mod titles;
 mod tls;
+mod webcam;
 
 pub use coder::nvenc;
 pub use look::budget;
@@ -247,10 +248,11 @@ pub fn credit(target: &Path) {
         shortcuts::write_note(Path::new(&notes), &name.to_string_lossy(), &game, &[]);
     }
 }
-/// The inputs of these clips now follow each other in this file.
+/// The inputs and cameras of these clips now follow each other in this file.
 pub fn keep_inputs(target: &Path, clips: &[(PathBuf, [f64; 2])]) {
     if let Some(notes) = std::env::var_os("VESPER_NOTES") {
         let _ = crate::inputs::Track::joined(Path::new(&notes), target, clips);
+        let _ = crate::webcam::Track::joined(Path::new(&notes), target, clips);
     }
 }
 fn request<T: serde::de::DeserializeOwned>() -> Done<T> {

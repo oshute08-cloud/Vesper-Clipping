@@ -1,7 +1,9 @@
 //! The input overlay on screen: for Studio, which can move it, and for the
 //! Library's player, which only shows it.
 use super::*;
+use inputs::Floating;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// The input overlay as it was drawn last.
 #[derive(Default)]
@@ -47,6 +49,60 @@ impl Overlay {
         self.picture.as_ref().map(TextureHandle::id)
     }
 }
+/// The webcam of a clip on screen. Its pictures are read once, on a thread.
+#[derive(Default)]
+pub struct Camera {
+    file: PathBuf,
+    track: Option<webcam::Track>,
+    film: Option<webcam::Film>,
+    reading: Option<Receiver<Option<webcam::Film>>>,
+    shown: Option<(usize, usize)>,
+    picture: Option<TextureHandle>,
+}
+impl Camera {
+    /// Whether its pictures are still being read.
+    pub fn waits(&self) -> bool {
+        self.reading.is_some()
+    }
+    /// Its picture this many seconds into the clip. None while it is read and
+    /// where the camera was off.
+    pub fn picture(&mut self, ctx: &Context, file: &Path, seconds: f64) -> Option<TextureId> {
+        if self.file != file {
+            *self = Self {
+                file: file.into(),
+                track: webcam::Track::open(file),
+                ..Self::default()
+            };
+            if let Some(track) = self.track.clone() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.reading = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(webcam::Film::load(&track, 480, 5));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if let Some(Ok(film)) = self.reading.as_ref().map(Receiver::try_recv) {
+            (self.film, self.reading) = (film, None);
+        }
+        let number = self.track.as_ref()?.picture(seconds)?;
+        if self.shown != Some(number) {
+            let picture = self.film.as_ref()?.picture(number)?;
+            let size = [picture.width() as usize, picture.height() as usize];
+            let image = ColorImage::from_rgb(size, picture.as_raw());
+            match &mut self.picture {
+                Some(p) => p.set(image, TextureOptions::LINEAR),
+                None => {
+                    self.picture = Some(ctx.load_texture("webcam", image, TextureOptions::LINEAR))
+                }
+            }
+            self.shown = Some(number);
+        }
+        self.picture.as_ref().map(TextureHandle::id)
+    }
+}
+
 /// The overlay of a clip in the Library's player.
 pub struct View {
     place: inputs::Place,
