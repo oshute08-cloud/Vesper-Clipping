@@ -573,6 +573,36 @@ class Export(unittest.TestCase):
         for file in (out, light, clip, self.folder/'light'/'bright.mp4.json'):
             file.unlink()
 
+    def test_a_cutout_shows_its_part_of_the_game(self):
+        # Four colours. The lower right one is yellow for half a second, then red.
+        clip = self.folder/'corners.mp4'
+        box = lambda x, y, c, when='': f"drawbox=x={x}:y={y}:w=960:h=540:color={c}:t=fill{when}"
+        run_bytes([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=black:s=1920x1080:r={FPS}:d=2', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+                   '-t', '2', '-vf', ','.join([box(0, 0, 'white'), box(960, 0, 'lime'), box(0, 540, 'blue'), box(960, 540, 'yellow'),
+                                               box(960, 540, 'red', ":enable='gte(t,1)'"), 'scale=out_color_matrix=bt709:out_range=tv', 'format=yuv420p']),
+                   '-c:v', 'h264_nvenc', '-bf', '0', '-g', str(FPS), '-profile:v', 'high', '-colorspace', 'bt709', '-color_range', 'tv', '-video_track_timescale',
+                   str(FPS*1000), '-c:a', 'aac', '-metadata:s:a:0', 'handler_name=Game', '-f', 'mp4', clip])
+        # The lower right quarter, near the top of a tall video. The first piece is zoomed and shakes.
+        cutouts = [dict(area=[.5, .5, .5, .5], x=50, y=20, size=30, round=False), dict(area=[.55, .1, .2, .2], x=50, y=80, size=20, round=True)]
+        parts = [dict(span=[60, 180], fades=[[0, 0]], shot=dict(zoom=200, x=0, y=0, shake=True)), dict(span=[180, 240], fades=[[0, 0]], shot=dict(speed=50))]
+        order = self.order([[60, 240]], parts=parts) | dict(source=str(clip), bytes=clip.stat().st_size, frames=2*FPS, sounds=[dict(name='Game', muted=False, level=100)])
+        for hdr in False, True:
+            out = export(order | dict(look=dict(shape='tall', cutouts=cutouts, hdr=hdr)))
+            crop = lambda x, y: f'crop=16:16:{x}:{y},scale=1:1:flags=area'
+            raw = run_bytes([FF, '-v', 'error', '-i', out, '-filter_complex', f'[0]split=4[a][b][c][d];[a]{crop(532, 376)}[a];[b]{crop(532, 1528)}[b];[c]{crop(260, 226)}[c];'
+                             f'[d]{crop(100, 960)}[d];[a][b][c][d]hstack=4,format=rgb24', '-f', 'rawvideo', 'pipe:1'])
+            frames = [[tuple(raw[i+k*3:i+k*3+3]) for k in range(4)] for i in range(0, len(raw), 12)]
+            self.assertEqual(len(frames), 60+60)
+            for n, (first, second, edge, game) in enumerate(frames):
+                red, green, blue = first
+                self.assertTrue(red > 120 and blue < 110 and (green > 150 if n < 30 else green < 130), (hdr, n, first))
+                self.assertTrue(second[1] > 120 and max(second[0], second[2]) < (190 if hdr else 140), (hdr, n, second))
+                self.assertTrue(red-edge[0] < 60, (hdr, n, edge))
+            # What lies under them is still the zoomed game.
+            self.assertGreater(min(frames[20][3]), 120)
+            out.unlink()
+        clip.unlink()
+
     def test_a_frame_stands_still(self):
         plain = self.without_tool()
         for vesper in (VESPER, plain):

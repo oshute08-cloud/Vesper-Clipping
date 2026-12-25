@@ -254,7 +254,7 @@ struct Pull {
     from: i64,
 }
 /// What the Layers page works on.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, Hash, PartialEq)]
 enum Pick {
     #[default]
     Nothing,
@@ -262,6 +262,7 @@ enum Pick {
     Layer(usize),
     Inputs,
     Webcam,
+    Cutout(usize),
 }
 /// A bar being dragged on the timeline, or one of its ends.
 #[derive(Clone, Copy)]
@@ -349,6 +350,8 @@ pub struct Studio {
     /// The clip's webcam, if it has one.
     filmed: Option<PathBuf>,
     camera: overlay::Camera,
+    /// The part of the game for a cutout is being chosen.
+    aiming: bool,
     /// How bright the clip really was is known.
     lit: bool,
     /// The Motion page changes one piece instead of the whole video.
@@ -1367,9 +1370,8 @@ impl Studio {
             "Studio-format" | "Studio-vertical" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
-            "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" | "Studio-webcam" => {
-                Page::Layers
-            }
+            "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" | "Studio-webcam"
+            | "Studio-cutout" | "Studio-aim" => Page::Layers,
             "Studio-piece" => Page::Picture,
             _ => return,
         };
@@ -1394,6 +1396,23 @@ impl Studio {
                 });
             });
             self.page = page;
+            return;
+        }
+        if name == "Studio-cutout" || name == "Studio-aim" {
+            self.aiming = name == "Studio-aim";
+            self.pick = Pick::Cutout(0);
+            self.page = Page::Layers;
+            self.touch(|e| {
+                e.share = true;
+                e.look.shape = "tall".into();
+                (e.look.keys, e.look.cam) = (None, None);
+                e.look.layers.clear();
+                e.look.cutouts = vec![edit::Cutout {
+                    area: [0.4, 0., 0.2, 0.09],
+                    size: 40.,
+                    ..Default::default()
+                }];
+            });
             return;
         }
         if name == "Studio-webcam" {
@@ -1807,6 +1826,10 @@ impl Studio {
             let shade = if enter == Enter::White { 255 } else { 0 };
             painter.rect_filled(out, 12, Color32::from_gray(shade).gamma_multiply(part));
         }
+        if self.aim(ui, out, blocked) {
+            return;
+        }
+        self.cutouts(ui, out, blocked);
         self.webcam(ui, out, at, blocked);
         self.inputs(ui, out, at, blocked);
         let p = self.project.as_ref().unwrap();
@@ -1967,6 +1990,113 @@ impl Studio {
         }
         self.drag_float(ui, out, r, Pick::Webcam, blocked);
     }
+    fn cutouts(&mut self, ui: &Ui, out: Rect, blocked: bool) {
+        let all = self.project.as_ref().unwrap().edit.look.cutouts.clone();
+        let picture = self.movie.as_ref().and_then(|m| m.sharp());
+        for (i, cutout) in all.iter().enumerate() {
+            let r = Self::floats(cutout, out);
+            if let Some(id) = picture {
+                let [x, y, w, h] = cutout.area;
+                let round = cutout.corner(r.width(), r.height()) as u8;
+                let shape = epaint::RectShape::filled(r, round, Color32::WHITE);
+                let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+                painter.add(shape.with_texture(id, rect(x, y, w, h)));
+            }
+            self.drag_float(ui, out, r, Pick::Cutout(i), blocked);
+        }
+    }
+    /// Choose the part of the game for a cutout on the whole picture. True
+    /// while this takes the place of everything else.
+    fn aim(&mut self, ui: &Ui, out: Rect, blocked: bool) -> bool {
+        let look = &self.project.as_ref().unwrap().edit.look;
+        let Pick::Cutout(i) = self.pick else {
+            self.aiming = false;
+            return false;
+        };
+        let on = self.aiming && self.page == Page::Layers;
+        let Some(cutout) = look.cutouts.get(i).filter(|_| on) else {
+            self.aiming = false;
+            return false;
+        };
+        let [x, y, w, h] = cutout.area;
+        let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        let wide = out.width().min(out.height() * 16. / 9.);
+        let whole = Rect::from_center_size(out.center(), vec2(wide, wide * 9. / 16.));
+        painter.rect_filled(out, 12, Color32::from_black_alpha(235));
+        let part = |[x, y, w, h]: [f32; 4]| {
+            Rect::from_min_size(
+                whole.min + vec2(x, y) * whole.size(),
+                vec2(w, h) * whole.size(),
+            )
+        };
+        let r = part([x, y, w, h]);
+        if let Some(id) = self.movie.as_ref().and_then(|m| m.sharp()) {
+            let full = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            painter.image(id, whole, full, Color32::from_gray(90));
+            painter.image(id, r, rect(x, y, w, h), Color32::WHITE);
+        }
+        painter.rect_stroke(r, 0, Stroke::new(1.6_f32, WHITE), StrokeKind::Outside);
+        let id = ui.id().with("studio-aim");
+        let hit = ui
+            .interact(r, id, Sense::drag())
+            .on_hover_cursor(CursorIcon::Move);
+        let mut next = [x, y, x + w, y + h];
+        let step = |drag: Vec2| drag / global.scaling / whole.size();
+        let mut ended = hit.drag_stopped();
+        if hit.dragged() && !blocked {
+            let by = step(hit.drag_delta());
+            let by = vec2(by.x.clamp(-x, 1. - x - w), by.y.clamp(-y, 1. - y - h));
+            next = [x + by.x, y + by.y, x + w + by.x, y + h + by.y];
+        }
+        for (k, corner) in [
+            r.left_top(),
+            r.right_top(),
+            r.left_bottom(),
+            r.right_bottom(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (right, low) = (k % 2 == 1, k > 1);
+            let grab = Rect::from_center_size(corner, Vec2::splat(20.));
+            let pull = ui
+                .interact(grab, id.with(k), Sense::drag())
+                .on_hover_cursor(if right == low {
+                    CursorIcon::ResizeNwSe
+                } else {
+                    CursorIcon::ResizeNeSw
+                });
+            painter.circle(corner, 5., WHITE, Stroke::new(1_f32, Color32::BLACK));
+            ended |= pull.drag_stopped();
+            if pull.dragged() && !blocked {
+                let by = step(pull.drag_delta());
+                let least = edit::Cutout::LEAST;
+                if right {
+                    next[2] = (next[2] + by.x).clamp(next[0] + least, 1.);
+                } else {
+                    next[0] = (next[0] + by.x).clamp(0., next[2] - least);
+                }
+                if low {
+                    next[3] = (next[3] + by.y).clamp(next[1] + least, 1.);
+                } else {
+                    next[1] = (next[1] + by.y).clamp(0., next[3] - least);
+                }
+            }
+        }
+        let area = [next[0], next[1], next[2] - next[0], next[3] - next[1]];
+        if area != [x, y, w, h] {
+            self.touch(|e| {
+                if let Some(cutout) = e.look.cutouts.get_mut(i) {
+                    cutout.area = area;
+                }
+            });
+        }
+        if ended {
+            self.finish();
+        }
+        true
+    }
     fn floats(place: &dyn Floating, out: Rect) -> Rect {
         let [x, y, w, h] = place.lies(out.width(), out.height());
         Rect::from_min_size(out.min + vec2(x, y), vec2(w, h))
@@ -1974,6 +2104,7 @@ impl Studio {
     fn floating(look: &mut edit::Look, pick: Pick) -> Option<&mut dyn Floating> {
         match pick {
             Pick::Webcam => look.cam.as_mut().map(|p| p as &mut dyn Floating),
+            Pick::Cutout(i) => look.cutouts.get_mut(i).map(|p| p as &mut dyn Floating),
             _ => look.keys.as_mut().map(|p| p as &mut dyn Floating),
         }
     }
@@ -1981,7 +2112,7 @@ impl Studio {
     fn drag_float(&mut self, ui: &Ui, out: Rect, r: Rect, pick: Pick, blocked: bool) {
         let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
-        let id = ui.id().with(("studio-float", pick == Pick::Webcam));
+        let id = ui.id().with(("studio-float", pick));
         let hit = ui
             .interact(r, id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::Move);
@@ -3118,7 +3249,7 @@ impl Studio {
                     let (_, at) = staves(&p.edit, &self.tunes, pace.length())[i];
                     at.map(|t| (t * 1000.).round() as i64)
                 }
-                Pick::Nothing | Pick::Inputs | Pick::Webcam => [0; 2],
+                Pick::Nothing | Pick::Inputs | Pick::Webcam | Pick::Cutout(_) => [0; 2],
             };
             let skip = match pick {
                 Pick::Song(i) => look.songs[i].from,
@@ -3768,6 +3899,9 @@ impl Studio {
             }
             Pick::Inputs if p.edit.look.keys.is_some() => self.change(|e| e.look.keys = None),
             Pick::Webcam if p.edit.look.cam.is_some() => self.change(|e| e.look.cam = None),
+            Pick::Cutout(i) if i < p.edit.look.cutouts.len() => self.change(|e| {
+                e.look.cutouts.remove(i);
+            }),
             _ => return false,
         }
         true
@@ -4043,6 +4177,21 @@ impl Studio {
             ..Layer::default()
         });
     }
+    /// Show a part of the game once more. First choose which.
+    fn add_cutout(&mut self) {
+        let count = (self.project.as_ref()).map_or(0, |p| p.edit.look.cutouts.len());
+        if count >= edit::MOST_CUTOUTS {
+            self.note = format!("There is room for {} parts", edit::MOST_CUTOUTS);
+            return;
+        }
+        self.change(|e| {
+            e.share = true;
+            e.look.cutouts.push(edit::Cutout::default());
+        });
+        self.pick = Pick::Cutout(count);
+        self.page = Page::Layers;
+        self.aiming = true;
+    }
     /// Put the webcam on the video, or take it off.
     fn toggle_webcam(&mut self) {
         let on = (self.project.as_ref()).is_some_and(|p| p.edit.look.cam.is_some());
@@ -4080,7 +4229,10 @@ impl Studio {
         let look = self.project.as_ref().unwrap().edit.look.clone();
         let third = |i: usize, y: f32| rect(x + i as f32 * (w + 6.) / 3., y, (w - 12.) / 3., 34.);
         let part = |i: usize| rect(x + i as f32 * (w + 6.) / 6., 214., (w - 30.) / 6., 34.);
-        if button(ui, part(5), "Webcam", look.cam.is_some()) {
+        // A narrow panel has no room for the signs.
+        let plus = |name: &str| format!("{}{name}", if w < 440. { "" } else { "+ " });
+        let camera = if w < 440. { "Cam" } else { "Webcam" };
+        if button(ui, part(5), camera, look.cam.is_some()) {
             self.toggle_webcam();
             return;
         }
@@ -4088,7 +4240,7 @@ impl Studio {
             self.toggle_inputs();
             return;
         }
-        if button(ui, part(0), "+ Text", false) {
+        if button(ui, part(0), plus("Text"), false) {
             self.add_layer(Layer {
                 text: "Your text".into(),
                 size: 8.,
@@ -4097,12 +4249,27 @@ impl Studio {
             });
             return;
         }
-        if button(ui, part(1), "+ Picture", false) {
-            self.add_picture(None);
-            return;
+        let pictures = ui.id().with("pictures");
+        if button(ui, part(1), plus("Picture"), false) {
+            bloom::toggle(ui.ctx(), pictures, part(1));
+        }
+        let kinds = [
+            bloom::Choice::new("From a file", "a logo, an emote", false),
+            bloom::Choice::new("Part of the game", "the map, the score", false),
+        ];
+        match bloom::menu(ui, pictures, 300., &kinds) {
+            Some(0) => {
+                self.add_picture(None);
+                return;
+            }
+            Some(_) => {
+                self.add_cutout();
+                return;
+            }
+            None => {}
         }
         let sounds = ui.id().with("sounds");
-        if button(ui, part(2), "+ Audio", false) {
+        if button(ui, part(2), plus("Audio"), false) {
             bloom::toggle(ui.ctx(), sounds, part(2));
         }
         let mut list = vec![bloom::Choice::new("From a file", "songs, voice", false)];
@@ -4118,7 +4285,7 @@ impl Studio {
             }
             None => {}
         }
-        if button(ui, part(3), "+ Clip", self.adding.is_some()) {
+        if button(ui, part(3), plus("Clip"), self.adding.is_some()) {
             self.choose();
             return;
         }
@@ -4233,6 +4400,28 @@ impl Studio {
                     set(self, &|l| l.motion = (l.motion + 1) % layers::MOTIONS.len());
                 }
                 if button(ui, quarter(3, 330.), "Remove", false) {
+                    self.discard();
+                }
+            }
+            Pick::Cutout(i) if i < look.cutouts.len() => {
+                let cutout = look.cutouts[i].clone();
+                text(ui, x, 270., "Part of the game", 16., WHITE);
+                let size = cutout.size;
+                if let Some(v) =
+                    Self::slide(ui, cell(0, 293.), "Size %", size, inputs::SIZES, (1., 30.))
+                {
+                    self.touch(|e| e.look.cutouts[i].size = v);
+                }
+                let third =
+                    |i: usize| rect(x + i as f32 * (w + 6.) / 3., 330., (w - 12.) / 3., 34.);
+                let label = if self.aiming { "Done" } else { "Choose part" };
+                if button(ui, third(0), label, self.aiming) {
+                    self.aiming = !self.aiming;
+                }
+                if button(ui, third(1), "Round", cutout.round) {
+                    self.change(|e| e.look.cutouts[i].round = !cutout.round);
+                }
+                if button(ui, third(2), "Remove", false) {
                     self.discard();
                 }
             }
@@ -4627,7 +4816,12 @@ impl Studio {
                     "These belong to the piece under the playhead.".into()
                 }
                 Page::Picture => "Blur and sharpening show in the exported file.".into(),
-                Page::Layers if matches!(self.pick, Pick::Inputs | Pick::Webcam) => {
+                Page::Layers if self.aiming => {
+                    "Drag the frame over the map, the score or anything else.".into()
+                }
+                Page::Layers
+                    if matches!(self.pick, Pick::Inputs | Pick::Webcam | Pick::Cutout(_)) =>
+                {
                     "Drag it to move it, or its corner to resize it.".into()
                 }
                 Page::Layers => "Hold Alt to place a layer without snapping.".into(),

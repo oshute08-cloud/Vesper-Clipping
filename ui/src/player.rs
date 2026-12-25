@@ -680,6 +680,10 @@ impl Player {
         );
         map * video
     }
+    /// The frame on screen, for showing parts of it elsewhere.
+    pub fn sharp(&self) -> Option<TextureId> {
+        self.picture.map(|p| p.sharp)
+    }
     /// Draw the picture and keep the page awake while it changes.
     pub fn stage(&mut self, ui: &Ui, area: Rect) -> Rect {
         let video = self.paint(ui, area);

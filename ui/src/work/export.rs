@@ -420,6 +420,58 @@ impl Drop for Finisher {
     }
 }
 
+/// Each cutout as a video of its own. It gets the same cuts, speeds, blur and
+/// colours, and starts from the recording, so it stays as sharp as that.
+fn cut_out(
+    job: &Job,
+    look: &Look,
+    spans: &[Span],
+    ((width, height), rate): ((i64, i64), i64),
+    work: &Path,
+    simple: bool,
+) -> Done<Vec<look::Filmed>> {
+    use crate::inputs::Floating;
+    let mut made = vec![];
+    for (i, cutout) in look.cutouts.iter().enumerate() {
+        let [x, y, w, h] = cutout.lies(width as f32, height as f32);
+        // The graphics tool makes nothing smaller.
+        let [w, h] = [w, h].map(|v| look::even(v.into()).max(64));
+        let own = Look {
+            cut: Some((cutout.area, (w, h))),
+            rate: rate as u32,
+            megabytes: 0,
+            // Worked on once more, so with more detail.
+            hdr: true,
+            av1: false,
+            songs: vec![],
+            layers: vec![],
+            keys: None,
+            cam: None,
+            cutouts: vec![],
+            ending: false,
+            ..look.clone()
+        };
+        let job = Job {
+            names: &[],
+            sounds: &[],
+            ..*job
+        };
+        let folder = work.join(format!("cutout{i}"));
+        fs::create_dir_all(&folder)?;
+        let video = folder.join("cutout.mp4");
+        let _ = fs::remove_file(&video);
+        finished(&job, &own, spans, &folder, &video, simple)?;
+        let corner = cutout.corner(w as f32, h as f32);
+        let mask = look::mask(folder.join("mask.png"), (w as u32, h as u32), corner)?;
+        made.push(look::Filmed {
+            video,
+            mask,
+            at: [x, y].map(|v| v.round() as i64),
+            when: String::new(),
+        });
+    }
+    Ok(made)
+}
 /// One finished video with a single sound track.
 fn finished(
     job: &Job,
@@ -450,7 +502,7 @@ fn finished(
         let (most, side, best) = look::budget(look.megabytes, seconds).ok_or(Fail::TooLong)?;
         (kilobits, short, rate) = (most, short.min(side), rate.min(best));
     }
-    let size = look::canvas(&look.shape, short);
+    let size = (look.cut).map_or_else(|| look::canvas(&look.shape, short), |c| c.1);
     let total = ((seconds * rate as f64).round_ties_even() as i64).max(1);
     let plan = look::plan(look, size, (spans, job.parts), fps, rate, total);
     let blends = |spans: &[Span]| tails(spans, job.parts, look, fps, job.frames);
@@ -488,12 +540,15 @@ fn finished(
         }
     }
     graph.push(format!("{first}{}[made]", look::backdrop(size, inner)));
+    let cutouts = cut_out(job, look, spans, (size, rate), work, simple)?;
+    let from = ("[made]", next);
     let over = look::over(
         look,
         job.parts,
         (&pace, fps),
         (size, rate),
-        ("[made]", next),
+        from,
+        cutouts,
         work,
     )?;
     next += over.inputs.iter().filter(|a| *a == "-i").count();

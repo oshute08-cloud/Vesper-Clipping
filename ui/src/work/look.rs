@@ -12,7 +12,7 @@ const LADDER: [(i64, f64); 4] = [(1080, 5500.), (720, 2200.), (540, 1200.), (480
 const LEAST: f64 = 350.;
 pub const AUDIO: i64 = 128;
 
-fn even(value: f64) -> i64 {
+pub fn even(value: f64) -> i64 {
     ((value / 2.).round_ties_even() as i64 * 2).max(2)
 }
 /// Output size from the shape and its shorter side.
@@ -92,6 +92,13 @@ pub fn plan(
     let place = |full: i64, part: i64, at: f32| {
         ((full - part) as f64 * f64::from(at) / 100.).round_ties_even() as i64
     };
+    // A cutout keeps its place, whatever the picture around it does.
+    let fixed = look.cut.map(|([x, y, w, h], _)| {
+        let side = |v: f32, full: f64| even(f64::from(v) * full).max(16);
+        let (w, h) = (side(w, 1920.), side(h, 1080.));
+        let left = |v: f32, full: i64, own: i64| even(f64::from(v) * full as f64).min(full - own);
+        [left(x, 1920, w), left(y, 1080, h), w, h]
+    });
     let step = fps as f64 * f64::from(look.speed) / 100. / rate as f64;
     let mut pieces = vec![];
     if parts
@@ -105,15 +112,21 @@ pub fn plan(
             pieces.push(Piece {
                 frames: part.span[1] - part.span[0],
                 step: step * f64::from(part.shot.speed) / 100.,
-                view: [x * 1920., y * 1080., w * 1920., h * 1080.],
+                view: fixed.map_or([x * 1920., y * 1080., w * 1920., h * 1080.], |f| {
+                    f.map(|v| v as f64)
+                }),
                 joined: last == Some(part.span[0]),
-                kick: u8::from(part.shot.punch) + 2 * u8::from(part.shot.shake),
+                kick: match fixed {
+                    Some(_) => 0,
+                    None => u8::from(part.shot.punch) + 2 * u8::from(part.shot.shake),
+                },
                 still: part.shot.still() * rate as f64,
             });
             last = Some(part.span[1]);
         }
     }
-    let same = (w, h, width, height) == (1920, 1080, 1920, 1080) && step.fract() == 0.;
+    let same =
+        fixed.is_none() && (w, h, width, height) == (1920, 1080, 1920, 1080) && step.fract() == 0.;
     let grade = (!look.grade.plain()).then(|| {
         let cube = look.grade.file.as_deref().and_then(grade::Cube::load);
         look.grade.table(cube.as_ref())
@@ -129,7 +142,7 @@ pub fn plan(
     });
     Some(Plan {
         size: (width, height),
-        crop: [place(1920, w, look.x), place(1080, h, look.y), w, h],
+        crop: fixed.unwrap_or([place(1920, w, look.x), place(1080, h, look.y), w, h]),
         step,
         shutter: step * f64::from(look.blur) / 100.,
         total,
@@ -261,6 +274,7 @@ pub fn over(
     (pace, fps): (&edit::Pace, i64),
     ((width, height), rate): ((i64, i64), i64),
     (from, mut next): (&str, usize),
+    cutouts: Vec<Filmed>,
     work: &Path,
 ) -> Done<Over> {
     let mut made = Over {
@@ -304,27 +318,33 @@ pub fn over(
     } else {
         ""
     };
+    let frame = (width as f32, height as f32);
+    // Cutouts, which already have everything that belongs to them, and then
+    // the webcam.
+    let mut films: Vec<_> = cutouts.into_iter().map(|f| (f, "")).collect();
     if let Some(place) = &look.cam {
-        let frame = (width as f32, height as f32);
         let made_of = filmed(place, parts, (pace, fps), frame, rate, work)?;
-        for file in [made_of.video, made_of.mask] {
+        films.push((made_of, black));
+    }
+    for (i, (film, black)) in films.into_iter().enumerate() {
+        for file in [film.video, film.mask] {
             made.inputs.extend(["-i".into(), file.into()]);
         }
         made.graph
-            .push(format!("[{next}:v:0]format=yuv420p{black}[cam]"));
+            .push(format!("[{next}:v:0]format=yuv420p{black}[film{i}]"));
         made.graph
-            .push(format!("[{}:v:0]format=gray[round]", next + 1));
-        made.graph.push("[cam][round]alphamerge[webcam]".into());
-        let [x, y] = made_of.at;
+            .push(format!("[{}:v:0]format=gray[mask{i}]", next + 1));
+        made.graph
+            .push(format!("[film{i}][mask{i}]alphamerge[clear{i}]"));
+        let [x, y] = film.at;
         made.graph.push(format!(
-            "{at}[webcam]overlay=x={x}:y={y}:eof_action=repeat{}[filmed]",
-            made_of.when
+            "{at}[clear{i}]overlay=x={x}:y={y}:eof_action=repeat{}[filmed{i}]",
+            film.when
         ));
-        at = "[filmed]".into();
+        at = format!("[filmed{i}]");
         next += 2;
     }
     if let Some(place) = &look.keys {
-        let frame = (width as f32, height as f32);
         let ([x, y], made_of) = pressed(place, parts, (pace, fps), frame, rate, work)?;
         made.inputs.extend(["-i".into(), made_of.into()]);
         made.graph.push(format!(
@@ -462,13 +482,26 @@ fn draw_video(
         "Could not draw an overlay",
     )
 }
-struct Filmed {
-    video: PathBuf,
-    /// White where the camera shows.
-    mask: PathBuf,
-    at: [i64; 2],
+/// A video that lies over the finished one.
+pub struct Filmed {
+    pub video: PathBuf,
+    /// White where it shows.
+    pub mask: PathBuf,
+    pub at: [i64; 2],
     /// An option for the overlay, when there is not always a picture.
-    when: String,
+    pub when: String,
+}
+/// A white shape with round corners on black.
+pub fn mask(file: PathBuf, (w, h): (u32, u32), corner: f32) -> Done<PathBuf> {
+    let white = image::GrayImage::from_fn(w, h, |px, py| {
+        let from = |v: u32, size: u32| {
+            ((v as f32 + 0.5 - size as f32 / 2.).abs() - size as f32 / 2. + corner).max(0.)
+        };
+        let far = from(px, w).hypot(from(py, h)) - corner;
+        image::Luma([((0.5 - far).clamp(0., 1.) * 255.) as u8])
+    });
+    (white.save(&file)).map_err(|_| Fail::Bad("Could not draw an overlay"))?;
+    Ok(file)
 }
 /// The webcam as a video of its own that follows the cuts and speeds.
 fn filmed(
@@ -517,18 +550,8 @@ fn filmed(
         };
         when = format!(":enable='{all}'");
     }
-    let mask = work.join("webcam.png");
     let corner = place.corner(w as f32, h as f32);
-    let white = image::GrayImage::from_fn(w, h, |px, py| {
-        let from = |v: u32, size: u32| {
-            ((v as f32 + 0.5 - size as f32 / 2.).abs() - size as f32 / 2. + corner).max(0.)
-        };
-        let far = from(px, w).hypot(from(py, h)) - corner;
-        image::Luma([((0.5 - far).clamp(0., 1.) * 255.) as u8])
-    });
-    white
-        .save(&mask)
-        .map_err(|_| Fail::Bad("Could not draw an overlay"))?;
+    let mask = mask(work.join("webcam.png"), (w, h), corner)?;
     let video = work.join("webcam.mp4");
     let args = words(&format!(
         "-v error -xerror -nostdin -n -f rawvideo -pix_fmt rgb24 -s {w}x{h} -r {rate} -i pipe:0 \

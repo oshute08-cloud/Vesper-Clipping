@@ -293,6 +293,66 @@ impl Song {
             && (0.0..=10.).contains(&self.fade)
     }
 }
+/// The most cutouts in one video.
+pub const MOST_CUTOUTS: usize = 4;
+/// A part of the recording, such as a map or the score, that shows again
+/// somewhere on the finished video.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cutout {
+    /// Left, top, width and height in the recording, from zero to one.
+    pub area: [f32; 4],
+    /// Its middle on the video in percent, and its width in percent of the
+    /// longer side.
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    /// As round as it gets, for maps.
+    pub round: bool,
+}
+impl Default for Cutout {
+    fn default() -> Self {
+        Self {
+            area: [0.72, 0.02, 0.26, 0.26],
+            x: 50.,
+            y: 14.,
+            size: 30.,
+            round: false,
+        }
+    }
+}
+impl inputs::Floating for Cutout {
+    fn spot(&mut self) -> [&mut f32; 3] {
+        [&mut self.x, &mut self.y, &mut self.size]
+    }
+    fn where_to(&self) -> [f32; 3] {
+        [self.x, self.y, self.size]
+    }
+    fn ratio(&self) -> f32 {
+        self.area[2] * 16. / (self.area[3] * 9.)
+    }
+}
+impl Cutout {
+    /// The smallest part, in each direction.
+    pub const LEAST: f32 = 0.05;
+    pub fn fits(&self) -> bool {
+        let [x, y, w, h] = self.area;
+        let sides = Self::LEAST - 1e-4..=1.0001;
+        x >= 0.
+            && y >= 0.
+            && sides.contains(&w)
+            && sides.contains(&h)
+            && x + w <= 1.0001
+            && y + h <= 1.0001
+            && (0.0..=100.).contains(&self.x)
+            && (0.0..=100.).contains(&self.y)
+            && inputs::SIZES.contains(&self.size)
+    }
+    /// How round its corners are at this size.
+    pub fn corner(&self, w: f32, h: f32) -> f32 {
+        w.min(h) * if self.round { 0.5 } else { 0.06 }
+    }
+}
 /// How a finished video for sharing differs from the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -342,6 +402,12 @@ pub struct Look {
     pub cam: Option<webcam::Place>,
     /// Fade out at the end.
     pub ending: bool,
+    /// Parts of the game that show again somewhere else.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cutouts: Vec<Cutout>,
+    /// Only this part of the recording, at this size. For drawing cutouts.
+    #[serde(skip)]
+    pub cut: Option<([f32; 4], (i64, i64))>,
     /// Everything over the picture is drawn in black. For light maps.
     #[serde(skip)]
     pub blank: bool,
@@ -373,6 +439,8 @@ impl Default for Look {
             keys: None,
             cam: None,
             ending: false,
+            cutouts: vec![],
+            cut: None,
             blank: false,
         }
     }
@@ -452,6 +520,8 @@ impl Look {
             && self.layers.iter().all(Layer::fits)
             && self.keys.as_ref().is_none_or(inputs::Place::fits)
             && self.cam.as_ref().is_none_or(webcam::Place::fits)
+            && self.cutouts.len() <= MOST_CUTOUTS
+            && self.cutouts.iter().all(Cutout::fits)
     }
 }
 
