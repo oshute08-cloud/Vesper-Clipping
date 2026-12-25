@@ -107,6 +107,51 @@ pub fn signal(session: &str, action: &str, on: bool) -> bool {
 /// Seconds that a clip has at least.
 const LEAST: i64 = 5;
 
+/// A queue that forgets its oldest entry, so a long session stays small.
+fn push<T>(queue: &mut VecDeque<T>, value: T) {
+    if queue.len() >= 512 {
+        queue.pop_front();
+    }
+    queue.push_back(value);
+}
+
+/// Which clips were asked for with the short key. A clip can wait behind
+/// another one, so each press is matched with the answer to its own request.
+#[derive(Default)]
+struct Wishes {
+    /// When the short key was pressed.
+    asked: VecDeque<i64>,
+    /// The frame of every request, short or not, that capture turned down.
+    refused: VecDeque<i64>,
+}
+impl Wishes {
+    /// Whether the clip of the request made at `mark` should be short. Clips
+    /// arrive in the order of their requests, and `last` is their frame.
+    fn take(&mut self, last: i64, mark: i64, origin: i64, clock: i64, fps: i64) -> bool {
+        // The frame that capture picks for this moment, as in `coveringSlot`.
+        let slot = |at: i64| {
+            let passed = i128::from(at - origin) * i128::from(fps);
+            if passed < 0 {
+                return -1;
+            }
+            ((passed + i128::from(clock) - 1) / i128::from(clock)) as i64
+        };
+        let mut short = false;
+        let refused = &self.refused;
+        self.asked.retain(|at| {
+            let turned_down = |end: i64| refused.iter().any(|r| (slot(*at)..end).contains(r));
+            if *at <= mark {
+                short |= !turned_down(last);
+                return false;
+            }
+            // A second press within the same frame gets no clip of its own.
+            !turned_down(last + 1)
+        });
+        self.refused.retain(|r| *r > last);
+        short
+    }
+}
+
 pub struct Extras {
     session: String,
     keys: Vec<(&'static str, u32)>,
@@ -127,7 +172,7 @@ pub struct Extras {
     notes: Option<PathBuf>,
     marks: Mutex<VecDeque<i64>>,
     pub muted: Arc<AtomicBool>,
-    short: AtomicBool,
+    wishes: Mutex<Wishes>,
     listener: AtomicU32,
     /// Counts sounds. Only the newest one that waits is played.
     sounds: AtomicU64,
@@ -159,7 +204,7 @@ impl Extras {
             notes: std::env::var_os("VESPER_NOTES").map(PathBuf::from),
             marks: Mutex::default(),
             muted: Arc::default(),
-            short: AtomicBool::new(false),
+            wishes: Mutex::default(),
             listener: AtomicU32::new(0),
             sounds: AtomicU64::new(0),
         }
@@ -266,12 +311,7 @@ impl Extras {
     fn act(&self, name: &str, event: &dyn Fn(&str)) {
         match name {
             "mark" => {
-                let mut marks = self.marks.lock().unwrap();
-                marks.push_back(ticks());
-                if marks.len() > 512 {
-                    marks.pop_front();
-                }
-                drop(marks);
+                push(&mut self.marks.lock().unwrap(), ticks());
                 event("mark");
                 self.play("mark");
             }
@@ -281,9 +321,11 @@ impl Extras {
                 self.play(if muted { "mute" } else { "unmute" });
             }
             "short" => {
-                self.short.store(true, Ordering::Relaxed);
+                // Before the signal, so the request is never the older one.
+                let at = ticks();
+                push(&mut self.wishes.lock().unwrap().asked, at);
                 if !signal(&self.session, "save", true) {
-                    self.short.store(false, Ordering::Relaxed);
+                    self.wishes.lock().unwrap().asked.retain(|a| *a != at);
                     self.play("refused");
                 }
             }
@@ -352,20 +394,32 @@ impl Extras {
             "part-off" | "part-timed" => self.play("record-off"),
             "save-failed" | "low-space" | "part-failed" | "part-lost" | "part-interrupted"
             | "elsewhere" | "failed" | "shot-failed" => self.play("refused"),
-            other if other.starts_with("request ") => {
-                self.short.store(false, Ordering::Relaxed);
-                self.play("refused");
-            }
+            other if other.starts_with("request ") => self.play("refused"),
             _ => {}
         }
     }
 
-    /// The first frame to keep, for a save asked for with the short key.
-    pub fn shorten(&self, first: i64, last: i64, fps: i64) -> i64 {
+    /// Capture turned down a request for a clip that would end at this frame.
+    pub fn refuse(&self, slot: i64) {
+        push(&mut self.wishes.lock().unwrap().refused, slot);
+    }
+    /// Frame numbers begin again with every capture process, and requests to
+    /// the last one get no answer any more.
+    pub fn restart(&self) {
+        self.covered(-1);
+        *self.wishes.lock().unwrap() = Wishes::default();
+    }
+    /// Whether the clip requested at `mark` was asked for with the short key.
+    pub fn is_short(&self, last: i64, mark: i64, origin: i64, clock: i64, fps: i64) -> bool {
+        let mut wishes = self.wishes.lock().unwrap();
+        wishes.take(last, mark, origin, clock, fps)
+    }
+    /// The first frame of a clip to keep.
+    pub fn shorten(&self, first: i64, last: i64, fps: i64, short: bool) -> i64 {
         // The last whole second that begins at least this long before the end.
         let back = |seconds: i64| (last + 1 - seconds * fps).max(0) / fps * fps;
         let mut from = first;
-        if self.short.swap(false, Ordering::Relaxed) {
+        if short {
             from = from.max(back(self.short_seconds));
         }
         if self.fresh {
@@ -438,27 +492,78 @@ mod tests {
     #[test]
     fn a_short_clip_starts_on_a_whole_second() {
         let extras = Extras::new("none");
-        assert_eq!(extras.shorten(0, 7205, 120), 0);
-        extras.short.store(true, Ordering::Relaxed);
-        assert_eq!(extras.shorten(0, 7205, 120), 5400);
-        assert_eq!(extras.shorten(0, 7205, 120), 0);
-        extras.short.store(true, Ordering::Relaxed);
-        assert_eq!(extras.shorten(0, 500, 120), 0);
+        assert_eq!(extras.shorten(0, 7205, 120, false), 0);
+        assert_eq!(extras.shorten(0, 7205, 120, true), 5400);
+        assert_eq!(extras.shorten(0, 500, 120, true), 0);
+    }
+    /// Frames of ten ticks each, from a start at tick 1000.
+    fn short(extras: &Extras, mark: i64) -> bool {
+        extras.is_short((mark - 1000 + 9) / 10, mark, 1000, 1000, 100)
+    }
+    fn press(extras: &Extras, at: i64) {
+        extras.wishes.lock().unwrap().asked.push_back(at);
+    }
+    #[test]
+    fn only_the_clip_of_the_short_key_is_short() {
+        let extras = Extras::new("none");
+        // A full clip and then a short one, before either of them is read.
+        press(&extras, 1500);
+        assert_eq!([1200, 1503].map(|mark| short(&extras, mark)), [false, true]);
+        // The other way round, and then nothing is left over.
+        press(&extras, 2000);
+        assert_eq!(
+            [2002, 2300, 2600].map(|mark| short(&extras, mark)),
+            [true, false, false]
+        );
+        // Two short ones.
+        press(&extras, 3000);
+        press(&extras, 3100);
+        assert_eq!([3001, 3101].map(|mark| short(&extras, mark)), [true, true]);
+    }
+    #[test]
+    fn a_refused_request_only_ends_its_own_wish() {
+        let extras = Extras::new("none");
+        press(&extras, 1500);
+        extras.refuse(51);
+        assert!(!short(&extras, 1700));
+        // Refused before the start, where every frame is -1.
+        press(&extras, 990);
+        extras.refuse(-1);
+        assert!(!short(&extras, 1800));
+        // A full one is refused while the short one is still being written.
+        press(&extras, 2000);
+        extras.refuse(130);
+        assert!(short(&extras, 2005) && !short(&extras, 2500));
+        // Both within one frame give a single clip, the first. Its refusal
+        // can be heard before or after that clip.
+        press(&extras, 3005);
+        extras.refuse(201);
+        assert!(!short(&extras, 3002) && !short(&extras, 3500));
+        press(&extras, 4005);
+        assert!(!short(&extras, 4002));
+        extras.refuse(301);
+        assert!(!short(&extras, 4500));
+        press(&extras, 5000);
+        extras.restart();
+        assert!(!short(&extras, 5002));
+        // Without a session there is no request.
+        extras.act("short", &|_| {});
+        assert!(extras.wishes.lock().unwrap().asked.is_empty());
     }
     #[test]
     fn clips_do_not_repeat_the_last_one_unless_they_get_too_short() {
         let mut extras = Extras::new("test");
         extras.covered(1199);
-        assert_eq!(extras.shorten(0, 3599, 60), 0);
+        assert_eq!(extras.shorten(0, 3599, 60, false), 0);
         extras.fresh = true;
-        assert_eq!(extras.shorten(0, 3599, 60), 1200);
+        assert_eq!(extras.shorten(0, 3599, 60, false), 1200);
         extras.covered(3500);
-        assert_eq!(extras.shorten(0, 3599, 60), 3300);
+        assert_eq!(extras.shorten(0, 3599, 60, false), 3300);
         // The replay may have started again since.
-        assert_eq!(extras.shorten(3420, 3599, 60), 3420);
+        assert_eq!(extras.shorten(3420, 3599, 60, false), 3420);
         // A new capture process counts from zero again.
         extras.covered(-1);
-        assert_eq!(extras.shorten(0, 1799, 60), 0);
+        assert_eq!(extras.shorten(0, 1799, 60, false), 0);
     }
     #[test]
     fn bookmarks_become_notes() {

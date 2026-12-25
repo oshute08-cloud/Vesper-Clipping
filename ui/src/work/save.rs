@@ -444,7 +444,8 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
         let kept = if part {
             first
         } else {
-            job.extras.shorten(first, last, fps)
+            let short = job.extras.is_short(last, mark, origin, clock, fps);
+            job.extras.shorten(first, last, fps, short)
         };
         let name = if part {
             format!("Recording-{}-{first}-{last}.mp4", job.id)
