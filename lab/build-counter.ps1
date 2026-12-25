@@ -28,6 +28,12 @@ try {
     if ($LASTEXITCODE) {throw "Picture tool build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\chart.cpp /Fo:target\release\chart.obj /Fe:target\release\chart.exe d3d11.lib windowsapp.lib d3dcompiler.lib"
     if ($LASTEXITCODE) {throw "Chart build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\tone_test.cpp /Fo:target\release\tone_test.obj /Fe:target\release\tone_test.exe d3d11.lib dxgi.lib user32.lib windowsapp.lib d3dcompiler.lib"
+    if ($LASTEXITCODE) {throw "HDR test build failed ($LASTEXITCODE)"}
+    & .\target\release\tone_test.exe
+    if ($LASTEXITCODE) {throw "HDR test failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\hdr_strip.cpp /Fo:target\release\hdr_strip.obj /Fe:target\release\hdr_strip.exe d3d11.lib dxgi.lib user32.lib windowsapp.lib d3dcompiler.lib"
+    if ($LASTEXITCODE) {throw "HDR strip build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\replay_test.cpp /Fo:target\release\replay_test.obj /Fe:target\release\replay_test.exe"
     if ($LASTEXITCODE) {throw "Replay test build failed ($LASTEXITCODE)"}
     & .\target\release\replay_test.exe

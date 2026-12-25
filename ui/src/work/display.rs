@@ -1,5 +1,5 @@
-//! Whether Windows shows a screen in HDR. Capture is SDR, so its colours look
-//! pale then.
+//! Whether Windows shows a screen in HDR, for the check of this PC. Capture
+//! looks for itself, see lab/tone.h.
 use windows_sys::Win32::{Devices::Display::*, Foundation::ERROR_SUCCESS};
 
 /// The bits of DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO.

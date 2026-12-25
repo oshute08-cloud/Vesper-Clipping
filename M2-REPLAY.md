@@ -167,5 +167,12 @@ A broken transport, loss of the original source or exhausted history still ends 
 - **One part of a recording cannot be saved**: the recording goes on, and a note says that a part is missing. It ends after three in a row, or when the disk is full.
 - **A program that fills a sound track is not open yet**: every part of a recording still gets that track, silent, so the parts can be joined.
 - **No game is open**: capture stays on the desktop with one source. Until 25 December 2026 it opened a new one about six times a second (62 times in 10 seconds), and each took up to 104 ms.
-- **HDR is on in Windows**: capture is SDR, so clips look pale. A note says so when capture starts, and Settings → This PC lists it. Vesper does not convert HDR yet.
 - **The microphone records pure silence** for a clip of ten seconds or more, for example because it is switched off at the cable: a note says so, once per session. A quiet room is far louder than that.
+
+## HDR screens
+
+On a screen in HDR mode, capture takes the linear HDR frames and turns them into ordinary colours itself (`lab/tone.h`). Without that, Windows does it, which is right for ordinary windows but turns real HDR content white: in the test, grey at half of white and a bright orange both came out as white.
+
+While nothing is brighter than white, nothing changes. When something is, light above 85% of white is pressed into the rest by its strongest colour, so it keeps its hue. How bright the picture gets is measured every 24 frames, followed quickly upwards and slowly down. Clips stay SDR.
+
+`lab/tone_test.cpp` checks the maths with made up frames. `lab/hdr_check.py --hdr` switches the main screen to HDR for about half a minute, captures known colours and switches it back. On 25 December 2026 ordinary colours came back within 2 levels of 255, as on an SDR screen. This was the desktop of one screen. HDR games and capturing a single window on an HDR screen are not tested, and the extra cost is not measured.

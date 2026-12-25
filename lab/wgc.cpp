@@ -197,10 +197,10 @@ int wmain(int argc, wchar_t** argv) try {
     if (switching) {
         sources = std::make_unique<SourceSwitch>(window,pid,f,interval,hz,gameFirst,
             inspectable.as<dx::Direct3D11::IDirect3DDevice>(),signal,
-            [&](int w,int h,bool desktop) {
+            [&](int w,int h,bool desktop,std::optional<HdrScreen> hdr) {
                 // Show the whole screen. A game crop makes no sense there.
                 auto made=std::make_shared<Conversion>(d3d,w,h,true,slots,mode,0u,true,hz,
-                    desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true);
+                    desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true,hdr);
                 if (previewReady) made->subscribe(preview);
                 if (liveReady) made->subscribeLive(liveView);
                 if (airReady) made->subscribeAir(airView);

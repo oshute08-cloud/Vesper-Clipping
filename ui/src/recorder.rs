@@ -1069,9 +1069,6 @@ impl Recorder {
                     }
                     .into();
                 }
-                "hdr" => {
-                    self.status = "HDR is on in Windows · Clips will look pale".into();
-                }
                 "mic-silent" => {
                     self.status = "Saved · Your microphone recorded only silence".into();
                 }

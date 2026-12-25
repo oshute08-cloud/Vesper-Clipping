@@ -331,7 +331,6 @@ impl Extras {
             "part-interrupted" => ("Recording interrupted", Bad),
             "elsewhere" => ("Clip folder missing, saved in Videos", Bad),
             "failed" => ("Capture has stopped", Bad),
-            "hdr" => ("HDR is on, clips will look pale", Bad),
             "mic-silent" => ("Your microphone is silent", Bad),
             "shot-failed" => ("Could not save the screenshot", Bad),
             m if m.starts_with("ready Vesper-") => ("Clip saved", Good),

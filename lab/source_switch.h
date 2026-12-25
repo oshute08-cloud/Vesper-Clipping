@@ -8,7 +8,7 @@
 // so the replay timeline has no gap. Everything runs on the capture thread.
 class SourceSwitch {
 public:
-    using Build = std::function<std::shared_ptr<Conversion>(int width,int height,bool desktop)>;
+    using Build = std::function<std::shared_ptr<Conversion>(int width,int height,bool desktop,std::optional<HdrScreen> hdr)>;
     using Size = winrt::Windows::Graphics::SizeInt32;
 private:
     struct Source {
@@ -16,6 +16,7 @@ private:
         const HWND window;
         HMONITOR monitor{};
         Size size{};
+        bool hdr{};
         std::shared_ptr<Conversion> gpu;
         cap::GraphicsCaptureItem item{nullptr};
         cap::Direct3D11CaptureFramePool pool{nullptr};
@@ -31,7 +32,7 @@ private:
             try { if (pool) pool.Close(); } catch (...) {}
         }
     };
-    struct Cached { Size size{}; std::shared_ptr<Conversion> gpu; };
+    struct Cached { Size size{}; std::optional<HdrScreen> hdr; std::shared_ptr<Conversion> gpu; };
     // Both are empty while no game is open. The desktop is shown then.
     HWND window;
     DWORD pid;
@@ -44,6 +45,7 @@ private:
     std::array<Cached,2> cache;
     std::unique_ptr<Source> active, pending;
     HMONITOR monitor{};
+    winrt::com_ptr<IDXGIFactory1> screens;
     Size hint{};
     bool hintDesktop{}, target{}, proposed{}, announced{}, lastView{};
     Tick proposedAt{}, nextCheck{}, retryAt{}, lostAt{};
@@ -113,14 +115,20 @@ private:
         if (s->size.Width<320 || s->size.Height<180 || s->size.Width>16384 || s->size.Height>16384)
             throw std::runtime_error("Source size unavailable");
         auto& kept=cache[desktop];
-        if (!kept.gpu || kept.size!=s->size) {
+        const auto hdr=hdrScreen(desktop ? s->monitor : MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST));
+        s->hdr=hdr.has_value();
+        const bool alike=hdr.has_value()==kept.hdr.has_value() &&
+            (!hdr || (hdr->white==kept.hdr->white && hdr->peak==kept.hdr->peak));
+        if (!kept.gpu || kept.size!=s->size || !alike) {
             kept.gpu=nullptr;
-            kept.gpu=build(s->size.Width,s->size.Height,desktop);
+            kept.gpu=build(s->size.Width,s->size.Height,desktop,hdr);
             kept.size=s->size;
+            kept.hdr=hdr;
         }
         s->gpu=kept.gpu;
         s->pool=cap::Direct3D11CaptureFramePool::CreateFreeThreaded(device,
-            dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,desktop ? 3 : 2,s->size);
+            hdr ? dx::DirectXPixelFormat::R16G16B16A16Float : dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            desktop ? 3 : 2,s->size);
         s->session=s->pool.CreateCaptureSession(s->item);
         wchar_t shown[2];
         const bool hidden=GetEnvironmentVariableW(L"VESPER_CURSOR",shown,2)==1 && shown[0]==L'0';
@@ -232,6 +240,15 @@ public:
         else if (!lostAt) lostAt=t;
         else if (t-lostAt>5*frequency) return false;
         locate();
+        // HDR can be switched on and off while capture runs. Windows says when
+        // the screens have changed, which is almost never.
+        if (!screens || !screens->IsCurrent()) {
+            const bool first=!screens;
+            screens=nullptr;
+            winrt::check_hresult(CreateDXGIFactory1(IID_PPV_ARGS(screens.put())));
+            const auto place=active->desktop ? active->monitor : MonitorFromWindow(active->window,MONITOR_DEFAULTTONEAREST);
+            if (!first && hdrScreen(place).has_value()!=active->hdr) active->stale=true;
+        }
         // An unplugged monitor gives no more frames, so take another one.
         MONITORINFO info{sizeof(info)};
         if (monitor && active->desktop && !GetMonitorInfoW(monitor,&info)) monitor=nullptr;
@@ -263,7 +280,7 @@ public:
     }
     void close() { pending.reset(); active.reset(); }
     void report() const {
-        printf("\"view_switches\":%u,\"switch_failures\":%u,\"source_opens\":%u,\"slowest_switch_ms\":%.2f,",
-               switches,failures,opens,slowest*1000.0/frequency);
+        printf("\"view_switches\":%u,\"switch_failures\":%u,\"source_opens\":%u,\"hdr\":%s,\"slowest_switch_ms\":%.2f,",
+               switches,failures,opens,cache[0].hdr||cache[1].hdr ? "true" : "false",slowest*1000.0/frequency);
     }
 };

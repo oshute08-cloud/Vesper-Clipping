@@ -5,6 +5,7 @@
 #include "shutter.h"
 #include "preview_sender.h"
 #include "clip_image.h"
+#include "tone.h"
 
 // One owned input in the acquisition control. The paced path adds a lookahead slot.
 // Encoder outputs are independent. The caller must reclaim a slot before reuse.
@@ -26,6 +27,8 @@ class Conversion {
     Shutter* shutter=nullptr;
     PreviewSender* live{}; PreviewSender* air{};
     std::unique_ptr<ClipImage> image;
+    // Only for a source on an HDR screen.
+    std::unique_ptr<ToneMap> tone;
     RECT crop{};
 public:
     // Point both viewers at this source once its first frame is encoded.
@@ -51,7 +54,7 @@ public:
                unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false,
                unsigned hz = 120, std::array<int,4> layout = {0,100,50,50},
                const std::filesystem::path& logo = {}, const Conversion* shared = nullptr,
-               bool adaptive = false) {
+               bool adaptive = false, std::optional<HdrScreen> hdr = {}) {
         const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3]);
         crop = frame.source;
         using winrt::check_hresult;
@@ -95,11 +98,16 @@ public:
             image=std::make_unique<ClipImage>(device.get(),frame,logo);
             texture.BindFlags|=D3D11_BIND_RENDER_TARGET;
         }
+        if (hdr) {
+            tone=std::make_unique<ToneMap>(device.get(),*hdr,width,height);
+            texture.BindFlags|=D3D11_BIND_RENDER_TARGET;
+        }
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
         in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         for (int i = 0; i < (buffered ? 3 : paced ? 2 : 1); ++i) {
             check_hresult(device->CreateTexture2D(&texture, nullptr, input[i].put()));
             if (image) image->bind(device.get(),i,input[i].get());
+            if (tone) tone->bind(device.get(),i,input[i].get());
             if (scale) scale->input(device.get(),i,input[i].get());
             else check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
         }
@@ -142,8 +150,14 @@ public:
         D3D11_TEXTURE2D_DESC actual{};
         surface->GetDesc(&actual);
         if (actual.Width < box.right || actual.Height < box.bottom ||
-            actual.Format != DXGI_FORMAT_B8G8R8A8_UNORM || actual.SampleDesc.Count != 1)
+            actual.Format != (tone ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM) ||
+            actual.SampleDesc.Count != 1)
             throw std::runtime_error("Unexpected WGC texture");
+        if (tone) {
+            tone->draw(context.get(),surface.get(),index,box.right+(box.right&1),box.bottom);
+            if (image) image->copied(index);
+            return;
+        }
         context->CopySubresourceRegion(input.at(index).get(), 0, 0, 0, 0, surface.get(), 0, &box);
         if (image) image->copied(index);
         if (box.right & 1) {

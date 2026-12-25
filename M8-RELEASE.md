@@ -34,7 +34,7 @@ The installer checks every program file against `package.json` before it copies,
 
 - Another PC, a clean Windows installation, Windows 10, or any other graphics card. Vesper needs an NVIDIA card.
 - The Start menu entries and the entry in Windows' app list.
-- HDR, AMD and Intel, which need hardware that was not available. HEVC and AV1 recording were measured and [did not earn a place](CAPTURE-PERFORMANCE.md). Studio can export AV1.
+- AMD and Intel, which need hardware that was not available. [HDR screens](M2-REPLAY.md#hdr-screens) are converted to ordinary colours, and clips stay SDR. HEVC and AV1 recording were measured and [did not earn a place](CAPTURE-PERFORMANCE.md). Studio can export AV1.
 - A capture from the installed copy during a real game.
 
 ## One language for the work outside the window

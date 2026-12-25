@@ -94,4 +94,4 @@ HEVC moved the score by less than half a point. AV1 gained up to 1.2 points and 
 
 With replay running and another window in front, the window drew twice a second and used 0.3 to 0.8% of one core and 152 MB. Closing it to the tray leaves 6 MB. Encoder options are measured in [Settings](SETTINGS.md).
 
-HDR, AMD and Intel stay open. This PC has no such graphics card, and no HDR capture was attempted, so nothing here could be verified.
+AMD and Intel stay open, since this PC has no such graphics card. HDR screens are described in M2-REPLAY.md. What their conversion costs was not measured.

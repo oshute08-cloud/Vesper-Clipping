@@ -90,9 +90,9 @@ fn check(clips: &Path) -> Vec<Point> {
     let build = windows_build();
     // Windows 11 can capture without the yellow border.
     add("Windows", build >= 19041, format!("build {build}"));
-    let hdr = display::hdr();
-    let detail = if hdr { "on, so clips look pale" } else { "off" };
-    add("HDR", !hdr, detail.into());
+    // Capture turns it into ordinary colours, so neither is a problem.
+    let hdr = if display::hdr() { "on" } else { "off" };
+    add("HDR", true, hdr.into());
     for (name, codec) in CODECS {
         let args = format!(
             "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {codec} -f null -"
