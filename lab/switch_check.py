@@ -51,7 +51,7 @@ def judge(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--clip', type=Path)
-    parser.add_argument('--switches', type=int, default=400)  # Memory settles after about 250.
+    parser.add_argument('--switches', type=int, default=400)
     args = parser.parse_args()
     clip = args.clip or max((Path.home()/'Videos/Vesper').glob('*.mp4'), key=lambda p: p.stat().st_mtime)
     runs = ROOT/'runs'
@@ -60,10 +60,11 @@ def main():
     env = dict(os.environ, VESPER_REVIEW_DIR=str(out), VESPER_REVIEW_CLIP=str(clip.resolve()),
                VESPER_REVIEW_CYCLE=str(args.switches))
     hidden = sp.STARTUPINFO(dwFlags=sp.STARTF_USESHOWWINDOW, wShowWindow=0)
-    code = sp.run([ROOT/'target/release/Vesper.exe'], env=env, startupinfo=hidden,
-                  timeout=60+2*args.switches).returncode
-    if code:
-        raise SystemExit(f'Vesper exited with {code}')
+    done = sp.run([ROOT/'target/release/Vesper.exe'], env=env, startupinfo=hidden, stdout=sp.DEVNULL,
+                  stderr=sp.PIPE, timeout=60+2*args.switches)
+    if done.returncode:
+        print(done.stderr.decode(errors='replace')[-4000:])
+        raise SystemExit(f'Vesper exited with {done.returncode}')
     with open(out/'switches.csv', newline='') as f:
         rows = list(csv.DictReader(f))
     for phase in dict.fromkeys(r['phase'] for r in rows):

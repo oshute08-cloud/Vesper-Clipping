@@ -66,7 +66,7 @@ impl Press {
                 (glow::FRAGMENT_SHADER, FRAGMENT),
             ] {
                 let shader = gl.create_shader(kind).ok()?;
-                gl.shader_source(shader, &format!("#version 330\\n{source}"));
+                gl.shader_source(shader, &format!("#version 330\n{source}"));
                 gl.compile_shader(shader);
                 if !gl.get_shader_compile_status(shader) {
                     eprintln!("Grade shader: {}", gl.get_shader_info_log(shader));
@@ -255,6 +255,10 @@ impl Screen {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
+    }
+    /// Whether this PC could not draw grades.
+    pub fn colourless(&self) -> bool {
+        self.broken
     }
     /// Use this grade from now on. Changes the picture that is already shown.
     pub fn grade(&mut self, shown: &crate::grade::Shown) {

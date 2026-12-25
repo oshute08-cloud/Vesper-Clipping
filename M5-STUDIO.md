@@ -48,6 +48,7 @@ A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes th
 - **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black, flash or blend). A blend lets the piece before run on for half a second under the new one while it fades. The length of the video stays the same. A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
 - While playing, a second muted player waits on the first frame of the next piece from 2.5 seconds before a cut. The change takes about 12 ms, where one player needed up to 94 ms. It closes when playback stops. Very short pieces can still use the slower way.
 - Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
+- **Known problem:** each clip opened in Studio or Library leaves about 0.3 MB of private memory behind until Vesper restarts. On 25 December 2026 `switch_check.py` failed on this at 400 switches (12.9 MB against a limit of 12) and at 800 (30.7 MB). It stayed flat when no clip was opened. The growth is not in the process heaps or in handles, and a small program that only opens clips with Windows' player does not show it. The cause is not known. Earlier runs passed because their test edit shrank on every visit, so do not compare with them.
 
 ## Several clips on one timeline
 

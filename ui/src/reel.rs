@@ -161,6 +161,9 @@ impl App {
             })
         });
         if let Some(image) = shot {
+            // The picture would look fine, only without its colours.
+            let colourless = self.cinema.as_ref().is_some_and(|c| c.colourless());
+            assert!(!colourless, "the grade shader failed");
             let bytes: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
             image::save_buffer(
                 dir.join(format!(

@@ -977,12 +977,14 @@ impl Studio {
     }
     /// Get the start of the next piece ready before playback reaches it.
     fn prepare(&mut self) {
-        let next = self.on.map_or(0, |i| i + 1);
         let (Some(p), Some(movie)) = (&self.project, &self.movie) else {
             return;
         };
-        let cut = self.on.is_some_and(|i| {
-            let [_, end] = p.edit.spans.get(i).copied().unwrap_or_default();
+        // An undo can leave fewer pieces than there were.
+        let on = self.on.filter(|i| *i < p.edit.spans.len());
+        let next = on.map_or(0, |i| i + 1);
+        let cut = on.is_some_and(|i| {
+            let [_, end] = p.edit.spans[i];
             let left = (end as f64 - movie.head()) / f64::from(p.clip.fps) / p.edit.speed(i);
             next < p.edit.spans.len() && !p.edit.joins(next) && left < AHEAD
         });
@@ -1067,7 +1069,10 @@ impl Studio {
             self.waves.len() == p.clip.names.len() && self.waves.iter().all(|w| !w.is_empty())
         });
         if ready && self.project.as_ref().unwrap().undo.is_empty() {
+            // Always the same edit, also when the last one was saved.
+            let frames = self.project.as_ref().unwrap().clip.frames;
             self.change(|e| {
+                e.set_spans(vec![[0, frames]]);
                 let n = e.len();
                 e.start_at(n / 20);
                 e.split(n / 3);
