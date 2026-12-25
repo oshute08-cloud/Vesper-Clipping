@@ -1,5 +1,5 @@
 //! Optional shortcuts and sounds around a capture session. All off until the
-//! user sets them. The capture supervisor in lab/extras.py does the work.
+//! user sets them. work/shortcuts.rs does the work.
 use super::hotkey::Hotkey;
 use serde::{Deserialize, Serialize};
 use std::process::Command;

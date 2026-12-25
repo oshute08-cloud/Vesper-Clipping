@@ -90,4 +90,8 @@ Tested and not adopted. Three 12-second excerpts at 1080p60 were encoded with ea
 
 HEVC moved the score by less than half a point. AV1 gained up to 1.2 points and used 4 to 13% more data to do it. Neither saves replay memory at the same quality. Both would make clips harder to open in Windows and in editors. Slower AV1 exports do gain, so Studio offers them.
 
+## The window at rest · 25 December 2026
+
+With replay running and another window in front, the window drew twice a second and used 0.3 to 0.8% of one core and 152 MB. Closing it to the tray leaves 6 MB. Encoder options are measured in [Settings](SETTINGS.md).
+
 HDR, AMD and Intel stay open. This PC has no such graphics card, and no HDR capture was attempted, so nothing here could be verified.

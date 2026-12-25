@@ -9,6 +9,8 @@ mod chrome;
 mod cinema;
 #[cfg(windows)]
 mod clip_image;
+#[cfg(windows)]
+mod cost;
 mod density;
 #[cfg(windows)]
 mod details;
@@ -391,6 +393,9 @@ struct App {
     /// Whether Vesper starts with Windows, and when that was read.
     #[serde(skip)]
     starts: Option<(bool, f64)>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    cost: cost::Cost,
     /// A storage limit that waits for a second press.
     #[cfg(windows)]
     pending_limit: Option<Option<u32>>,
@@ -529,6 +534,8 @@ impl App {
             section: 0,
             section_since: 0.,
             starts: None,
+            #[cfg(windows)]
+            cost: cost::Cost::default(),
             #[cfg(windows)]
             pending_limit: None,
             start: Instant::now(),

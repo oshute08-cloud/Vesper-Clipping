@@ -378,6 +378,10 @@ impl Recorder {
             self.feedback = Some((Instant::now(), "Could not save capture preferences".into()));
         }
     }
+    /// The process that runs the capture, or 0.
+    pub fn process(&self) -> u32 {
+        if self.active { self.worker } else { 0 }
+    }
     pub fn route(&self, i: usize) -> bool {
         self.routes.0[i]
     }

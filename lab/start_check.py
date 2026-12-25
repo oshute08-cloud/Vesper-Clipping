@@ -43,7 +43,11 @@ def main():
         assert sp.run([EXE, '--tray'], env=env, cwd=ROOT, timeout=10).returncode == 0
         time.sleep(1)
         assert len(views()) == 2 and tray.poll() is None, family(tray.pid)
-        print('Open:', {exe: f'{usage(pid)[1]:.0f} MB' for pid, exe in family(tray.pid).items()})
+        before = {pid: usage(pid)[0] for pid in family(tray.pid)}
+        time.sleep(10)
+        for pid, exe in family(tray.pid).items():
+            cpu, private = usage(pid)
+            print(f'    Open: {exe:12} {(cpu-before.get(pid, cpu))*10:5.1f}% of one core  {private:4.0f} MB')
     finally:
         left = family(tray.pid)
         tray.kill()

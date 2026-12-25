@@ -696,7 +696,37 @@ impl App {
                 self.care = Some((task, job));
             }
         }
+        // Renders for review keep the same numbers every time.
+        if self.saves() {
+            let now = rows.ui.input(|i| i.time);
+            self.cost.look(now, self.recorder.process());
+            rows.ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         let y = rows.y + 26.;
+        text(rows.ui, rows.x, y, "Vesper uses right now", 18., WHITE);
+        let known = self.cost.known;
+        for (i, (name, part)) in [
+            ("Recording", self.cost.recorder),
+            ("This window", self.cost.window),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = y + 32. + i as f32 * 28.;
+            text(rows.ui, rows.x, y, name, 16., MUTED);
+            let value = if part.megabytes == 0. {
+                "Nothing. Capture is off.".into()
+            } else if known {
+                format!(
+                    "{:.1}% of the processor   ·   {:.0} MB",
+                    part.cpu, part.megabytes
+                )
+            } else {
+                format!("{:.0} MB", part.megabytes)
+            };
+            text(rows.ui, rows.x + 170., y, value, 16., WHITE);
+        }
+        let y = y + 112.;
         text(
             rows.ui,
             rows.x,
