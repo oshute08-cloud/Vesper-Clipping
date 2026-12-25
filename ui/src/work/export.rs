@@ -484,35 +484,47 @@ fn finished(
         }
     }
     let mut label = "[heard]";
-    if let Some(song) = &look.song {
-        require(song.fits() && song.file.is_file(), "The song is missing")?;
-        inputs.extend(words("-vn -protocol_whitelist file"));
-        if song.from > 0. {
-            inputs.extend(words(&format!("-ss {:.3}", song.from)));
-        }
-        inputs.extend(["-i".into(), song.file.clone().into_os_string()]);
-        let start = f64::from(song.at).min(seconds);
-        let length = seconds - start;
-        let rise = if song.at > 0. { 0.15 } else { 0.02 };
-        let fall = f64::from(song.fade).min(length);
-        let delay = (start * 1000.) as i64;
-        graph.push(format!(
-            "[{next}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,\
-             atrim=duration={length:.3},afade=t=in:d={rise},\
-             afade=t=out:st={:.3}:d={:.3},volume={}:precision=float,adelay={delay}:all=1[song]",
-            length - fall,
-            fall.max(0.001),
-            f64::from(song.level) / 100.
-        ));
-        if heard {
-            let clip = f64::from(song.clip) / 100.;
+    if !look.songs.is_empty() {
+        let mut row = String::new();
+        for (i, song) in look.songs.iter().enumerate() {
+            require(song.fits() && song.file.is_file(), "The song is missing")?;
+            inputs.extend(words("-vn -protocol_whitelist file"));
+            if song.from > 0. {
+                inputs.extend(words(&format!("-ss {:.3}", song.from)));
+            }
+            inputs.extend(["-i".into(), song.file.clone().into_os_string()]);
+            // One that starts after the end is still read, but not heard.
+            let start = f64::from(song.at).min(seconds);
+            let length = (song.end(seconds) - start).max(0.001);
+            let rise = if song.at > 0. { 0.15 } else { 0.02 };
+            let fall = f64::from(song.fade).min(length);
+            let delay = (start * 1000.) as i64;
             graph.push(format!(
-                "[heard]volume={clip}:precision=float[under];[under][song]amix=inputs=2:\
-                 normalize=0:duration=first,alimiter=limit=0.95:latency=1[both]"
+                "[{}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 atrim=duration={length:.3},afade=t=in:d={rise},\
+                 afade=t=out:st={:.3}:d={:.3},volume={}:precision=float,\
+                 adelay={delay}:all=1[song{i}]",
+                next + i,
+                length - fall,
+                fall.max(0.001),
+                f64::from(song.level) / 100.
+            ));
+            row += &format!("[song{i}]");
+        }
+        let count = look.songs.len();
+        if heard {
+            // The clip gets as quiet as the strictest song asks.
+            let clip = look.songs.iter().map(|s| s.clip).min().unwrap_or(100);
+            graph.push(format!(
+                "[heard]volume={}:precision=float[under];[under]{row}amix=inputs={}:\
+                 normalize=0:duration=first,alimiter=limit=0.95:latency=1[both]",
+                f64::from(clip) / 100.,
+                count + 1
             ));
         } else {
             graph.push(format!(
-                "[song]apad=whole_dur={seconds:.3},alimiter=limit=0.95:latency=1[both]"
+                "{row}amix=inputs={count}:normalize=0,apad=whole_dur={seconds:.3},\
+                 alimiter=limit=0.95:latency=1[both]"
             ));
             heard = true;
         }

@@ -105,12 +105,13 @@ def paced(binary, source, folder):
     sp.run([FF, '-v', 'error', '-y', '-i', song, '-f', 's16le', tape], check=True, creationflags=HIDDEN)
     spans, speeds = [[0, 240], [240, 480], [480, 1440]], [100, 50, 200]
     sounds = [dict(name=n, muted=False, level=100) for n in NAMES]
-    look = dict(song={'file': str(song), 'from': .5, 'at': 1., 'level': 100, 'clip': 50, 'fade': 1.})
+    base = {'file': str(song), 'from': .5, 'at': 1., 'level': 100, 'clip': 50, 'fade': 1.}
+    look = dict(songs=[base, base | {'at': 4., 'from': 2.25, 'long': 2., 'level': 60, 'clip': 80}])
     made_by = export(dict(title='', source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
                           frames=FRAMES, spans=[[0, 1440]], copy=False, sounds=sounds, look=look,
                           parts=[dict(span=s, fades=[[0, 0]]*3, shot=dict(speed=v)) for s, v in zip(spans, speeds)]))
     order, result = folder/'order.json', folder/'heard.f32'
-    order.write_text(json.dumps(dict(source=str(source), heard=0, weights=[1, 1, .4], tape=str(tape), edit=dict(
+    order.write_text(json.dumps(dict(source=str(source), heard=0, weights=[1, 1, .4], tapes=[str(tape)]*2, edit=dict(
         spans=spans, sounds=sounds, fades=[[[0, 0]]*3]*3, shots=[dict(speed=v) for v in speeds], copy=False,
         share=True, look=look))))
     env = dict(os.environ, VESPER_LISTEN_ORDER=str(order), VESPER_LISTEN_OUT=str(result))

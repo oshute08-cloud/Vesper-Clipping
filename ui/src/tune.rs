@@ -13,7 +13,7 @@ use std::{
 /// Longer songs are cut for the preview. The export reads the file itself.
 const LONGEST: usize = 20 * 60;
 /// Decoded songs kept on disk. Each takes about 11 megabytes a minute.
-const KEPT: usize = 5;
+const KEPT: usize = 12;
 const RATE: usize = 48000;
 /// Peaks a second, as in the recorded tracks.
 const PEAKS: usize = moments::PEAKS;

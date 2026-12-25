@@ -82,6 +82,16 @@ impl Reel {
             return;
         };
         let elapsed = self.since.map_or(0., |s| s.elapsed().as_secs_f32());
+        // Fold the menu of sections away again.
+        if *name == "Studio-format" && elapsed < 0.1 {
+            input.events.push(Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
         // Click the speed control twice, then hold the timeline and creep.
         let mut pos = target.unwrap_or(pos2(-50., -50.));
         let press = match *name {

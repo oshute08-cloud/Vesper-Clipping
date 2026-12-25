@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -34,8 +35,8 @@ struct Song { int64_t at, from, end, rise, fall; float level, clip; };
 struct Plan {
     float gain[MOST]{};
     std::vector<Piece> pieces;
-    std::wstring tape;  // Raw 16-bit stereo. Empty without a song.
-    Song song{};
+    struct Sung { std::wstring tape; Song song; };  // Raw 16-bit stereo.
+    std::vector<Sung> songs;
     const Piece* piece(double source) const {
         for (const auto& p:pieces) if (source<double(p.to)) return &p;
         return pieces.empty() ? nullptr : &pieces.back();
@@ -309,40 +310,53 @@ class Tape {
     FILE* file{};
     int64_t at=-1;
     std::vector<int16_t> block;
-    float limit=1;
     void close() { if (file) fclose(file); file=nullptr; at=-1; }
 public:
+    Tape()=default;
+    Tape(const Tape&)=delete;
+    Tape& operator=(const Tape&)=delete;
     ~Tape() { close(); }
-    void mix(const Plan& plan, int64_t from, int count, float* out) {
-        if (path!=plan.tape) {
+    void add(const std::wstring& tape, const Song& s, int64_t from, int count, float* out) {
+        if (path!=tape) {
             close();
-            path=plan.tape;
-            if (!path.empty() && _wfopen_s(&file,path.c_str(),L"rb")) file=nullptr;
+            path=tape;
+            if (_wfopen_s(&file,path.c_str(),L"rb")) file=nullptr;
         }
-        if (!file) return;
-        const Song& s=plan.song;
         const int64_t start=std::max(from,s.at), end=std::min(from+count,s.end);
-        size_t got=0;
-        if (start<end) {
-            const int64_t place=s.from+start-s.at;
-            block.resize(size_t(end-start)*2);
-            if (place!=at && _fseeki64(file,place*4,SEEK_SET)) { close(); return; }
-            got=fread(block.data(),4,size_t(end-start),file);
-            at=place+int64_t(got);
+        if (!file || start>=end) return;
+        const int64_t place=s.from+start-s.at;
+        block.resize(size_t(end-start)*2);
+        if (place!=at && _fseeki64(file,place*4,SEEK_SET)) { close(); return; }
+        const auto got=int64_t(fread(block.data(),4,size_t(end-start),file));
+        at=place+got;
+        for (int64_t k=0;k<got;++k) {
+            const int64_t now=start+k;
+            float gain=s.level/32768;
+            if (now-s.at<s.rise) gain*=float(now-s.at)/s.rise;
+            if (s.end-now<s.fall) gain*=float(s.end-now)/s.fall;
+            out[(now-from)*2]+=block[size_t(k)*2]*gain;
+            out[(now-from)*2+1]+=block[size_t(k)*2+1]*gain;
+        }
+    }
+};
+// All songs over the clip, which gets as quiet as the strictest one asks.
+class Band {
+    std::vector<std::unique_ptr<Tape>> tapes;
+    float limit=1;
+public:
+    void mix(const Plan& plan, int64_t from, int count, float* out) {
+        tapes.resize(plan.songs.size());
+        if (tapes.empty()) return;
+        float under=2;
+        for (const auto& s:plan.songs) under=std::min(under,s.song.clip);
+        for (int i=0;i<count*2;++i) out[i]*=under;
+        for (size_t i=0;i<tapes.size();++i) {
+            if (!tapes[i]) tapes[i]=std::make_unique<Tape>();
+            tapes[i]->add(plan.songs[i].tape,plan.songs[i].song,from,count,out);
         }
         const float recover=1-std::exp(-1.f/(RATE*.05f));
         for (int i=0;i<count;++i) {
             float* o=out+size_t(i)*2;
-            o[0]*=s.clip;
-            o[1]*=s.clip;
-            const int64_t now=from+i, k=now-start;
-            if (k>=0 && k<int64_t(got)) {
-                float gain=s.level/32768;
-                if (now-s.at<s.rise) gain*=float(now-s.at)/s.rise;
-                if (s.end-now<s.fall) gain*=float(s.end-now)/s.fall;
-                o[0]+=block[size_t(k)*2]*gain;
-                o[1]+=block[size_t(k)*2+1]*gain;
-            }
             const float peak=std::max(std::abs(o[0]),std::abs(o[1]));
             limit=std::min(peak>.95f ? .95f/peak : 1.f,limit+(1-limit)*recover);
             o[0]*=limit;
@@ -422,10 +436,10 @@ public:
         std::copy(gain,gain+streams.size(),plan.gain);
         plan.pieces.assign(pieces,pieces+count);
     }
-    void sing(const wchar_t* tape, const Song* song) {
+    void sing(const wchar_t* const* tapes, const Song* songs, int count) {
         const std::lock_guard lock(guard);
-        plan.tape=tape ? tape : L"";
-        if (song) plan.song=*song;
+        plan.songs.clear();
+        for (int i=0;i<count;++i) plan.songs.push_back({tapes[i],songs[i]});
     }
     void follow(double at, bool on) {
         {
@@ -448,13 +462,13 @@ public:
         blend.settle(plan);
         // The same block size as playback, so jumps and joins are covered.
         Stretch sound(blend);
-        Tape tape;
+        Band band;
         sound.start(plan,double(from));
         const auto begin=std::llround(plan.finished(double(from)));
         for (int i=0;i<count;i+=480) {
             const int part=std::min(480,count-i);
             sound.mix(plan,part,out+size_t(i)*2);
-            tape.mix(plan,begin+i,part,out+size_t(i)*2);
+            band.mix(plan,begin+i,part,out+size_t(i)*2);
         }
         return true;
     }
@@ -468,7 +482,7 @@ public:
         Device device;
         Plan current;
         Stretch sound(blend);
-        Tape tape;
+        Band band;
         std::vector<float> block;
         int64_t finished{};
         double drift{};
@@ -520,7 +534,7 @@ public:
             block.assign(size_t(count)*2,0.f);
             if (active) {
                 sound.mix(current,count,block.data());
-                tape.mix(current,finished,count,block.data());
+                band.mix(current,finished,count,block.data());
                 finished+=count;
                 for (int i=0;i<count;++i) {
                     volume=std::clamp(volume+(on ? 1.f : -1.f)/(RATE*.004f),0.f,1.f);
@@ -554,8 +568,8 @@ void vesper_listen_stop(void* p) { static_cast<Listener*>(p)->stop(); }
 void vesper_listen_plan(void* p, const float* gains, const void* pieces, int count) {
     static_cast<Listener*>(p)->set(gains,static_cast<const Piece*>(pieces),count);
 }
-void vesper_listen_song(void* p, const wchar_t* tape, const void* song) {
-    static_cast<Listener*>(p)->sing(tape,static_cast<const Song*>(song));
+void vesper_listen_songs(void* p, const wchar_t* const* tapes, const void* songs, int count) {
+    static_cast<Listener*>(p)->sing(tapes,static_cast<const Song*>(songs),count);
 }
 void vesper_listen_follow(void* p, double position, int rolling) {
     static_cast<Listener*>(p)->follow(position,rolling!=0);

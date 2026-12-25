@@ -10,7 +10,7 @@ unsafe extern "C" {
     fn vesper_listen_run(p: *mut c_void);
     fn vesper_listen_stop(p: *mut c_void);
     fn vesper_listen_plan(p: *mut c_void, gains: *const f32, pieces: *const Piece, count: i32);
-    fn vesper_listen_song(p: *mut c_void, tape: *const u16, song: *const Song);
+    fn vesper_listen_songs(p: *mut c_void, tapes: *const *const u16, songs: *const Song, n: i32);
     fn vesper_listen_follow(p: *mut c_void, position: f64, rolling: i32);
     fn vesper_listen_state(p: *mut c_void, error: *mut f64) -> i32;
     #[cfg(test)]
@@ -54,20 +54,19 @@ struct Song {
     clip: f32,
 }
 /// The same numbers as the exporter's filters.
-fn song(edit: &Edit, fps: u32) -> Option<Song> {
-    let song = edit.look.song.as_ref().filter(|_| edit.share)?;
+fn song(song: &crate::edit::Song, all: f64) -> Song {
     let sample = |seconds: f64| (seconds * 48000.).round() as i64;
-    let all = edit.pace(fps).length();
     let start = f64::from(song.at).min(all);
-    Some(Song {
+    let end = song.end(all).max(start);
+    Song {
         at: sample(start),
         from: sample(song.from.into()),
-        end: sample(all),
+        end: sample(end),
         rise: sample(if song.at > 0. { 0.15 } else { 0.02 }),
-        fall: sample(f64::from(song.fade).min(all - start).max(0.001)),
+        fall: sample(f64::from(song.fade).min(end - start).max(0.001)),
         level: song.level as f32 / 100.,
         clip: song.clip as f32 / 100.,
-    })
+    }
 }
 /// Samples in which the volume glides at the start of a piece.
 pub fn swell(samples: i64) -> i64 {
@@ -120,7 +119,7 @@ impl Drop for Handle {
 pub struct Listener {
     handle: Arc<Handle>,
     sent: (Vec<f32>, Vec<Piece>),
-    sung: Option<(std::path::PathBuf, Song)>,
+    sung: Vec<(std::path::PathBuf, Song)>,
 }
 impl Listener {
     fn new(path: &Path, streams: &[Source]) -> Option<Self> {
@@ -130,7 +129,7 @@ impl Listener {
         Some(Self {
             handle: Arc::new(Handle(NonNull::new(handle)?)),
             sent: (vec![], vec![]),
-            sung: None,
+            sung: vec![],
         })
     }
     /// Read the tracks on the kept thread until this is dropped.
@@ -154,18 +153,21 @@ impl Listener {
             self.sent = plan;
         }
     }
-    /// Play a prepared song along, or none.
-    pub fn sing(&mut self, edit: &Edit, fps: u32, tape: Option<&Path>) {
-        let wanted = tape.and_then(|t| Some((t.to_owned(), song(edit, fps)?)));
+    /// Play these prepared songs along. Each has its samples in a file.
+    pub fn sing(&mut self, edit: &Edit, fps: u32, tapes: &[(&crate::edit::Song, &Path)]) {
+        let all = edit.pace(fps).length();
+        let wanted: Vec<_> = (tapes.iter())
+            .map(|(s, tape)| (tape.to_path_buf(), song(s, all)))
+            .collect();
         if wanted != self.sung {
+            let wide = |p: &std::path::PathBuf| -> Vec<u16> {
+                p.as_os_str().encode_wide().chain([0]).collect()
+            };
+            let names: Vec<_> = wanted.iter().map(|(p, _)| wide(p)).collect();
+            let names: Vec<_> = names.iter().map(|n| n.as_ptr()).collect();
+            let songs: Vec<_> = wanted.iter().map(|(_, s)| *s).collect();
             let p = self.handle.0.as_ptr();
-            match &wanted {
-                Some((tape, song)) => {
-                    let tape: Vec<u16> = tape.as_os_str().encode_wide().chain([0]).collect();
-                    unsafe { vesper_listen_song(p, tape.as_ptr(), song) }
-                }
-                None => unsafe { vesper_listen_song(p, std::ptr::null(), std::ptr::null()) },
-            }
+            unsafe { vesper_listen_songs(p, names.as_ptr(), songs.as_ptr(), songs.len() as i32) }
             self.sung = wanted;
         }
     }
@@ -217,8 +219,12 @@ mod tests {
         });
         let mut listener = Listener::new(&path, &sources).unwrap();
         listener.plan(&edit, 120, edit.gains(&weights, heard));
-        let tape = order["tape"].as_str().map(std::path::PathBuf::from);
-        listener.sing(&edit, 120, tape.as_deref());
+        let tapes: Vec<std::path::PathBuf> =
+            serde_json::from_value(order["tapes"].clone()).unwrap_or_default();
+        let tapes: Vec<_> = (edit.look.songs.iter())
+            .zip(tapes.iter().map(|t| &**t))
+            .collect();
+        listener.sing(&edit, 120, &tapes);
         let mut out = vec![];
         let mut all = pieces(&edit, 120);
         all.sort_by(|a, b| a.out.total_cmp(&b.out));

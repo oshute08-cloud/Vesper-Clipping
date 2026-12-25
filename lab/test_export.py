@@ -340,6 +340,20 @@ class Export(unittest.TestCase):
         # The clip is at half its level under it.
         self.assertAlmostEqual(part(.2, 1.2, 440), .1, delta=.02)
         self.assertAlmostEqual(len(pcm)/48000, 4, delta=.05)
+        # More at once, each with its own place, length and level.
+        beep = self.folder/'beep.wav'
+        sp.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=1500:r=48000:d=2', beep], check=True)
+        more = dict(file=str(beep), at=2., level=50, clip=100, fade=.1, long=.5) | {'from': 1.}
+        out, _ = self.look(((0, 480),), songs=[wish | {'from': 1.}, more, more | dict(at=3.3, long=0)])
+        pcm = sound(out, 0)
+        part = lambda a, b, hz: level(array('f', bytes(4*4800))+pcm[int(a*48000):int(b*48000)], hz)
+        for a, b, there in (1.1, 1.9, False), (2.2, 2.35, True), (2.6, 3.2, False), (3.5, 3.9, True):
+            (self.assertGreater if there else self.assertLess)(part(a, b, 1500)*(1/(b-a)), .02 if there else .004, (a, b))
+        self.assertGreater(part(2.6, 3.2, 700), .02)
+        # The strictest of them sets the level of the clip.
+        self.assertAlmostEqual(part(.2, 1.2, 440), .1, delta=.02)
+        self.assertAlmostEqual(len(pcm)/48000, 4, delta=.05)
+        beep.unlink()
         with self.assertRaises(ValueError):
             self.look(((0, 480),), song=wish | dict(file=str(self.folder/'gone.mp3'), **{'from': 0}))
         song.unlink()

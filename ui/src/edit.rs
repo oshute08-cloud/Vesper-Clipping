@@ -167,6 +167,8 @@ pub fn seen(spans: impl Iterator<Item = [i64; 2]>, [from, to]: [i64; 2]) -> Opti
     }
     found
 }
+/// The most songs and other sounds over one video.
+pub const MOST_SONGS: usize = 8;
 /// A song or any other sound file over a finished video.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Song {
@@ -179,6 +181,9 @@ pub struct Song {
     pub clip: u32,
     /// Seconds of fade at the end.
     pub fade: f32,
+    /// Seconds it plays, or zero to go on to the end.
+    #[serde(default)]
+    pub long: f32,
 }
 impl Song {
     pub fn new(file: std::path::PathBuf) -> Self {
@@ -189,6 +194,15 @@ impl Song {
             level: 80,
             clip: 60,
             fade: 1.,
+            long: 0.,
+        }
+    }
+    /// When it stops in a finished video of this length.
+    pub fn end(&self, all: f64) -> f64 {
+        if self.long > 0. {
+            f64::from(self.at + self.long).min(all)
+        } else {
+            all
         }
     }
     pub fn fits(&self) -> bool {
@@ -197,6 +211,7 @@ impl Song {
             && (0.0..=36000.).contains(&self.at)
             && self.level <= 200
             && self.clip <= 200
+            && (0.0..=36000.).contains(&self.long)
             && (0.0..=10.).contains(&self.fade)
     }
 }
@@ -229,7 +244,10 @@ pub struct Look {
     pub av1: bool,
     pub caption: String,
     pub place: u32,
+    /// Edits had a single song before there were several.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub song: Option<Song>,
+    pub songs: Vec<Song>,
     /// Words and pictures over the video, the last on top.
     pub layers: Vec<Layer>,
     /// Fade out at the end.
@@ -255,6 +273,7 @@ impl Default for Look {
             caption: String::new(),
             place: 88,
             song: None,
+            songs: vec![],
             layers: vec![],
             ending: false,
         }
@@ -292,6 +311,7 @@ impl Look {
     }
     /// Captions were a single line before there were layers.
     pub fn upgraded(mut self) -> Self {
+        self.songs.extend(self.song.take());
         let caption = std::mem::take(&mut self.caption);
         if !caption.trim().is_empty() {
             self.layers.push(Layer {
@@ -328,6 +348,8 @@ impl Look {
             && (25..=200).contains(&self.speed)
             && self.place <= 100
             && self.song.as_ref().is_none_or(Song::fits)
+            && self.songs.len() <= MOST_SONGS
+            && self.songs.iter().all(Song::fits)
             && self.layers.len() <= layers::MOST
             && self.layers.iter().all(Layer::fits)
     }
@@ -867,6 +889,22 @@ mod tests {
         let mut e = Edit::new(1000, &["Game".to_owned(), "Mic".to_owned()]);
         e.set_spans(spans.to_vec());
         e
+    }
+    #[test]
+    fn a_saved_song_becomes_the_first_of_several() {
+        let song = Song::new("C:/a.mp3".into());
+        let old = Look {
+            song: Some(song.clone()),
+            ..Look::default()
+        };
+        let mut look = old.upgraded();
+        assert_eq!((look.songs.as_slice(), &look.song), (&[song][..], &None));
+        assert_eq!((look.songs[0].end(9.), look.fits()), (9., true));
+        look.songs[0].at = 2.;
+        look.songs[0].long = 3.;
+        assert_eq!((look.songs[0].end(9.), look.songs[0].end(4.)), (5., 4.));
+        look.songs = vec![look.songs[0].clone(); MOST_SONGS + 1];
+        assert!(!look.fits());
     }
     #[test]
     fn volumes_belong_to_a_piece_and_glide_where_nothing_is_cut() {

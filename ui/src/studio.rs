@@ -229,7 +229,7 @@ struct Pull {
 enum Pick {
     #[default]
     Nothing,
-    Song,
+    Song(usize),
     Layer(usize),
 }
 /// A bar being dragged on the timeline, or one of its ends.
@@ -238,8 +238,10 @@ struct Shift {
     /// Zero for the whole bar, one for its start and two for its end.
     part: usize,
     x: f32,
-    /// The layer's range, or the song's start in milliseconds.
+    /// The layer's range, or the song's in milliseconds.
     from: [i64; 2],
+    /// Seconds of the song before that range.
+    skip: f32,
 }
 /// A layer drawn for one frame size, and its part of that frame.
 struct Face {
@@ -296,11 +298,11 @@ pub struct Studio {
     /// Plays the edit's own levels and fades. The player itself stays silent.
     sound: Option<listen::Listener>,
     speaker: worker::Worker,
-    /// The edit's song, decoded for playback.
-    tune: Option<tune::Tune>,
-    tuning: Option<Receiver<Option<tune::Tune>>>,
-    /// A song that could not be read, so it is not tried again.
-    deaf: Option<PathBuf>,
+    /// The edit's songs, decoded for playback.
+    tunes: Vec<tune::Tune>,
+    tuning: Option<(PathBuf, Receiver<Option<tune::Tune>>)>,
+    /// Songs that could not be read, so they are not tried again.
+    deaf: Vec<PathBuf>,
     composer: worker::Worker,
     pick: Pick,
     shift: Option<Shift>,
@@ -348,6 +350,31 @@ struct Bar {
     layer: usize,
     row: usize,
     at: [i64; 2],
+}
+fn tuned<'a>(tunes: &'a [tune::Tune], file: &Path) -> Option<&'a tune::Tune> {
+    tunes.iter().find(|t| t.file == file)
+}
+/// Where each song is heard, in seconds of the finished video, and its row.
+/// Those that play at the same time get another row.
+fn staves(edit: &Edit, tunes: &[tune::Tune], all: f64) -> Vec<(usize, [f64; 2])> {
+    let mut rows: Vec<Vec<[f64; 2]>> = vec![];
+    (edit.look.songs.iter())
+        .map(|song| {
+            let from = f64::from(song.at).min(all);
+            let mut to = song.end(all);
+            if let Some(tune) = tuned(tunes, &song.file) {
+                to = to.min(from + f64::from(tune.seconds() - song.from).max(0.1));
+            }
+            let at = [from, to.max(from)];
+            let free = |row: &Vec<[f64; 2]>| row.iter().all(|b| b[1] <= at[0] || at[1] <= b[0]);
+            let row = rows.iter().position(free).unwrap_or(rows.len()).min(2);
+            if row == rows.len() {
+                rows.push(vec![]);
+            }
+            rows[row].push(at);
+            (row, at)
+        })
+        .collect()
 }
 /// Rows for the layers. Those that show at the same time get another row.
 fn stacked(edit: &Edit) -> Vec<Bar> {
@@ -582,7 +609,7 @@ impl Studio {
         self.view = (0., 0.);
         self.heard = 0;
         self.pick = Pick::Nothing;
-        self.deaf = None;
+        self.deaf.clear();
         self.moments.clear();
         self.note.clear();
         self.chosen = Some((path, title));
@@ -614,7 +641,7 @@ impl Studio {
         self.stop.store(true, Ordering::Relaxed);
         self.loading = None;
         self.waves = vec![];
-        self.tune = None;
+        self.tunes = vec![];
         self.tuning = None;
         self.faces = vec![];
         self.shift = None;
@@ -770,7 +797,7 @@ impl Studio {
         let (Some(p), Some(movie)) = (&self.project, &mut self.movie) else {
             return;
         };
-        let song = p.edit.share && p.edit.look.song.is_some();
+        let song = p.edit.share && !p.edit.look.songs.is_empty();
         if self.plain || self.quiet || p.clip.names.is_empty() && !song {
             return;
         }
@@ -781,8 +808,11 @@ impl Studio {
         match &mut self.sound {
             Some(sound) if !sound.failed() => {
                 sound.plan(&p.edit, p.clip.fps, p.edit.gains(&p.weights.0, self.heard));
-                let tune = self.tune.as_ref().filter(|_| song && self.heard == 0);
-                sound.sing(&p.edit, p.clip.fps, tune.map(|t| &*t.tape));
+                let songs = (p.edit.look.songs.iter()).filter(|_| song && self.heard == 0);
+                let tapes: Vec<_> = songs
+                    .filter_map(|s| Some((s, &*tuned(&self.tunes, &s.file)?.tape)))
+                    .collect();
+                sound.sing(&p.edit, p.clip.fps, &tapes);
                 sound.follow(movie.clock(), movie.rolling());
             }
             _ => {
@@ -792,39 +822,31 @@ impl Studio {
             }
         }
     }
-    /// Decode the edit's song when it has a new one.
+    /// Decode the edit's songs that are not ready yet, one after another.
     fn compose(&mut self, ctx: &Context) {
-        if let Some(rx) = &self.tuning
+        if let Some((file, rx)) = &self.tuning
             && let Ok(tune) = rx.try_recv()
         {
-            self.tuning = None;
-            self.tune = tune;
-            let song = self
-                .project
-                .as_ref()
-                .and_then(|p| p.edit.look.song.as_ref());
-            if let Some(song) = song.filter(|_| self.tune.is_none()) {
-                self.deaf = Some(song.file.clone());
-                self.note = "This song cannot be read".into();
+            if let Some(tune) = tune {
+                self.tunes.push(tune);
+            } else {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                self.note = format!("{} cannot be read", recorder::short(&name, 20));
+                self.deaf.push(file.clone());
             }
+            self.tuning = None;
         }
-        let song = (self.project.as_ref())
-            .filter(|p| p.edit.share)
-            .and_then(|p| p.edit.look.song.as_ref());
-        let Some(song) = song else {
-            self.tune = None;
+        let project = self.project.as_ref().filter(|p| p.edit.share);
+        let songs = project.map_or(&[][..], |p| &p.edit.look.songs);
+        (self.tunes).retain(|t| songs.iter().any(|s| s.file == t.file));
+        let next = (songs.iter().map(|s| &s.file))
+            .find(|f| tuned(&self.tunes, f).is_none() && !self.deaf.contains(f));
+        let Some(file) = next.filter(|_| self.tuning.is_none()).cloned() else {
             return;
         };
-        if self.tune.as_ref().is_some_and(|t| t.file != song.file) {
-            self.tune = None;
-        }
-        let failed = self.deaf.as_ref() == Some(&song.file);
-        if self.tune.is_some() || self.tuning.is_some() || failed {
-            return;
-        }
         let (tx, rx) = mpsc::channel();
-        self.tuning = Some(rx);
-        let (file, home) = (song.file.clone(), self.home.clone());
+        self.tuning = Some((file.clone(), rx));
+        let home = self.home.clone();
         let (stop, ctx) = (self.stop.clone(), ctx.clone());
         self.composer.run(move || {
             let _ = tx.send(tune::Tune::load(&file, &home, &stop));
@@ -1146,9 +1168,19 @@ impl Studio {
             let file = std::env::var_os("VESPER_REVIEW_SONG").map(PathBuf::from);
             self.touch(|e| {
                 e.look.shape = "wide".into();
-                e.look.song = file.map(edit::Song::new);
+                e.look.songs = file.map(edit::Song::new).into_iter().collect();
+                if let Some(first) = e.look.songs.first().cloned() {
+                    // Two more, one of them short.
+                    for (at, long) in [(6., 9.), (22., 0.)] {
+                        e.look.songs.push(edit::Song {
+                            at,
+                            long,
+                            ..first.clone()
+                        });
+                    }
+                }
             });
-            self.pick = Pick::Song;
+            self.pick = Pick::Song(0);
             self.page = page;
             return;
         }
@@ -1976,16 +2008,22 @@ impl Studio {
         let width = f64::from(area.width());
         let x_of = |at: f64| area.left() + ((at - start) / length * width) as f32;
         let film = Rect::from_x_y_ranges(area.x_range(), area.top() + 22.0..=area.top() + 64.);
-        // Sound tracks, then the song, then layers. More rows are lower.
+        // Sound tracks, then songs, then layers. More rows are lower.
         let tracks = p.clip.names.len();
-        let song = p.edit.look.song.as_ref().filter(|_| p.edit.share);
+        let pace = p.edit.pace(p.clip.fps);
+        let songs = if p.edit.share {
+            staves(&p.edit, &self.tunes, pace.length())
+        } else {
+            vec![]
+        };
+        let sung = songs.iter().map(|(row, _)| row + 1).max().unwrap_or(0);
         let bars = if p.edit.share {
             stacked(&p.edit)
         } else {
             vec![]
         };
         let stack = bars.iter().map(|b| b.row + 1).max().unwrap_or(0);
-        let rows = tracks + usize::from(song.is_some()) + stack;
+        let rows = tracks + sung + stack;
         let room = area.bottom() - film.bottom() - 8.;
         let height = ((room + 4.) / rows.max(1) as f32 - 4.).min(LANE);
         let lane = |i: usize| {
@@ -2167,25 +2205,21 @@ impl Studio {
             );
         }
         text(ui, area.left() - 86., film.center().y, "Clip", 16., WHITE);
-        let pace = p.edit.pace(p.clip.fps);
         let mut long = vec![];
-        if let Some(song) = song {
+        if sung > 0 {
             let row = lane(tracks);
-            text(ui, area.left() - 86., row.center().y, "Song", 16., WHITE);
-            let all = pace.length();
-            let seconds = self
-                .tune
-                .as_ref()
-                .map_or(all, |t| f64::from(t.seconds() - song.from).max(0.1));
-            let first = f64::from(song.at).min(all);
-            let last = (first + seconds).min(all);
-            let r = Rect::from_x_y_ranges(
-                x_of(pace.frame(first)) + 1.0..=x_of(pace.frame(last)) - 1.,
-                row.y_range(),
-            );
-            let lit = self.pick == Pick::Song && self.page == Page::Layers;
+            text(ui, area.left() - 86., row.center().y, "Audio", 16., WHITE);
+        }
+        for (i, (row, [first, last])) in songs.into_iter().enumerate() {
+            let song = &p.edit.look.songs[i];
+            let row = lane(tracks + row);
+            let left = x_of(pace.frame(first)) + 1.;
+            let right = (x_of(pace.frame(last)) - 1.).max(left + 4.);
+            let r = Rect::from_x_y_ranges(left..=right, row.y_range());
+            let tune = tuned(&self.tunes, &song.file);
+            let lit = self.pick == Pick::Song(i) && self.page == Page::Layers;
             bar(&painter, r, lit);
-            if let Some(tune) = &self.tune {
+            if let Some(tune) = tune {
                 let shown = r.x_range().intersection(area.x_range());
                 let second = |x: f32| {
                     let frame = start + f64::from(x - area.left()) / width * length;
@@ -2228,16 +2262,29 @@ impl Studio {
                     }
                 }
             } else {
-                let state = if self.tuning.is_some() {
-                    "Reading the song…"
+                let state = if self.deaf.contains(&song.file) {
+                    "Cannot be read"
                 } else {
-                    "No song"
+                    "Reading…"
                 };
                 let at = pos2(r.left().max(area.left()) + 12., r.center().y);
                 let font = FontId::proportional(13.);
                 painter.text(at, Align2::LEFT_CENTER, state, font, MUTED);
             }
-            long.push((Pick::Song, r));
+            // The name tells several apart, and fades into the wave.
+            if r.width() > 90. && tune.is_some() {
+                let name = song.file.file_stem().unwrap_or_default().to_string_lossy();
+                let name = recorder::short(&name, ((r.width() - 20.) / 7.5) as usize);
+                let font = FontId::proportional(12_f32.min(height - 2.));
+                let words = painter.layout_no_wrap(name.clone(), font.clone(), WHITE);
+                let at = pos2(r.left().max(area.left()) + 8., r.center().y);
+                let back = Rect::from_center_size(at, vec2(0., words.size().y))
+                    .with_max_x(at.x + words.size().x)
+                    .expand2(vec2(5., 0.));
+                painter.rect_filled(back, 5, Color32::from_black_alpha(150));
+                painter.text(at, Align2::LEFT_CENTER, name, font, WHITE);
+            }
+            long.push((Pick::Song(i), r));
         }
         if stack > 0 {
             let row = lane(rows - stack);
@@ -2431,15 +2478,14 @@ impl Studio {
                 }
             }
         }
-        // Bars of the song and the layers, with their ends on top.
+        // Bars of the songs and the layers, with their ends on top.
         let mut slid = None;
         for (i, (pick, r)) in long.iter().enumerate() {
             let r = r.intersect(area.expand2(vec2(3., 0.)));
             if !r.is_positive() {
                 continue;
             }
-            let edges = if *pick == Pick::Song { 1 } else { 3 };
-            for part in 0..edges {
+            for part in 0..3 {
                 let reach = 8_f32.min(r.width() * 0.25);
                 let zone = match part {
                     0 => r,
@@ -2568,7 +2614,15 @@ impl Studio {
             let look = &p.edit.look;
             let from = match pick {
                 Pick::Layer(i) => [look.layers[i].from, look.layers[i].to.min(frames)],
-                _ => [look.song.as_ref().map_or(0, |s| (s.at * 1000.) as i64), 0],
+                Pick::Song(i) => {
+                    let (_, at) = staves(&p.edit, &self.tunes, pace.length())[i];
+                    at.map(|t| (t * 1000.).round() as i64)
+                }
+                Pick::Nothing => [0; 2],
+            };
+            let skip = match pick {
+                Pick::Song(i) => look.songs[i].from,
+                _ => 0.,
             };
             self.pick = pick;
             self.page = Page::Layers;
@@ -2577,7 +2631,9 @@ impl Studio {
                 part,
                 x,
                 from,
+                skip,
             });
+            let skip = shift.skip;
             let by = f64::from(x - shift.x) * per;
             if shift.pick == pick && (by.abs() > 2. * per || self.before.is_some()) {
                 let ([a, b], part) = (shift.from, shift.part);
@@ -2600,16 +2656,34 @@ impl Studio {
                         let layer = &mut e.look.layers[i];
                         (layer.from, layer.to) = (a, b.max(a + 1));
                     });
-                } else {
-                    let at = pace.frame(a as f64 / 1000.) + by;
-                    let last = pace.length() - 0.5;
-                    let mut at = pace.seconds(at.max(0.)).clamp(0., last.max(0.));
-                    if at < 0.08 {
-                        at = 0.;
-                    }
+                } else if let Pick::Song(i) = pick {
+                    let all = pace.length();
+                    let [a, b] = [a, b].map(|t| t as f64 / 1000.);
+                    let moved = |t: f64| pace.seconds((pace.frame(t) + by).max(0.));
+                    let file = &self.project.as_ref().unwrap().edit.look.songs[i].file;
+                    // The file ends somewhere too.
+                    let most = tuned(&self.tunes, file)
+                        .map_or(all, |t| a + f64::from(t.seconds() - skip))
+                        .min(all);
                     self.touch(|e| {
-                        if let Some(song) = &mut e.look.song {
-                            song.at = at as f32;
+                        let song = &mut e.look.songs[i];
+                        match part {
+                            0 => {
+                                let at = moved(a).clamp(0., (all - 0.5).max(0.));
+                                song.at = if at < 0.08 { 0. } else { at as f32 };
+                            }
+                            1 => {
+                                let least = (a - f64::from(skip)).max(0.);
+                                let at = moved(a).max(least).min(b - 0.1);
+                                song.at = at as f32;
+                                song.from = skip + (at - a) as f32;
+                                song.long = if song.long > 0. { (b - at) as f32 } else { 0. };
+                            }
+                            _ => {
+                                let end = moved(b).clamp(a + 0.1, most.max(a + 0.1));
+                                let whole = end > all - 0.05;
+                                song.long = if whole { 0. } else { (end - a) as f32 };
+                            }
                         }
                     });
                 }
@@ -2992,7 +3066,9 @@ impl Studio {
         let pick = std::mem::take(&mut self.pick);
         let p = self.project.as_ref().unwrap();
         match pick {
-            Pick::Song if p.edit.look.song.is_some() => self.change(|e| e.look.song = None),
+            Pick::Song(i) if i < p.edit.look.songs.len() => self.change(|e| {
+                e.look.songs.remove(i);
+            }),
             Pick::Layer(i) if i < p.edit.look.layers.len() => {
                 self.faces.clear();
                 self.change(|e| {
@@ -3188,27 +3264,49 @@ impl Studio {
             n => format!("{} clips added at the end", n - 1),
         };
     }
-    /// Choose a song, or another one for the same place.
-    fn add_song(&mut self) {
-        if let Ok(Some(file)) = player::pick(self.owner, 5) {
-            self.put_song(file);
+    /// Choose a sound file, or another one for the same place.
+    fn add_song(&mut self, instead: Option<usize>) {
+        let Ok(Some(file)) = player::pick(self.owner, 5) else {
+            return;
+        };
+        match instead {
+            Some(i) => {
+                self.deaf.clear();
+                self.change(|e| {
+                    let song = &mut e.look.songs[i];
+                    (song.file, song.from) = (file, 0.);
+                });
+            }
+            None => self.put_song(file),
         }
     }
+    /// The first one plays under the whole video. Others start at the playhead.
     fn put_song(&mut self, file: PathBuf) {
-        self.deaf = None;
+        let at = self.position();
+        let Some(p) = &self.project else {
+            return;
+        };
+        let count = p.edit.look.songs.len();
+        if count >= edit::MOST_SONGS {
+            self.note = format!("There is room for {} sounds", edit::MOST_SONGS);
+            return;
+        }
+        let mut song = edit::Song::new(file);
+        if count > 0 {
+            song = edit::Song {
+                at: p.edit.pace(p.clip.fps).seconds(at) as f32,
+                level: 100,
+                clip: 100,
+                fade: 0.3,
+                ..song
+            };
+        }
+        self.deaf.clear();
         self.page = Page::Layers;
-        self.pick = Pick::Song;
+        self.pick = Pick::Song(count);
         self.change(|e| {
             e.share = true;
-            let song = match e.look.song.take() {
-                Some(old) => edit::Song {
-                    file,
-                    from: 0.,
-                    ..old
-                },
-                None => edit::Song::new(file),
-            };
-            e.look.song = Some(song);
+            e.look.songs.push(song);
         });
     }
     fn add_picture(&mut self, instead: Option<usize>) {
@@ -3248,13 +3346,8 @@ impl Studio {
             self.add_picture(None);
             return;
         }
-        let sung = look.song.is_some();
-        if button(ui, part(2), if sung { "Song" } else { "+ Song" }, false) {
-            if sung {
-                self.pick = Pick::Song;
-            } else {
-                self.add_song();
-            }
+        if button(ui, part(2), "+ Audio", false) {
+            self.add_song(None);
             return;
         }
         if button(ui, part(3), "+ Clip", self.adding.is_some()) {
@@ -3264,19 +3357,21 @@ impl Studio {
         let half = (w - 14.) * 0.5;
         let cell = |i: usize, y: f32| rect(x + i as f32 * (half + 14.), y, half, 30.);
         match self.pick {
-            Pick::Song if sung => {
-                let song = look.song.unwrap();
+            Pick::Song(i) if i < look.songs.len() => {
+                let song = look.songs[i].clone();
+                let tune = tuned(&self.tunes, &song.file);
                 let name = song.file.file_stem().unwrap_or_default().to_string_lossy();
                 let room = (w / 9.) as usize;
                 text(ui, x, 264., recorder::short(&name, room), 15., WHITE);
-                if let Some(pace) = self.tune.as_ref().and_then(|t| t.pace) {
+                if let Some(pace) = tune.and_then(|t| t.pace) {
                     right(ui, x + w, 264., format!("{pace:.0} BPM"), 14., MUTED);
                 }
-                let most = (self.tune.as_ref()).map_or(60., |t| (t.seconds() - 1.).max(1.));
+                let most = tune.map_or(60., |t| (t.seconds() - 1.).max(1.));
+                let ready = tune.is_some_and(|t| t.pace.is_some());
                 type Change = fn(&mut edit::Song, f32);
                 type Row = (&'static str, f32, f32, (f64, f32), Change);
                 let sliders: [Row; 4] = [
-                    ("Song %", song.level as f32, 200., (5., 80.), |s, v| {
+                    ("Volume %", song.level as f32, 200., (5., 80.), |s, v| {
                         s.level = v as u32
                     }),
                     ("Clip %", song.clip as f32, 200., (5., 60.), |s, v| {
@@ -3285,28 +3380,25 @@ impl Studio {
                     ("Start at", song.from, most, (0.1, 0.), |s, v| s.from = v),
                     ("Fade out", song.fade, 10., (0.1, 1.), |s, v| s.fade = v),
                 ];
-                for (i, (name, now, most, step, set)) in sliders.into_iter().enumerate() {
-                    let r = cell(i % 2, 278. + (i / 2) as f32 * 30.);
+                for (k, (name, now, most, step, set)) in sliders.into_iter().enumerate() {
+                    let r = cell(k % 2, 278. + (k / 2) as f32 * 30.);
                     let now = now.min(most);
                     if let Some(v) = Self::slide(ui, r, name, now, 0.0..=most, step) {
                         self.touch(|e| {
-                            if let Some(song) = &mut e.look.song {
-                                set(song, v);
-                            }
+                            set(&mut e.look.songs[i], v);
                         });
                     }
                 }
-                let ready = self.tune.as_ref().is_some_and(|t| t.pace.is_some());
                 let cut = ui
                     .add_enabled_ui(ready, |ui| {
                         button(ui, third(0, 340.), "Cut on beats", false)
                     })
                     .inner;
                 if cut {
-                    self.cut_on_beats();
+                    self.cut_on_beats(i);
                 }
-                if button(ui, third(1, 340.), "Other song", false) {
-                    self.add_song();
+                if button(ui, third(1, 340.), "Other file", false) {
+                    self.add_song(Some(i));
                 }
                 if button(ui, third(2, 340.), "Remove", false) {
                     self.discard();
@@ -3378,8 +3470,8 @@ impl Studio {
             }
             _ => {
                 for (i, line) in [
-                    "Put words, pictures or a song over the video, or a clip after it.",
-                    "Drag them on the picture and on the timeline.",
+                    "Put words, pictures, songs and sounds over the video.",
+                    "Drop files here too. Drag them on the picture and the timeline.",
                 ]
                 .into_iter()
                 .enumerate()
@@ -3412,16 +3504,18 @@ impl Studio {
         }
     }
     /// Move the end of every piece to the nearest beat of the song.
-    fn cut_on_beats(&mut self) {
-        let (Some(p), Some(tune)) = (&self.project, &self.tune) else {
+    fn cut_on_beats(&mut self, song: usize) {
+        let Some(p) = &self.project else {
             return;
         };
-        let Some(song) = &p.edit.look.song else {
+        let song = &p.edit.look.songs[song];
+        let Some(tune) = tuned(&self.tunes, &song.file) else {
             return;
         };
+        let end = song.end(p.edit.pace(p.clip.fps).length());
         let beats: Vec<f64> = (tune.beats.iter())
             .map(|b| f64::from(b - song.from + song.at))
-            .filter(|b| *b > 0.)
+            .filter(|b| (f64::from(song.at).max(0.001)..end).contains(b))
             .collect();
         let (fps, frames) = (p.clip.fps, p.clip.frames);
         self.change(|e| e.follow_beats(&beats, fps, frames));
@@ -3817,6 +3911,24 @@ fn wheel(ui: &Ui, r: Rect, name: &str, at: [f32; 3]) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sounds_at_the_same_time_get_their_own_rows() {
+        let mut e = Edit::new(1200, &["Game".into()]);
+        for (at, long) in [(0., 4.), (3., 0.), (5., 2.), (9., 0.), (12., 0.)] {
+            e.look.songs.push(edit::Song {
+                at,
+                long,
+                ..edit::Song::new("C:/a.mp3".into())
+            });
+        }
+        let all = staves(&e, &[], 10.);
+        assert_eq!(all[0], (0, [0., 4.]));
+        assert_eq!(all[1], (1, [3., 10.]));
+        assert_eq!(all[2], (0, [5., 7.]));
+        assert_eq!(all[3], (0, [9., 10.]));
+        // One that starts after the end is empty, and still there to drag.
+        assert_eq!(all[4].1, [10., 10.]);
+    }
     #[test]
     fn dropped_files_are_told_apart() {
         for (name, kind) in [
