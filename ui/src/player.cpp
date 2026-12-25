@@ -312,7 +312,7 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
         const COMDLG_FILTERSPEC songs[]={{L"Songs and sounds",L"*.mp3;*.m4a;*.aac;*.wav;*.flac;*.ogg;*.opus;*.wma;*.mp4;*.mov;*.webm;*.mkv"}};
         const COMDLG_FILTERSPEC clips[]={{L"Videos",L"*.mp4;*.mov;*.m4v"}};
         if (file && FAILED(dialog->SetFileTypes(1,clip ? clips : song ? songs : table ? tables : files))) return -1;
-        dialog->SetTitle(clip ? L"Choose a clip to add" : song ? L"Choose a song" : pick==6 ? L"Choose a picture" : table ? L"Choose a colour table" : pick==3 ? L"Choose a clip overlay" : picture ? L"Choose a Vesper background" : L"Choose Vesper clip folder");
+        dialog->SetTitle(clip ? L"Choose a clip to add" : song ? L"Choose a song" : pick==6 ? L"Choose a picture" : table ? L"Choose a colour table" : pick==3 ? L"Choose a clip overlay" : picture ? L"Choose a Vesper background" : pick==8 ? L"Choose where Vesper goes" : L"Choose Vesper clip folder");
         dialog->SetOkButtonLabel(clip ? L"Add clip" : song ? L"Use song" : table ? L"Use table" : picture ? L"Use picture" : L"Use folder");
         const HRESULT hr = dialog->Show(owner);
         if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return 0;
@@ -324,6 +324,25 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
     if (len < count) std::wmemcpy(out, path, len);
     CoTaskMemFree(path);
     return len < count ? static_cast<int>(len) : -1;
+}
+
+// The desktop or the Start menu's programs, for the installer.
+int vesper_place(int which, wchar_t* out, size_t count) {
+    PWSTR path=nullptr;
+    if (FAILED(SHGetKnownFolderPath(which ? FOLDERID_Programs : FOLDERID_Desktop,0,nullptr,&path))) return 0;
+    const size_t len=wcslen(path);
+    if (len<count) std::wmemcpy(out,path,len);
+    CoTaskMemFree(path);
+    return len<count ? static_cast<int>(len) : 0;
+}
+int vesper_link(const wchar_t* file, const wchar_t* target, const wchar_t* args, const wchar_t* folder, const wchar_t* about) {
+    Apartment apartment;
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> save;
+    return SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) &&
+        SUCCEEDED(link->SetPath(target)) && SUCCEEDED(link->SetArguments(args)) &&
+        SUCCEEDED(link->SetWorkingDirectory(folder)) && SUCCEEDED(link->SetDescription(about)) &&
+        SUCCEEDED(link->SetIconLocation(target,0)) && SUCCEEDED(link.As(&save)) && SUCCEEDED(save->Save(file,TRUE));
 }
 
 // Drag files to another program. Returns once they are dropped or the drag is

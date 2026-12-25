@@ -1,5 +1,5 @@
 <# Builds dist\Vesper, a folder that runs on a PC without Rust or a
-   compiler, and a zip of it. Nothing is downloaded, signed or installed. #>
+   compiler, a zip of it and VesperSetup.exe. Nothing is downloaded, signed or installed. #>
 param([switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -53,5 +53,9 @@ $zip = Join-Path $root "dist\Vesper-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($out, $zip, 'Optimal', $true)
+# One file with all of it, which installs itself. See ui/src/setup.
+$setup = Join-Path $root 'dist\VesperSetup.exe'
+$done = Start-Process "$out\Vesper.exe" '--pack', "`"$out`"", "`"$setup`"" -Wait -PassThru -WindowStyle Hidden
+if ($done.ExitCode) { throw 'The setup program could not be made' }
 $size = (Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
-'{0}: {1:N0} MB, zip {2:N0} MB' -f $version, $size, ((Get-Item $zip).Length / 1MB)
+'{0}: {1:N0} MB, zip {2:N0} MB, setup {3:N0} MB' -f $version, $size, ((Get-Item $zip).Length / 1MB), ((Get-Item $setup).Length / 1MB)

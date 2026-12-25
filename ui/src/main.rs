@@ -70,6 +70,8 @@ mod scale_tests;
 mod session_tests;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod setup;
 mod sfx;
 #[cfg(windows)]
 mod studio;
@@ -2509,6 +2511,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && let Some(name) = args.get(1).and_then(|a| a.to_str())
         {
             std::process::exit(work::main(name, &args[2..]));
+        }
+        if let Some(code) = setup::main(&args) {
+            std::process::exit(code);
         }
     }
     #[cfg(windows)]
