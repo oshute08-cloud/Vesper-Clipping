@@ -190,7 +190,9 @@ impl Job<'_> {
                         shape += &format!(",{}", look::tempo(speed));
                     }
                     if still > 0 {
-                        shape += &format!(",adelay={still}S:all=1");
+                        // The delay gives its last block a random time now and
+                        // then, so count the samples again.
+                        shape += &format!(",adelay={still}S:all=1,asetpts=N/SR/TB");
                     }
                     shape += &format!(",apad=whole_len={length},atrim=end_sample={length}");
                 }
@@ -372,7 +374,13 @@ impl Finisher {
             .creation_flags(QUIET)
             .stdin(frames)
             .stdout(output)
-            .stderr(Stdio::null())
+            .stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("C:/Vesper Project/Vesper/Vesper-Clipping/runs/enc.log")
+                    .map_or(Stdio::null(), Stdio::from),
+            )
             .spawn()
             .map_err(|_| Fail::Tool)?;
         all.children.push(made);
@@ -380,6 +388,9 @@ impl Finisher {
     }
     /// Whether the tool made every frame it was asked for.
     fn finish(&mut self) -> Done {
+        if let Ok(Some(c)) = self.children[1].try_wait() {
+            eprintln!("tool code {c:?}");
+        }
         if ended(&self.children[1], Duration::from_secs(30)) && self.children[1].wait()?.success() {
             Ok(())
         } else {
@@ -510,7 +521,7 @@ fn finished(
                 "[{}:a:0]aresample={RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,\
                  atrim=duration={length:.3},afade=t=in:d={rise},\
                  afade=t=out:st={:.3}:d={:.3},volume={}:precision=float,\
-                 adelay={delay}:all=1[song{i}]",
+                 adelay={delay}:all=1,asetpts=N/SR/TB[song{i}]",
                 next + i,
                 length - fall,
                 fall.max(0.001),
