@@ -247,6 +247,27 @@ impl App {
         ) {
             extras.chime = !extras.chime;
         }
+        if rows.switch(
+            "Notes on screen",
+            "“Clip saved” in the corner. Never part of a clip. Not over exclusive fullscreen.",
+            extras.notice,
+        ) {
+            extras.notice = !extras.notice;
+        }
+        if rows.switch(
+            "Clips without overlap",
+            "A clip begins where the last one ended, if you save twice in a row.",
+            extras.fresh,
+        ) {
+            extras.fresh = !extras.fresh;
+        }
+        if rows.switch(
+            "Keep what came before a recording",
+            "Saves the replay as a clip when you start a recording.",
+            extras.lead,
+        ) {
+            extras.lead = !extras.lead;
+        }
         const LENGTHS: [(u32, &str); 4] = [
             (10, "10 seconds"),
             (15, "15 seconds"),
@@ -312,7 +333,7 @@ impl App {
         let mut next = self.recorder.advanced;
         if let Some(v) = rows.choice(
             "Encoder effort",
-            "Best looks slightly better in fast scenes and works the encoder four times as hard.",
+            "Quality looks slightly better in fast scenes and works the encoder four times as hard.",
             next.effort,
             &advanced::EFFORTS,
         ) {

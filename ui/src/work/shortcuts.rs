@@ -7,7 +7,7 @@ use std::{
     collections::VecDeque,
     env::var,
     io::Write,
-    sync::atomic::{AtomicU32, AtomicU64},
+    sync::atomic::{AtomicI64, AtomicU32, AtomicU64},
 };
 
 const ACTIONS: [&str; 5] = ["short", "record", "mark", "mute", "shot"];
@@ -104,11 +104,21 @@ pub fn signal(session: &str, action: &str, on: bool) -> bool {
     Signal::open(session, action).is_some_and(|s| s.set(on))
 }
 
+/// Seconds that a clip has at least.
+const LEAST: i64 = 5;
+
 pub struct Extras {
     session: String,
     keys: Vec<(&'static str, u32)>,
     short_seconds: i64,
     chime: bool,
+    /// Tells on screen what happened.
+    notice: Option<notice::Notice>,
+    /// Whether a clip leaves out what the last one already has.
+    fresh: bool,
+    /// Whether the replay is saved when a recording starts.
+    lead: bool,
+    covered: AtomicI64,
     /// Each game with the time it came into focus. Empty for the desktop.
     games: Mutex<VecDeque<(i64, String)>>,
     notes: Option<PathBuf>,
@@ -136,6 +146,10 @@ impl Extras {
                 _ => 15,
             },
             chime: read("VESPER_CHIME") == "1",
+            notice: (read("VESPER_NOTICE") == "1").then(Default::default),
+            fresh: read("VESPER_NO_OVERLAP") == "1",
+            lead: read("VESPER_LEAD") == "1",
+            covered: AtomicI64::new(-1),
             games: Mutex::new([(i64::MIN, tidy(&read("VESPER_GAME")))].into()),
             notes: std::env::var_os("VESPER_NOTES").map(PathBuf::from),
             marks: Mutex::default(),
@@ -286,8 +300,32 @@ impl Extras {
             unsafe { PlaySoundW(data.as_ptr().cast(), std::ptr::null_mut(), flags) };
         });
     }
+    /// The words on screen for an event of the session.
+    fn words(message: &str) -> Option<(&'static str, notice::Mark)> {
+        use notice::Mark::*;
+        Some(match message {
+            "part-on" => ("Recording", Live),
+            "part-off" | "part-timed" => ("Recording saved", Good),
+            "shot" => ("Screenshot saved", Good),
+            "mark" => ("Moment marked", Good),
+            "mic-muted" => ("Microphone off", Bad),
+            "mic-on" => ("Microphone on", Good),
+            "save-failed" => ("Could not save the clip", Bad),
+            "low-space" => ("Not enough space", Bad),
+            "part-failed" => ("Could not save the recording", Bad),
+            "shot-failed" => ("Could not save the screenshot", Bad),
+            m if m.starts_with("ready Vesper-") => ("Clip saved", Good),
+            _ => return None,
+        })
+    }
     /// Follow the session's own events.
     pub fn hear(&self, message: &str) {
+        if let (Some(notice), Some((text, mark))) = (&self.notice, Self::words(message)) {
+            notice.show(text, mark);
+        }
+        if self.lead && message == "part-on" {
+            signal(&self.session, "save", true);
+        }
         match message {
             "request accepted" => self.play("saved"),
             "shot" => self.play("shot"),
@@ -304,10 +342,24 @@ impl Extras {
 
     /// The first frame to keep, for a save asked for with the short key.
     pub fn shorten(&self, first: i64, last: i64, fps: i64) -> i64 {
-        if !self.short.swap(false, Ordering::Relaxed) {
-            return first;
+        // The last whole second that begins at least this long before the end.
+        let back = |seconds: i64| (last + 1 - seconds * fps).max(0) / fps * fps;
+        let mut from = first;
+        if self.short.swap(false, Ordering::Relaxed) {
+            from = from.max(back(self.short_seconds));
         }
-        first.max((last + 1 - self.short_seconds * fps).max(0) / fps * fps)
+        if self.fresh {
+            let covered = self.covered.load(Ordering::Relaxed);
+            // Two presses in a row still give a clip that is worth keeping.
+            from = from
+                .max((covered + 1).div_euclid(fps) * fps)
+                .min(back(LEAST));
+        }
+        from.max(first)
+    }
+    /// A clip up to this frame is safe on disk.
+    pub fn covered(&self, last: i64) {
+        self.covered.store(last, Ordering::Relaxed);
     }
     /// Remember the game and the bookmarks of a saved file.
     pub fn note(&self, file: &str, first: i64, last: i64, origin: i64, clock: i64, fps: i64) {
@@ -372,6 +424,18 @@ mod tests {
         assert_eq!(extras.shorten(0, 7205, 120), 0);
         extras.short.store(true, Ordering::Relaxed);
         assert_eq!(extras.shorten(0, 500, 120), 0);
+    }
+    #[test]
+    fn clips_do_not_repeat_the_last_one_unless_they_get_too_short() {
+        let mut extras = Extras::new("test");
+        extras.covered(1199);
+        assert_eq!(extras.shorten(0, 3599, 60), 0);
+        extras.fresh = true;
+        assert_eq!(extras.shorten(0, 3599, 60), 1200);
+        extras.covered(3500);
+        assert_eq!(extras.shorten(0, 3599, 60), 3300);
+        // The replay may have started again since.
+        assert_eq!(extras.shorten(3420, 3599, 60), 3420);
     }
     #[test]
     fn bookmarks_become_notes() {

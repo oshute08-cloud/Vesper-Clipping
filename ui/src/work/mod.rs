@@ -24,6 +24,7 @@ mod join;
 mod look;
 mod media;
 pub mod mp4;
+mod notice;
 mod reel;
 mod rtmp;
 mod save;

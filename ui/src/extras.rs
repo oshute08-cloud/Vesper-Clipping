@@ -20,6 +20,12 @@ pub struct Extras {
     pub keys: [Option<Hotkey>; 5],
     pub short: u32,
     pub chime: bool,
+    /// A note on the screen when something was saved.
+    pub notice: bool,
+    /// Clips begin where the last one ended.
+    pub fresh: bool,
+    /// Save the replay when a recording starts.
+    pub lead: bool,
 }
 impl Default for Extras {
     fn default() -> Self {
@@ -27,6 +33,9 @@ impl Default for Extras {
             keys: [None; 5],
             short: 15,
             chime: false,
+            notice: false,
+            fresh: false,
+            lead: false,
         }
     }
 }
@@ -65,6 +74,9 @@ impl Extras {
             .env("VESPER_KEYS", keys.join(","))
             .env("VESPER_SHORT", self.short.to_string())
             .env("VESPER_CHIME", if self.chime { "1" } else { "0" })
+            .env("VESPER_NOTICE", if self.notice { "1" } else { "0" })
+            .env("VESPER_NO_OVERLAP", if self.fresh { "1" } else { "0" })
+            .env("VESPER_LEAD", if self.lead { "1" } else { "0" })
             .env("VESPER_GAME", game(exe))
             .env("VESPER_NOTES", super::details::notes_file());
     }

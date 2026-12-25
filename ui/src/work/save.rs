@@ -496,6 +496,9 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             recent.pop_front();
         }
         job.extras.note(&name, kept, last, origin, clock, fps);
+        if !part {
+            job.extras.covered(last);
+        }
         (job.event)(&format!("ready {name}"));
         if !gaps.is_empty() {
             (job.event)(&format!("audio-gap{gaps}"));
