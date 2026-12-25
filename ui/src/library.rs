@@ -1257,9 +1257,16 @@ impl Library {
             // A reel of reels and exports would repeat the same moments.
             .filter(|c| {
                 let name = c.path.file_name().unwrap_or_default().to_string_lossy();
-                !["Reel-", "Share-", "Vertical-", "Edit-", "Vesper rehearsal"]
-                    .iter()
-                    .any(|start| name.starts_with(start))
+                ![
+                    "Reel-",
+                    "Studio-",
+                    "Share-",
+                    "Vertical-",
+                    "Edit-",
+                    "Vesper rehearsal",
+                ]
+                .iter()
+                .any(|start| name.starts_with(start))
             })
             .take(8)
             .collect();

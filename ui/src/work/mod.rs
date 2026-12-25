@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod append;
 mod care;
 mod cut;
 mod export;
@@ -261,6 +262,7 @@ pub fn main(name: &str, args: &[std::ffi::OsString]) -> i32 {
         "session" => session::main(args),
         "export" => request().and_then(|order| export::main(&order)),
         "join" => folder().and_then(|f| join::main(f, request()?)),
+        "append" => request().and_then(|wish| append::main(&wish)),
         "reel" => folder().and_then(|f| reel::main(f, &request()?)),
         "titles" => request().and_then(|wish| titles::main(&wish)),
         "care" => {

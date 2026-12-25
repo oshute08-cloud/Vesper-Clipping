@@ -372,6 +372,40 @@ impl Edit {
         self.shots = vec![Shot::default(); spans.len()];
         self.spans = spans;
     }
+    /// The same edit on a longer recording, with what was added as its last
+    /// piece. `names` are the tracks of the longer one.
+    pub fn extended(mut self, from: i64, to: i64, names: &[String]) -> Option<Self> {
+        if self.spans.len() >= MOST_PIECES || from >= to {
+            return None;
+        }
+        self = self.upgraded();
+        let place: Vec<_> = names
+            .iter()
+            .map(|n| self.sounds.iter().position(|s| s.name == *n))
+            .collect();
+        for piece in &mut self.fades {
+            *piece = place
+                .iter()
+                .map(|i| i.map_or([0; 2], |i| piece[i]))
+                .collect();
+        }
+        self.sounds = names
+            .iter()
+            .zip(&place)
+            .map(|(name, i)| match i {
+                Some(i) => self.sounds[*i].clone(),
+                None => Sound {
+                    name: name.clone(),
+                    muted: false,
+                    level: 100,
+                },
+            })
+            .collect();
+        self.spans.push([from, to]);
+        self.fades.push(vec![[0; 2]; names.len()]);
+        self.shots.push(Shot::default());
+        self.fits(to, names).then_some(self)
+    }
     /// Give an edit saved before fades its empty ones.
     pub fn upgraded(mut self) -> Self {
         if self.fades.is_empty() {
@@ -695,6 +729,20 @@ fn joined(spans: impl Iterator<Item = [i64; 2]>) -> Vec<[i64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_longer_recording_keeps_the_edit_and_adds_a_piece() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut e = Edit::new(600, &names(&["Mic"]));
+        e.set_spans(vec![[0, 100], [200, 500]]);
+        e.set_fade(1, 0, false, 30);
+        e.sounds[0].level = 60;
+        let longer = names(&["Game", "Mic"]);
+        let more = e.clone().extended(600, 900, &longer).unwrap();
+        assert_eq!(more.spans, [[0, 100], [200, 500], [600, 900]]);
+        assert_eq!((more.sounds[0].level, more.sounds[1].level), (100, 60));
+        assert_eq!((more.fade(1, 0), more.fade(1, 1)), ([0, 0], [30, 0]));
+        assert!(e.extended(900, 900, &longer).is_none());
+    }
     fn edit(spans: &[[i64; 2]]) -> Edit {
         let mut e = Edit::new(1000, &["Game".to_owned(), "Mic".to_owned()]);
         e.set_spans(spans.to_vec());

@@ -148,6 +148,14 @@ struct Project {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
+/// Another clip on its way to the end of the timeline.
+struct Adding {
+    job: join::Job,
+    /// The recording that is being edited, and the longer one.
+    source: PathBuf,
+    target: PathBuf,
+    title: String,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Saved {
     clip: String,
@@ -200,6 +208,7 @@ pub struct Trial {
     /// Most removed frames played after a cut, and the frame it stopped on.
     over: i64,
     end: i64,
+    report: String,
 }
 #[derive(Default)]
 pub struct Studio {
@@ -259,6 +268,7 @@ pub struct Studio {
     part: usize,
     still: Option<Receiver<Result<(PathBuf, ColorImage), ()>>>,
     pub queue: export::Queue,
+    adding: Option<Adding>,
     /// Seconds into the chosen clip, noted during capture.
     pub bookmarks: Vec<f64>,
     /// The window that owns file pickers.
@@ -486,6 +496,7 @@ impl Studio {
             .filter(|(path, _)| path.is_file());
         Self {
             queue: export::Queue::load(home.join("exports.json")),
+            adding: None,
             chosen,
             home,
             ..Self::default()
@@ -917,6 +928,7 @@ impl Studio {
         }
         self.wake(ctx);
         self.receive();
+        self.added();
         self.compose(ctx);
         self.follow();
         self.listen();
@@ -1057,12 +1069,33 @@ impl Studio {
                 }
             }
             3 if !self.queue.busy() => {
-                return Some(format!(
+                trial.report = format!(
                     "over={}\nend={}\nexport={}\n",
                     trial.over,
                     trial.end,
                     self.queue.status()
-                ));
+                );
+                // Writes beside the review clip, so only when asked for.
+                let Some(more) = std::env::var_os("VESPER_REVIEW_NEXT") else {
+                    return Some(std::mem::take(&mut trial.report));
+                };
+                let p = self.project.as_ref()?;
+                let (source, title) = (p.path.clone(), p.title.clone());
+                trial.end = p.clip.frames;
+                self.append(&Context::default(), source, title, more.into());
+                next(4);
+            }
+            4 if self.adding.is_none() && self.project.is_some() => {
+                let p = self.project.as_ref()?;
+                trial.report += &format!(
+                    "added={}\nspans={:?}\nfrom={}\nframes={}\nfade={:?}\n",
+                    p.path.file_name()?.to_string_lossy(),
+                    p.edit.spans,
+                    trial.end,
+                    p.clip.frames,
+                    p.edit.fade(0, 0),
+                );
+                return Some(std::mem::take(&mut trial.report));
             }
             _ => {}
         }
@@ -2621,6 +2654,91 @@ impl Studio {
             });
         });
     }
+    /// Put another clip behind the last piece. This makes one longer recording
+    /// in the background, and the edit moves over to it.
+    fn add_clip(&mut self, ctx: &Context) {
+        if self.adding.is_some() {
+            return;
+        }
+        let Some(p) = &self.project else {
+            return;
+        };
+        if p.edit.spans.len() >= edit::MOST_PIECES {
+            self.note = "This timeline has all the pieces it can hold".into();
+            return;
+        }
+        let (source, title) = (p.path.clone(), p.title.clone());
+        let Ok(Some(next)) = player::pick(self.owner, 7) else {
+            return;
+        };
+        self.append(ctx, source, title, next);
+    }
+    fn append(&mut self, ctx: &Context, source: PathBuf, title: String, next: PathBuf) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_millis());
+        let target = source.with_file_name(format!("Studio-{now}.mp4"));
+        let wish = serde_json::json!({"first": source, "next": next, "target": target});
+        let job = join::Job::launch_for(
+            &self.game,
+            ctx,
+            "append",
+            vec![],
+            wish.to_string().into_bytes(),
+            "Adding the clip…".into(),
+            |code| match code {
+                0 => "Clip added",
+                3 => "Not enough free space to add this clip",
+                4 => "Could not read or write these files",
+                6 => "Adding the clip was cancelled",
+                _ => "This video cannot be added",
+            },
+        );
+        self.adding = Some(Adding {
+            job,
+            source,
+            target,
+            title,
+        });
+    }
+    /// Move the edit to the longer recording once it is there.
+    fn added(&mut self) {
+        let Some(adding) = &self.adding else {
+            return;
+        };
+        let (message, code) = adding.job.report();
+        self.note = message;
+        let Some(code) = code else {
+            return;
+        };
+        let adding = self.adding.take().unwrap();
+        if code != 0 {
+            return;
+        }
+        // Another clip may have been opened meanwhile. The new one is in the Library.
+        let Some(p) = self.project.as_ref().filter(|p| p.path == adding.source) else {
+            self.note = "The longer clip is in your Library".into();
+            return;
+        };
+        let moved = inspect(&adding.target).and_then(|clip| {
+            let edit = p.edit.clone();
+            let mut edit = edit.extended(p.clip.frames, clip.frames, &clip.names)?;
+            edit.copy &= clip.keys.contains(&p.clip.frames);
+            Some((identity(&adding.target)?.0, edit))
+        });
+        let Some((clip, edit)) = moved else {
+            self.note = "The longer clip is in your Library".into();
+            return;
+        };
+        let file = self.home.join(file_name(&clip));
+        if library::store(&file, &Saved { clip, edit }).is_err() {
+            self.note = "Could not save this edit".into();
+            return;
+        }
+        self.bookmarks.clear();
+        self.open(adding.target, adding.title);
+        self.note = "Clip added at the end".into();
+    }
     /// Choose a song, or another one for the same place.
     fn add_song(&mut self) {
         let Ok(Some(file)) = player::pick(self.owner, 5) else {
@@ -2660,7 +2778,8 @@ impl Studio {
     fn layers_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
         let look = self.project.as_ref().unwrap().edit.look.clone();
         let third = |i: usize, y: f32| rect(x + i as f32 * (w + 6.) / 3., y, (w - 12.) / 3., 34.);
-        if button(ui, third(0, 214.), "Add text", false) {
+        let part = |i: usize| rect(x + i as f32 * (w + 6.) / 4., 214., (w - 18.) / 4., 34.);
+        if button(ui, part(0), "+ Text", false) {
             self.add_layer(Layer {
                 text: "Your text".into(),
                 size: 8.,
@@ -2669,22 +2788,21 @@ impl Studio {
             });
             return;
         }
-        if button(ui, third(1, 214.), "Add picture", false) {
+        if button(ui, part(1), "+ Picture", false) {
             self.add_picture(None);
             return;
         }
         let sung = look.song.is_some();
-        if button(
-            ui,
-            third(2, 214.),
-            if sung { "Song" } else { "Add song" },
-            false,
-        ) {
+        if button(ui, part(2), if sung { "Song" } else { "+ Song" }, false) {
             if sung {
                 self.pick = Pick::Song;
             } else {
                 self.add_song();
             }
+            return;
+        }
+        if button(ui, part(3), "+ Clip", self.adding.is_some()) {
+            self.add_clip(ui.ctx());
             return;
         }
         let half = (w - 14.) * 0.5;
@@ -2804,7 +2922,7 @@ impl Studio {
             }
             _ => {
                 for (i, line) in [
-                    "Put words, pictures or a song over the video.",
+                    "Put words, pictures or a song over the video, or a clip after it.",
                     "Drag them on the picture and on the timeline.",
                 ]
                 .into_iter()

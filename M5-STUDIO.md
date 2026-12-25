@@ -46,6 +46,14 @@ A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes th
 - Playback pauses briefly at a cut to find the next frame, and the song pauses with it. The export has no such gap.
 - Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
 
+## Several clips on one timeline
+
+**Layers → + Clip** puts another MP4 or MOV after the last piece. Vesper writes one longer recording, `Studio-….mp4`, next to the open clip and moves the whole edit over to it: pieces, fades, layers and song. Both originals stay as they are. Undo starts again from there.
+
+Two Vesper clips recorded with the same settings are copied without any loss. Two 60-second clips took 3 s. Anything else is fitted to 1080p at the open clip's frame rate and encoded again, which took 27 s for 66 seconds. Sound tracks keep their names. Where one video lacks a track, it is silent.
+
+`lab/append_check.py first.mp4 second.mp4` tests both ways. Pictures from both sides of the seam matched their originals (SSIM 1.0 copied, 0.996 encoded).
+
 ## Export
 
 - **Exact cuts** encodes only the frames around a cut again and copies the rest. If a recording does not allow that, all of it is encoded with NVENC.
@@ -77,5 +85,5 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 - Only 1080p H.264 recordings made by Vesper open.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
 - Fades change sound only. The picture does not fade.
-- Not built yet: gain curves, solo, shifting a track in time crossfades, changing the order of pieces and multi-clip timelines. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
+- Not built yet: gain curves, solo, shifting a track in time, crossfades between pieces and changing the order of pieces. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.
