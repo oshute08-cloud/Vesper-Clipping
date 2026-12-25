@@ -38,6 +38,8 @@ Off by default. When a limit is set, the oldest replays go to the Recycle Bin. S
 
 **Select** (or Ctrl and a click) starts choosing. The chosen clips can be opened together on one Studio timeline, in the order they were clicked, starred, copied as files, made into a reel or moved to the Recycle Bin. Delete asks once more and leaves out starred clips. Moving to the Recycle Bin happens in the background.
 
+Drag a clip out of **Library** or **Home** to copy it into another program, such as Discord, an editor or File Explorer. If it is one of the chosen clips, all of them go along. Vesper only offers a copy, so the clip itself always stays. A clip that is dropped back on Vesper changes nothing.
+
 ## For Discord
 
 **For Discord** in a clip's details makes a copy of at most 20 MB, the free limit since August 2026, and puts it on the clipboard. A 60-second clip of 304 MB became 18.4 MB at 720p and 60 frames a second in 25 seconds. A clip that is small enough is copied as it is. Like every export it waits while a game is being captured.

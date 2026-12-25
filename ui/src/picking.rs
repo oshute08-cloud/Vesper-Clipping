@@ -43,6 +43,59 @@ impl Library {
         }
         true
     }
+    /// Starts to drag a clip out of the window, with all chosen ones if it is
+    /// one of them.
+    pub(super) fn pull(&mut self, ui: &Ui, id: &str, choosing: bool, hit: &Response) {
+        // Any less is still a click.
+        let click = ui.ctx().options(|o| o.input_options.max_click_dist);
+        // egui also calls it a drag when the button is only held for a while.
+        let moved = ui.input(|i| {
+            let ends = i.pointer.press_origin().zip(i.pointer.latest_pos());
+            ends.is_some_and(|(from, to)| from.distance(to) > click)
+        });
+        if !moved || !hit.dragged_by(PointerButton::Primary) {
+            return;
+        }
+        let one = [id.to_owned()];
+        let picked = self
+            .picked
+            .as_deref()
+            .filter(|p| choosing && p.contains(&one[0]));
+        let files = picked.unwrap_or(&one).iter();
+        self.pulled = files
+            .filter_map(|id| self.clips.iter().find(|c| c.id == *id))
+            .map(|c| c.path.clone())
+            .collect();
+    }
+    /// Let Windows carry the dragged clips. It only returns once they are
+    /// dropped, so this comes after everything else in a frame.
+    pub fn hand_over(&mut self, ctx: &Context) {
+        let files = std::mem::take(&mut self.pulled);
+        if files.is_empty() || self.owner == 0 {
+            return;
+        }
+        if !player::drag(self.owner, &files) {
+            self.error = "Windows could not take this clip.".into();
+        }
+        self.handed = true;
+        ctx.request_repaint();
+    }
+    /// Windows keeps the end of a drag to itself, so tell egui about it.
+    pub fn let_go(&mut self, input: &mut RawInput) {
+        if !std::mem::take(&mut self.handed) {
+            return;
+        }
+        // Our own clips, dropped on the window they came from.
+        input.dropped_files.clear();
+        let release = Event::PointerButton {
+            pos: Pos2::ZERO,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Before anything the pointer did since.
+        input.events.splice(0..0, [release, Event::PointerGone]);
+    }
     /// Actions for the chosen clips, in the order they were chosen.
     pub(super) fn pick_bar(&mut self, ui: &mut Ui, bar: Rect, capturing: bool) {
         let ids = self.picked.clone().unwrap_or_default();
@@ -179,6 +232,87 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_drag_takes_the_chosen_clips_and_a_click_still_opens() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx);
+        app.go(1);
+        let mut lib = Library::load();
+        lib.last = Some(Instant::now());
+        for i in 0..9 {
+            let name = format!("missing {i}.mp4");
+            lib.previews.insert(name.clone(), (None, 1.));
+            lib.clips.push(super::super::tests::clip(&name, 1, i));
+        }
+        app.shelf = Some(lib);
+        let draw = |app: &mut App, events: Vec<Event>| {
+            let mut input = RawInput {
+                events,
+                screen_rect: Some(rect(0., 0., 1400., 860.)),
+                ..Default::default()
+            };
+            app.shelf.as_mut().unwrap().let_go(&mut input);
+            let _ = ctx.run(input, |ctx| app.draw(ctx));
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (from, to) = (pos2(250., 320.), pos2(300., 330.));
+        let lib = |app: &mut App| -> Vec<PathBuf> {
+            std::mem::take(&mut app.shelf.as_mut().unwrap().pulled)
+        };
+        for _ in 0..3 {
+            draw(&mut app, vec![Event::PointerMoved(from)]);
+        }
+        // A few points are still a click. There is no such file to play.
+        draw(&mut app, vec![button(from, true)]);
+        draw(&mut app, vec![Event::PointerMoved(from + vec2(3., 2.))]);
+        assert!(lib(&mut app).is_empty());
+        draw(&mut app, vec![button(from + vec2(3., 2.), false)]);
+        draw(&mut app, vec![]);
+        assert_eq!(app.shelf.as_ref().unwrap().error, UNPLAYABLE);
+        app.shelf.as_mut().unwrap().error.clear();
+        // One clip.
+        draw(
+            &mut app,
+            vec![Event::PointerMoved(from), button(from, true)],
+        );
+        draw(&mut app, vec![Event::PointerMoved(to)]);
+        let one = lib(&mut app);
+        assert!(one.len() == 1 && one[0].to_string_lossy().starts_with("missing"));
+        // Windows drops it back on this window and hides the end of the drag.
+        app.shelf.as_mut().unwrap().handed = true;
+        let mut input = RawInput {
+            dropped_files: vec![DroppedFile::default()],
+            ..Default::default()
+        };
+        app.shelf.as_mut().unwrap().let_go(&mut input);
+        assert!(input.dropped_files.is_empty());
+        draw(&mut app, input.events);
+        draw(&mut app, vec![Event::PointerMoved(from)]);
+        assert!(!ctx.input(|i| i.pointer.any_down()) && lib(&mut app).is_empty());
+        assert!(app.shelf.as_ref().unwrap().error.is_empty());
+        // All chosen clips, in their order, if the dragged one is among them.
+        let all = [PathBuf::from("missing 5.mp4"), one[0].clone()];
+        let ids: Vec<_> = all.iter().map(|p| p.display().to_string()).collect();
+        for (picked, wanted) in [(&ids[..], &all[..]), (&ids[..1], &one[..])] {
+            app.shelf.as_mut().unwrap().picked = Some(picked.to_vec());
+            draw(
+                &mut app,
+                vec![Event::PointerMoved(from), button(from, true)],
+            );
+            draw(&mut app, vec![Event::PointerMoved(to)]);
+            assert_eq!(lib(&mut app), wanted);
+            draw(&mut app, vec![button(to, false)]);
+            // The drag chose nothing and opened nothing.
+            let shelf = app.shelf.as_ref().unwrap();
+            assert_eq!(shelf.picked.as_deref(), Some(picked));
+            assert!(shelf.error.is_empty());
+        }
+    }
     #[test]
     fn clips_leave_the_page_at_once_and_return_if_windows_refuses() {
         let dir = std::env::temp_dir().join(format!("vesper-pick-{}", std::process::id()));

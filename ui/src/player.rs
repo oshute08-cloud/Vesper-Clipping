@@ -10,6 +10,9 @@ use std::{
 
 unsafe extern "C" {
     fn vesper_folder(owner: usize, pick: i32, out: *mut u16, count: usize) -> i32;
+    fn vesper_drag(owner: usize, files: *const u16) -> i32;
+    #[cfg(test)]
+    fn vesper_carried(files: *const u16, out: *mut u16, count: usize) -> i32;
     fn vesper_thumbnail(
         path: *const u16,
         pixels: *mut u8,
@@ -53,6 +56,16 @@ pub fn pick(owner: usize, mode: i32) -> Result<Option<PathBuf>, ()> {
         0 => Ok(None),
         _ => Ok(Some(PathBuf::from(OsString::from_wide(&buf[..n as usize])))),
     }
+}
+
+/// One path after the other, each with its own end, and one more at the end.
+fn listed(files: &[PathBuf]) -> Vec<u16> {
+    files.iter().flat_map(|f| wide(f)).chain([0]).collect()
+}
+/// Drag files to another program, as File Explorer does. Returns once they are
+/// dropped or the drag is cancelled. False when Windows did not take them.
+pub fn drag(owner: usize, files: &[PathBuf]) -> bool {
+    unsafe { vesper_drag(owner, listed(files).as_ptr()) != 0 }
 }
 
 pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
@@ -1188,6 +1201,42 @@ mod tests {
         assert!(!draw(&mut beat));
         beat.done -= Duration::from_secs(3);
         assert!(draw(&mut beat) && beat.left == Beat::TRIAL);
+    }
+    /// The files that another program would get from a drag.
+    fn carried(files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = vec![0; 32768];
+        let n = unsafe { vesper_carried(listed(files).as_ptr(), out.as_mut_ptr(), out.len()) };
+        out.split(|c| *c == 0)
+            .take(n as usize)
+            .map(|p| PathBuf::from(OsString::from_wide(p)))
+            .collect()
+    }
+    #[test]
+    fn dragged_files_arrive_whatever_their_names() {
+        let root = std::env::temp_dir().join(format!("vesper drag {}", std::process::id()));
+        let other = root.join("Other folder, É");
+        std::fs::create_dir_all(&other).unwrap();
+        // Windows writes a short folder name such as TEMPAD~1 out in full.
+        let full = |files: &[PathBuf]| -> Vec<PathBuf> {
+            let full = files.iter().map(|f| f.canonicalize().unwrap());
+            full.collect()
+        };
+        let files = [
+            root.join("Vesper-1-2.mp4"),
+            root.join("It's a 'great' play, 100% & more; (1).mp4"),
+            root.join("Été 日本語 🎮.mp4"),
+            other.join("  two  spaces.mp4"),
+        ];
+        for file in &files {
+            std::fs::write(file, b"clip").unwrap();
+        }
+        assert_eq!(full(&carried(&files[1..2])), full(&files[1..2]));
+        // From several folders, in the order they were chosen.
+        assert_eq!(full(&carried(&files)), full(&files));
+        // A clip that is gone stops the drag, instead of leaving one out.
+        assert!(carried(&[files[0].clone(), root.join("gone.mp4")]).is_empty());
+        assert!(carried(&[]).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn slow_timeline_drag_moves_single_frames() {

@@ -2136,12 +2136,19 @@ impl eframe::App for App {
             return;
         }
         self.draw(ctx);
+        #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            lib.hand_over(ctx);
+        }
     }
 
     #[cfg(windows)]
     fn raw_input_hook(&mut self, _ctx: &Context, input: &mut RawInput) {
         if let Some(reel) = &mut self.reel {
             reel.point(input);
+        }
+        if let Some(lib) = &mut self.shelf {
+            lib.let_go(input);
         }
     }
 

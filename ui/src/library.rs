@@ -294,6 +294,9 @@ pub struct Library {
     done: Option<(Instant, &'static str)>,
     /// Clips chosen for one action, by their id. None while not choosing.
     picked: Option<Vec<String>>,
+    /// Clips being dragged out of the window, and whether Windows had them.
+    pulled: Vec<PathBuf>,
+    handed: bool,
     /// Clips on their way to the Recycle Bin, and what came of it.
     leaving: Vec<PathBuf>,
     left: Option<Receiver<Vec<PathBuf>>>,
@@ -430,6 +433,8 @@ impl Library {
             sure: None,
             done: None,
             picked: None,
+            pulled: vec![],
+            handed: false,
             leaving: vec![],
             left: None,
             together: None,
@@ -1161,6 +1166,7 @@ impl Library {
         let id = clip.id.clone();
         let title = self.title(&clip).to_owned();
         let response = interaction(ui, r, &format!("Play {title}"))
+            .interact(Sense::drag())
             .on_hover_text(clip.path.display().to_string());
         let hover = tween(
             ui,
@@ -1215,6 +1221,7 @@ impl Library {
             }
         }
         let choosing = !compact && self.pickable_tile(ui, &id, r, &response);
+        self.pull(ui, &id, choosing, &response);
         if compact {
             let tag = rect(r.left() + 12., r.bottom() - 42., 116., 30.);
             ui.painter()

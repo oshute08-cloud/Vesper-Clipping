@@ -126,6 +126,24 @@ void compact() {
     HeapCompact(GetProcessHeap(),0);
 }
 
+// Files as File Explorer hands them over. `files` holds one path after the
+// other, each with its own end, and one more end after the last.
+HRESULT carry(const wchar_t* files, IDataObject** out) {
+    std::vector<PIDLIST_ABSOLUTE> ids;
+    HRESULT hr=S_OK;
+    for (auto path=files; *path && SUCCEEDED(hr); path+=wcslen(path)+1) {
+        PIDLIST_ABSOLUTE id{};
+        hr=SHParseDisplayName(path,nullptr,&id,0,nullptr);
+        if (SUCCEEDED(hr)) ids.push_back(id);
+    }
+    ComPtr<IShellItemArray> items;
+    if (SUCCEEDED(hr)) hr=SHCreateShellItemArrayFromIDLists(static_cast<UINT>(ids.size()),
+        const_cast<PCIDLIST_ABSOLUTE*>(ids.data()),&items);
+    if (SUCCEEDED(hr)) hr=items->BindToHandler(nullptr,BHID_DataObject,IID_PPV_ARGS(out));
+    for (auto id : ids) CoTaskMemFree(id);
+    return hr;
+}
+
 // Created, controlled and destroyed on the window thread. Frames stay on the
 // GPU and are drawn by the app, so controls can sit on top of the picture.
 struct Player {
@@ -306,6 +324,30 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
     if (len < count) std::wmemcpy(out, path, len);
     CoTaskMemFree(path);
     return len < count ? static_cast<int>(len) : -1;
+}
+
+// Drag files to another program. Returns once they are dropped or the drag is
+// cancelled. Only ever offers a copy, so nothing can take a clip away.
+int vesper_drag(HWND owner, const wchar_t* files) {
+    ComPtr<IDataObject> data;
+    DWORD effect{};
+    return SUCCEEDED(carry(files,&data)) &&
+           SUCCEEDED(SHDoDragDrop(owner,data.Get(),nullptr,DROPEFFECT_COPY,&effect));
+}
+// The files that another program would get, for checks. Same list as above.
+int vesper_carried(const wchar_t* files, wchar_t* out, size_t count) {
+    Apartment apartment;
+    ComPtr<IDataObject> data;
+    FORMATETC format{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};
+    STGMEDIUM medium{};
+    if (FAILED(carry(files,&data)) || FAILED(data->GetData(&format,&medium))) return 0;
+    const auto drop=static_cast<HDROP>(medium.hGlobal);
+    const UINT n=DragQueryFileW(drop,UINT_MAX,nullptr,0);
+    size_t used=0;
+    for (UINT i=0;i<n && used<count;++i)
+        used+=DragQueryFileW(drop,i,out+used,static_cast<UINT>(count-used))+1;
+    ReleaseStgMedium(&medium);
+    return static_cast<int>(n);
 }
 
 // A single background worker asks the Windows thumbnail cache for visible files.
