@@ -19,6 +19,7 @@
 #include <propkey.h>
 #include <wrl/client.h>
 #include <new>
+#include "decoder.h"
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -75,21 +76,48 @@ struct Interop {
 // Media Foundation stays started for the same reason: a full stop ends its
 // worker threads, and the driver keeps memory for each one ever started.
 // Window thread only. The process exit releases both.
-bool adopt(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context) {
+// They also share its manager, which a kept decoder belongs to.
+bool adopt(ComPtr<ID3D11Device>& device, ComPtr<ID3D11DeviceContext>& context, ComPtr<IMFDXGIDeviceManager>& manager) {
     static bool started{};
     static ID3D11Device* kept{};
-    if (!started) started=SUCCEEDED(MFStartup(MF_VERSION));
+    static IMFDXGIDeviceManager* shared{};
+    if (!started) {
+        started=SUCCEEDED(MFStartup(MF_VERSION));
+        if (started) decoder::enlist();
+    }
     if (!started) return false;
     if (kept && FAILED(kept->GetDeviceRemovedReason())) {
+        decoder::clear();
+        shared->Release();
+        shared=nullptr;
         kept->Release();
         kept=nullptr;
     }
-    if (!kept && FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
-            D3D11_SDK_VERSION,&kept,nullptr,nullptr))) return false;
+    if (!kept) {
+        ComPtr<ID3D11Device> fresh;
+        ComPtr<IMFDXGIDeviceManager> owner;
+        UINT token{};
+        if (FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,
+                D3D11_SDK_VERSION,&fresh,nullptr,nullptr)) ||
+            FAILED(MFCreateDXGIDeviceManager(&token,&owner)) ||
+            FAILED(owner->ResetDevice(fresh.Get(),token))) return false;
+        kept=fresh.Detach();
+        shared=owner.Detach();
+    }
+    manager=shared;
     device=kept;
     device->GetImmediateContext(&context);
     return true;
+}
+// A decoder holds video memory, so do not keep it once no clip was open for a
+// while. The timer runs in the window's message loop.
+UINT_PTR idle{};
+int opened{};
+void CALLBACK rest(HWND, UINT, UINT_PTR, DWORD) {
+    KillTimer(nullptr,idle);
+    idle=0;
+    decoder::clear();
 }
 // Return freed heap pages to Windows, instead of keeping them for reuse.
 void compact() {
@@ -114,18 +142,21 @@ struct Player {
     Interop gl;
     HANDLE bridge{}, shared{};
 
+    Player() {
+        ++opened;
+        if (idle) KillTimer(nullptr,idle);
+        idle=0;
+    }
     bool open(const wchar_t* path) {
-        if (!adopt(device,context)) return false;
+        if (!adopt(device,context,manager)) return false;
         ComPtr<ID3D11Multithread> shared_context;
         if (FAILED(context.As(&shared_context))) return false;
         shared_context->SetMultithreadProtected(TRUE);
-        UINT token{};
         ComPtr<IMFMediaEngineClassFactory> factory;
         ComPtr<IMFAttributes> settings;
         ComPtr<IMFMediaEngine> basic;
         notify.Attach(new(std::nothrow) Notify);
-        if (!notify || FAILED(MFCreateDXGIDeviceManager(&token,&manager)) ||
-            FAILED(manager->ResetDevice(device.Get(),token)) ||
+        if (!notify ||
             FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&factory))) ||
             FAILED(MFCreateAttributes(&settings,3)) ||
             FAILED(settings->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,notify.Get())) ||
@@ -234,6 +265,7 @@ struct Player {
         context.Reset();
         device.Reset();
         compact();
+        if (!--opened) idle=SetTimer(nullptr,0,30000,rest);
     }
 };
 }
