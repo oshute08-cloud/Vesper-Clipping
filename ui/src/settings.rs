@@ -473,6 +473,15 @@ impl App {
                 self.recorder.editor.begin_for(slot);
             }
         }
+        if let Some(pad) = rows.choice(
+            "Save clip with a controller",
+            "Press both together. The game gets them too.",
+            self.recorder.extras.pad,
+            &extras::PADS,
+        ) {
+            self.recorder.extras.pad = pad;
+            self.recorder.extras.save();
+        }
         let y = rows.y + 26.;
         text(rows.ui, rows.x, y, "In this window", 18., WHITE);
         for (i, (key, what)) in [

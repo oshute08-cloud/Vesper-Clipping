@@ -26,6 +26,7 @@ mod look;
 mod media;
 pub mod mp4;
 mod notice;
+mod pad;
 mod reel;
 mod rtmp;
 mod save;

@@ -111,6 +111,9 @@ pub struct Extras {
     session: String,
     keys: Vec<(&'static str, u32)>,
     short_seconds: i64,
+    /// Which two controller buttons save a clip. Zero for none.
+    pad: usize,
+    over: session::Gate,
     chime: bool,
     /// Tells on screen what happened.
     notice: Option<notice::Notice>,
@@ -145,6 +148,8 @@ impl Extras {
                 "30" => 30,
                 _ => 15,
             },
+            pad: read("VESPER_PAD").parse().unwrap_or(0),
+            over: session::Gate::default(),
             chime: read("VESPER_CHIME") == "1",
             notice: (read("VESPER_NOTICE") == "1").then(Default::default),
             fresh: read("VESPER_NO_OVERLAP") == "1",
@@ -234,7 +239,16 @@ impl Extras {
             }
         }
     }
+    /// Save a clip whenever the chosen controller buttons are pressed.
+    pub fn hold_pad(&self) {
+        pad::watch(self.pad, &self.over, || {
+            if !signal(&self.session, "save", true) {
+                self.play("refused");
+            }
+        });
+    }
     pub fn close(&self) {
+        self.over.open();
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
         if self.keys.is_empty() {
             return;

@@ -13,12 +13,21 @@ pub const ACTIONS: [(&str, &str, Hotkey); 5] = [
     ("Screenshot", "shot", Hotkey(0x174)),
 ];
 pub const LENGTHS: [u32; 4] = [10, 15, 20, 30];
+/// Controller buttons, in the order of work/pad.rs.
+pub const PADS: [(u8, &str); 4] = [
+    (0, "Off"),
+    (1, "Both sticks"),
+    (2, "View + down"),
+    (3, "View + RB"),
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Extras {
     pub keys: [Option<Hotkey>; 5],
     pub short: u32,
+    /// Two controller buttons that save a clip. Zero for none.
+    pub pad: u8,
     pub chime: bool,
     /// A note on the screen when something was saved.
     pub notice: bool,
@@ -32,6 +41,7 @@ impl Default for Extras {
         Self {
             keys: [None; 5],
             short: 15,
+            pad: 0,
             chime: false,
             notice: false,
             fresh: false,
@@ -73,6 +83,7 @@ impl Extras {
         command
             .env("VESPER_KEYS", keys.join(","))
             .env("VESPER_SHORT", self.short.to_string())
+            .env("VESPER_PAD", self.pad.to_string())
             .env("VESPER_CHIME", if self.chime { "1" } else { "0" })
             .env("VESPER_NOTICE", if self.notice { "1" } else { "0" })
             .env("VESPER_NO_OVERLAP", if self.fresh { "1" } else { "0" })

@@ -53,3 +53,7 @@ If you save twice within the replay length, the second clip begins where the fir
 ## Backgrounds
 
 `ui/src/paper.rs` draws all twelve, so they take no space in the package. Each has fine bright lines, which is what the glass bends most visibly. Drawing one took between 6 and 45 ms. The last two stay in memory.
+
+## Saving a clip with a controller
+
+**Settings → Shortcuts → Save clip with a controller** is off at first. It can use both sticks pressed together, View and down, or View and RB. The game gets the buttons too. Vesper only looks at controllers while capture runs and this is on, 33 times a second. It uses XInput, so Xbox controllers work, and others only if they appear as one. Tested without a real controller so far.
