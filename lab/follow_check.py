@@ -177,7 +177,7 @@ def main():
                                             'recovered_slots', 'repeated_frames', 'slots')})
     (folder/'follow.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result), folder, sep='\n')
-    long = [name for name, count in spans(frames) if count >= FPS//2]
+    long = [name for name, count in spans(frames) if count >= FPS]  # Longer than the test's own hop between games.
     order = [n for i, n in enumerate(long) if not i or long[i-1] != n]
     # The PC is heard on the desktop at the start, never during the first game.
     audio = report['clips'][0]['audio']['Game']
