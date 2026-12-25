@@ -25,11 +25,15 @@ pub const COLORS: [[u8; 3]; 8] = [
     [16, 16, 18],
 ];
 pub const STYLES: [&str; 4] = ["Outline", "Box", "Shadow", "Plain"];
-pub const MOTIONS: [&str; 3] = ["Cut", "Fade", "Rise"];
+pub const MOTIONS: [&str; 4] = ["Cut", "Fade", "Rise", "Pop"];
 /// Seconds of movement at each end.
 pub const MOVE: f64 = 0.25;
 /// How far a rising layer travels, as a part of the frame's height.
 pub const RISE: f64 = 0.05;
+/// A popping layer springs to its size in this time. The curve is also written
+/// as a filter in work/look.rs.
+pub const POP: f64 = 0.45;
+pub const SPRING: (f64, f64) = (14., 20.);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -113,11 +117,11 @@ impl Layer {
             ..self.clone()
         }
     }
-    /// How visible it is, and how far below its place in frame heights, some
-    /// seconds after it came in and before it goes.
-    pub fn pose(&self, since: f64, left: f64) -> (f32, f32) {
+    /// How visible it is, how far below its place in frame heights and how
+    /// large, some seconds after it came in and before it goes.
+    pub fn pose(&self, since: f64, left: f64) -> (f32, f32, f32) {
         if self.motion == 0 {
-            return (1., 0.);
+            return (1., 0., 1.);
         }
         let part = |t: f64| (t / MOVE).clamp(0., 1.);
         let below = if self.motion == 2 {
@@ -125,7 +129,12 @@ impl Layer {
         } else {
             0.
         };
-        (part(since).min(part(left)) as f32, below as f32)
+        if self.motion == 3 {
+            let t = since.clamp(0., POP);
+            let size = 1. - (-SPRING.0 * t).exp() * (SPRING.1 * t).cos();
+            return (part(left) as f32, 0., size.max(0.02) as f32);
+        }
+        (part(since).min(part(left)) as f32, below as f32, 1.)
     }
     /// Draw it for a frame of this size. None when there is nothing to see.
     pub fn draw(&self, width: f32, height: f32) -> Option<Drawing> {
@@ -400,11 +409,18 @@ mod tests {
             motion: 2,
             ..Layer::default()
         };
-        assert_eq!(layer.pose(0., 5.), (0., RISE as f32));
-        assert_eq!(layer.pose(1., 5.), (1., 0.));
-        assert_eq!(layer.pose(1., 0.), (0., 0.));
+        assert_eq!(layer.pose(0., 5.), (0., RISE as f32, 1.));
+        assert_eq!(layer.pose(1., 5.), (1., 0., 1.));
+        assert_eq!(layer.pose(1., 0.), (0., 0., 1.));
         layer.motion = 0;
-        assert_eq!(layer.pose(0., 0.), (1., 0.));
+        assert_eq!(layer.pose(0., 0.), (1., 0., 1.));
+        // A pop starts small, goes past its size and settles.
+        layer.motion = 3;
+        let sizes: Vec<_> = (0..60)
+            .map(|i| layer.pose(f64::from(i) / 60., 5.).2)
+            .collect();
+        let most = sizes.iter().fold(0_f32, |m, s| m.max(*s));
+        assert!(sizes[0] < 0.03 && (1.05..1.25).contains(&most) && (sizes[59] - 1.).abs() < 0.01);
         assert!(layer.fits());
     }
 }

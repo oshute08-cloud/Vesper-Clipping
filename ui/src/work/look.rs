@@ -330,7 +330,25 @@ pub fn over(
         let x = width as f64 * f64::from(layer.x) / 100. - f64::from(w) / 2.;
         let y = height as f64 * f64::from(layer.y) / 100. - f64::from(h) / 2.;
         let mut place = format!("x={x:.0}:y={y:.0}:enable='gte(t,{start:.4})*lt(t,{end:.4})'");
-        if layer.motion > 0 {
+        if layer.motion == 3 {
+            // Springs to its size around its middle.
+            let first = (start * rate as f64).round() as i64;
+            let frames = ((end - start) * rate as f64).ceil().max(1.) as i64;
+            let (damp, turn) = layers::SPRING;
+            let t = format!("clip(t-{start:.4},0,{})", layers::POP);
+            let size = format!("max(0.02,1-exp(-{damp}*{t})*cos({turn}*{t}))");
+            filters += &format!(
+                ",loop=loop={frames}:size=1:start=0,setpts=(N+{first})/({rate}*TB),\
+                 fade=t=out:st={:.4}:d={MOVE}:alpha=1,\
+                 scale=w='max(2,round(iw*{size}))':h='max(2,round(ih*{size}))':eval=frame",
+                (end - MOVE).max(start)
+            );
+            place = format!(
+                "x='{:.1}-w/2':y='{:.1}-h/2':enable='gte(t,{start:.4})*lt(t,{end:.4})'",
+                x + f64::from(w) / 2.,
+                y + f64::from(h) / 2.
+            );
+        } else if layer.motion > 0 {
             let first = (start * rate as f64).round() as i64;
             let frames = ((end - start) * rate as f64).ceil().max(1.) as i64;
             filters += &format!(

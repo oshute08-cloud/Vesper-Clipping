@@ -189,6 +189,23 @@ impl Job<'_> {
                     if (speed - 1.).abs() > 1e-4 {
                         shape += &format!(",{}", look::tempo(speed));
                     }
+                    // Stretched sound does not fit the next piece exactly, which
+                    // would click where the recording goes on.
+                    let other = |at: usize| (parts[at].shot.speed, parts[at].shot.still());
+                    let edge = |at: usize, before: usize| {
+                        parts[before].span[1] == parts[at].span[0] && other(before) != other(at)
+                    };
+                    let quick = 240.min(length / 4);
+                    if k > 0 && edge(k, k - 1) {
+                        shape += &format!(",afade=t=in:ss=0:ns={quick}");
+                    }
+                    if k + 1 < parts.len() && edge(k + 1, k) {
+                        let from = playing as i64 - quick;
+                        shape += &format!(
+                            ",apad=whole_len={0},atrim=end_sample={0},afade=t=out:ss={from}:ns={quick}",
+                            playing as i64
+                        );
+                    }
                     if still > 0 {
                         // The delay gives its last block a random time now and
                         // then, so count the samples again.

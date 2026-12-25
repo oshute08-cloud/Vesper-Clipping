@@ -724,6 +724,49 @@ impl Edit {
         self.shots.insert(i + 1, shot);
         true
     }
+    /// Slow down around a frame, and speed up on both sides of it. Gives the
+    /// piece that holds the moment, or nothing where there is no room.
+    pub fn ramp(&mut self, at: i64, fps: u32) -> Option<usize> {
+        // Seconds of the recording around the moment, and their speeds.
+        const STEPS: [(f64, u32); 7] = [
+            (-0.95, 250),
+            (-0.6, 175),
+            (-0.35, 100),
+            (-0.18, 30),
+            (0.22, 100),
+            (0.4, 175),
+            (0.65, 250),
+        ];
+        const END: f64 = 1.;
+        let (piece, moment) = self.source(at);
+        let [a, b] = self.spans[piece];
+        let shot = self.shots[piece];
+        let frame = |seconds: f64| moment + (seconds * f64::from(fps)).round() as i64;
+        if self.spans.len() + STEPS.len() > MOST_PIECES || frame(-0.4) <= a || frame(0.45) >= b {
+            return None;
+        }
+        let start: i64 = self.spans[..piece].iter().map(|[a, b]| b - a).sum();
+        let mut found = piece;
+        let marks = STEPS.iter().copied().chain([(END, 0)]);
+        for (seconds, speed) in marks {
+            let mark = frame(seconds);
+            if mark >= b {
+                break;
+            }
+            // Clips that begin close to the moment lose the first steps.
+            if mark > a {
+                self.split(start + mark - a);
+            }
+            let here = self.source(start + (mark - a).max(0)).0;
+            let own = if speed == 0 { shot.speed } else { speed };
+            self.shots[here].speed = own;
+            if speed == 30 {
+                found = here;
+            }
+        }
+        self.share = true;
+        Some(found)
+    }
     /// Remove a piece and close the gap.
     pub fn remove(&mut self, index: usize) -> bool {
         if self.spans.len() < 2 {
@@ -1182,6 +1225,22 @@ mod tests {
         assert_eq!(e.place(30.), 10.);
         assert_eq!(e.place(900.), 19.);
         assert!(e.keeps(19) && !e.keeps(20) && !e.keeps(49));
+    }
+    #[test]
+    fn a_ramp_is_slow_only_at_the_moment() {
+        let mut e = edit(&[[1000, 1600]]);
+        assert_eq!(e.ramp(300, 120), Some(4));
+        let speeds: Vec<_> = e.shots.iter().map(|s| s.speed).collect();
+        assert_eq!(speeds, [100, 250, 175, 100, 30, 100, 175, 250, 100]);
+        // Nothing is lost, and the moment is in the slow piece.
+        assert_eq!((e.cuts(), e.len()), (vec![[1000, 1600]], 600));
+        assert!(e.spans[4][0] < 1300 && 1300 < e.spans[4][1]);
+        // Close to the start there are fewer steps, and none without room.
+        let mut e = edit(&[[1000, 1600]]);
+        assert_eq!(e.ramp(60, 120), Some(2));
+        assert_eq!(e.shots[0].speed, 175);
+        let mut e = edit(&[[1000, 1600]]);
+        assert_eq!((e.ramp(10, 120), e.spans.len()), (None, 1));
     }
     #[test]
     fn split_and_delete_close_the_gap() {

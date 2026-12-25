@@ -417,6 +417,39 @@ class Export(unittest.TestCase):
             self.assertGreater(level(pcm[48000:], 440), .1)
             out.unlink()
 
+    def test_speeds_meet_without_a_click(self):
+        # A pure tone has no steep steps, unless two pieces do not fit together.
+        speeds = 100, 250, 175, 100, 30, 100, 175, 250
+        parts = [dict(span=[60*i, 60*i+60], fades=[[0, 0]]*3, shot=dict(speed=v)) for i, v in enumerate(speeds)]
+        out = export(self.order([[0, 480]], parts=parts, Mic=dict(muted=True), Discord=dict(muted=True)) | dict(look={}))
+        pcm = sound(out, 0)
+        steps = sorted(abs(b-a) for a, b in zip(pcm[2000:-3000], pcm[2001:]))
+        usual, worst = steps[len(steps)//2], steps[-1]
+        print(f'steepest step {worst:.4f}, usual {usual:.4f}, a 440 Hz tone of .2 has at most {.2*2*math.pi*440/48000:.4f}')
+        self.assertLess(worst, .03)
+        out.unlink()
+
+    def test_a_popping_word_is_where_the_preview_has_it(self):
+        frames = []
+        for motion in 0, 3:
+            layer = dict(text='III', size=20, x=50, y=50, motion=motion, style=3, **{'from': 60, 'to': 400})
+            out, _ = self.look(((0, 480),), layers=[layer])
+            raw = run_bytes([FF, '-v', 'error', '-i', out, '-vf', "select='between(n,28,70)',scale=480:270:flags=area,format=gray",
+                             '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'])
+            frames.append([raw[i:i+480*270] for i in range(0, len(raw), 480*270)])
+            out.unlink()
+        for k in range(len(frames[0])):
+            self.assertEqual(len(frames[1][k]), 480*270)
+        # The last stroke of the word lies over a block of the picture that stays dark.
+        def tall(shots, k):
+            rows = [y for y in range(270) if any(shots[k][y*480+x] > 120 for x in range(243, 268))]
+            return rows[-1]-rows[0]+1 if rows else 0
+        whole = tall(frames[0], 40)
+        for k in 5, 8, 12, 20, 40:
+            t = (k+28-30)/60
+            want = max(.02, 1-math.exp(-14*min(t, .45))*math.cos(20*min(t, .45)))
+            self.assertAlmostEqual(tall(frames[1], k)/whole, want, delta=.09, msg=k)
+
     def test_a_frame_stands_still(self):
         plain = self.without_tool()
         for vesper in (VESPER, plain):

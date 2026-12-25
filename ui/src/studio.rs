@@ -1709,9 +1709,9 @@ impl Studio {
             else {
                 continue;
             };
-            let (alpha, below) = layer.pose(since, left);
+            let (alpha, below, large) = layer.pose(since, left);
             let middle = out.min + vec2(layer.x, layer.y + below * 100.) / 100. * out.size();
-            let r = Rect::from_center_size(middle, *part * out.size());
+            let r = Rect::from_center_size(middle, *part * out.size() * large);
             let alpha = alpha * layer.opacity as f32 / 100.;
             let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
             painter.image(texture.id(), r, whole, Color32::WHITE.gamma_multiply(alpha));
@@ -3332,13 +3332,18 @@ impl Studio {
     fn shot_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
         let piece = self.piece();
         let shot = *self.project.as_ref().unwrap().edit.shot(piece);
-        let speeds = [
-            ("25%", 25),
-            ("50%", 50),
-            ("100%", 100),
-            ("200%", 200),
-            ("400%", 400),
-        ];
+        let speeds = [("25%", 25), ("50%", 50), ("100%", 100), ("200%", 200)];
+        if button(ui, rect(x + w - 218., 254., 106., 34.), "Velocity", false) {
+            let at = self.position() as i64;
+            let fps = self.project.as_ref().unwrap().clip.fps;
+            let mut found = None;
+            self.change(|e| found = e.ramp(at, fps));
+            self.note = match found {
+                Some(_) => "Slow here, fast on both sides".into(),
+                None => "There is too little room around this moment".into(),
+            };
+            return;
+        }
         // Another press holds it longer, and the last one lets go.
         let label = match shot.hold {
             0 => "Freeze".to_owned(),
@@ -3367,7 +3372,7 @@ impl Studio {
             });
             return;
         }
-        if let Some(speed) = Self::choices(ui, (x, 254., w - 110.), Some(shot.speed), &speeds) {
+        if let Some(speed) = Self::choices(ui, (x, 254., w - 224.), Some(shot.speed), &speeds) {
             self.change(|e| {
                 e.share = true;
                 e.shot_mut(piece).speed = speed;
