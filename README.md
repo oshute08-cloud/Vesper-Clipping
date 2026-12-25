@@ -42,7 +42,7 @@ Vesper is not signed yet, so Windows may show a warning the first time.
 
 **Updates.** Choose **Settings → This PC → Check for updates**. Vesper asks GitHub only when you press it, checks the download and updates itself. Your clips and settings stay.
 
-**You need** 64-bit Windows 11 and, for the best results, an NVIDIA card. On other cards Vesper records through Windows' own encoder.
+**You need** 64-bit Windows 11 and, for the best results, an NVIDIA card. On other cards Vesper records through Windows' own encoder. AMD cards also use their own encoder and upscaler for exports.
 
 ## First clip
 
@@ -56,7 +56,7 @@ Clips go to **Videos/Vesper**. You can change the key and the folder in Settings
 
 Vesper is at version 0.9 and has only run on one PC, with an RTX 4070 SUPER. These still need a real try:
 
-- AMD and Intel cards, and Windows 10
+- AMD and Intel cards, and Windows 10. If you have an AMD card, **Settings → This PC → Make report** shows what it can do, and a report is a great help.
 - A real broadcast. Streaming was tested against a receiver on the same PC.
 - A real webcam and a real controller
 

@@ -41,7 +41,7 @@ mod titles;
 mod tls;
 mod webcam;
 
-pub use coder::nvenc;
+pub use coder::{tall, upscaling};
 pub use look::budget;
 pub use session::{Gate, Target};
 
@@ -270,15 +270,30 @@ fn follow_window() {
     });
 }
 
+/// Run a job, and once more without AMD's own encoder and upscaler if those
+/// had a part in its failure.
+fn patient(job: impl Fn() -> Done) -> Done {
+    match job() {
+        Err(Fail::Bad(_) | Fail::Tool | Fail::TooLong) if coder::give_up_amd() => {
+            media::say("Trying another way");
+            job()
+        }
+        result => result,
+    }
+}
+
 /// Entry point of a job. Returns the exit code of the process.
 pub fn main(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let folder = || args.first().map(Path::new).ok_or(Fail::Bad("No folder"));
     let result = match name {
         "session" => session::main(args),
-        "export" => request().and_then(|order| export::main(&order)),
+        "export" => request().and_then(|order| patient(|| export::main(&order))),
         "join" => folder().and_then(|f| join::main(f, request()?)),
-        "append" => request().and_then(|wish| append::main(&wish)),
-        "reel" => folder().and_then(|f| reel::main(f, &request()?)),
+        "append" => request().and_then(|wish| patient(|| append::main(&wish))),
+        "reel" => folder().and_then(|f| {
+            let wish = request()?;
+            patient(|| reel::main(f, &wish))
+        }),
         "titles" => request().and_then(|wish| titles::main(&wish)),
         "care" => {
             let _ = io::stdin().read_line(&mut String::new());

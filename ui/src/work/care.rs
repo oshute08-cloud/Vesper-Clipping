@@ -87,16 +87,36 @@ fn check(clips: &Path) -> Vec<Point> {
     // Capture turns it into ordinary colours, so neither is a problem.
     let hdr = if display::hdr() { "on" } else { "off" };
     add("HDR", true, hdr.into());
-    for (name, codec) in coder::codecs() {
+    for (name, codec, whose) in coder::codecs() {
         let args = format!(
             "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {} -f null -",
             codec.display()
         );
         let ready = run(&ffmpeg(), media::words(&args), 20, HIDDEN).is_ok();
         // Only H.264 is needed. The others are extras for exports.
-        let detail = if ready { "ready" } else { "not available" };
+        let detail = if ready {
+            format!("ready, {whose}")
+        } else {
+            "not available".into()
+        };
         let good = ready || name != "H.264";
-        add(&format!("{name} encoder"), good, detail.into());
+        add(&format!("{name} encoder"), good, detail);
+    }
+    if coder::amd() {
+        // Shows in a report what the card said to each.
+        let hdr = if coder::tall() {
+            "ready"
+        } else {
+            "not available"
+        };
+        add("HDR exports", true, hdr.into());
+        let way = coder::upscaler((1920, 1080), (3840, 2160));
+        let detail = match way {
+            Some(way) if way.contains("sr1-1") => "ready, AMD 1.1",
+            Some(_) => "ready, AMD 1.0",
+            None => "not available",
+        };
+        add("Upscaler", true, detail.into());
     }
     let measure = || -> io::Result<(f64, f64)> {
         use std::os::windows::fs::OpenOptionsExt;

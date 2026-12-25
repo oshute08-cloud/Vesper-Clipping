@@ -3666,8 +3666,8 @@ impl Studio {
         for (i, (name, on)) in kinds.into_iter().enumerate() {
             let r = rect(x + w - 180. + i as f32 * 62., 334., 56., 34.);
             if button(ui, r, name, on) {
-                if name == "HDR" && !on && !work::nvenc() {
-                    self.note = "HDR needs an NVIDIA graphics card".into();
+                if name == "HDR" && !on && !work::tall() {
+                    self.note = "This graphics card cannot make HDR videos".into();
                     continue;
                 }
                 self.change(|e| {
@@ -3765,7 +3765,7 @@ impl Studio {
                 edit(&mut e.look);
             });
         }
-        if button(ui, cell(3), "RTX upscaling", look.rtx) {
+        if button(ui, cell(3), work::upscaling(), look.rtx) {
             self.change(|e| {
                 e.share = true;
                 e.look.rtx = !e.look.rtx;

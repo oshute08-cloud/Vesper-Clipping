@@ -155,13 +155,30 @@ pub fn plan(
     })
 }
 impl Plan {
-    pub fn arguments(&self, work: &Path) -> Done<Args> {
+    /// AMD's upscaler works after the tool, not inside it like NVIDIA's. So
+    /// the tool keeps the size of what is shown. Gives that size, and the
+    /// filters which enlarge it.
+    pub fn enlarger(&self) -> Option<((i64, i64), String)> {
+        let first = self.pieces.first().map(|p| p.view);
+        let view = first.unwrap_or(self.crop.map(|v| v as f64));
+        // A view that moves would tremble.
+        let still = (self.pieces.iter()).all(|p| p.kick == 0 && p.view == view);
+        let (w, h) = (even(view[2]), even(view[3]));
+        let (width, height) = self.size;
+        let larger = w * 21 / 20 < width || h * 21 / 20 < height;
+        if !self.rtx || !still || !larger || !coder::amd() {
+            return None;
+        }
+        Some(((w, h), coder::upscaler((w, h), self.size)?))
+    }
+    /// What the tool has to do for pictures of this size.
+    pub fn arguments(&self, size: (i64, i64), work: &Path) -> Done<Args> {
         let [x, y, w, h] = self.crop;
         let mut args = words(&format!(
             "in 1920,1080 out {},{} crop {x},{y},{w},{h} step {} shutter {} frames {} \
              sharpen {} scaler {}",
-            self.size.0,
-            self.size.1,
+            size.0,
+            size.1,
             self.step,
             if self.pieces.is_empty() {
                 self.shutter

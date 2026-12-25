@@ -508,8 +508,15 @@ fn finished(
     let blends = |spans: &[Span]| tails(spans, job.parts, look, fps, job.frames);
     let (pictures, cuts, used) = cut_video(source, spans, fps, None, &blends(spans));
     let inner = plan.as_ref().map_or(size, |p| p.size);
+    // What comes from the tool, and how it gets larger after that.
+    let (mut raw, mut enlarge) = (inner, String::new());
     let tool = match &plan {
-        Some(plan) if !simple => Some(plan.arguments(work)?),
+        Some(plan) if !simple => {
+            if let Some((size, filters)) = plan.enlarger() {
+                (raw, enlarge) = (size, filters + ",");
+            }
+            Some(plan.arguments(raw, work)?)
+        }
         _ => None,
     };
     let (mut graph, mut inputs, first, mut next);
@@ -518,9 +525,9 @@ fn finished(
         inputs = words(&format!(
             "-f rawvideo -pix_fmt nv12 -s {}x{} -r {rate} -color_range tv -colorspace bt709 \
              -i pipe:0",
-            inner.0, inner.1
+            raw.0, raw.1
         ));
-        first = "[0:v]".to_string();
+        first = format!("[0:v]{enlarge}");
         next = 1;
     } else {
         let stand_in = match &plan {
@@ -735,8 +742,8 @@ pub fn main(order: &Order) -> Done {
     let mut look = order.look.clone().map(Look::upgraded);
     if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
-        // Windows' own encoder has no ten bits.
-        require(!look.hdr || coder::nvenc(), "HDR needs an NVIDIA card")?;
+        let able = !look.hdr || coder::tall();
+        require(able, "This graphics card cannot make HDR videos")?;
     }
     // The same edit always gets the same name, so a repeat cannot duplicate it.
     let choices = serde_json::json!([

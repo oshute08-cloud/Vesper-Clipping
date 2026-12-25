@@ -102,4 +102,8 @@ Capture tries NVENC first. Where that is missing it uses the graphics card's own
 
 On an RTX 4070 SUPER, NVIDIA's encoder through Windows passed the capture, shortcut, start, failure and streaming checks, and 39 of 42 export and job tests. The other three show its limits: HDR export needs NVENC, AV1 has 8 bits instead of 10, and an exact cut encodes the picture again when another encoder made the recording. At about the same size its pictures measured 0.9 dB lower than NVENC's at 25 Mbps, and 1.3 dB lower at 8 Mbps.
 
+**AMD's own encoder and upscaler.** Exports and conversions, but nothing live, use AMD's encoder where its driver is installed and NVIDIA's is not (`ui/src/work/coder.rs`). Each kind of video is tried first with a few pictures. HEVC with ten bits makes HDR exports possible there. With **AMD upscaling** on, `sr_amf` enlarges the picture after the graphics tool, with version 1.1 or else 1.0. If a job fails that used either, it runs once more through Windows' encoder. Quality uses fixed quantisers near NVIDIA's numbers, which are a guess until someone compares pictures.
+
+This was tested without such a card. FFmpeg accepted every option and stopped at the missing driver. A stand-in for FFmpeg (`lab/amd_stand_in.rs`) checked the options and had NVIDIA's encoder do the work, for a card that can do everything, an older one, one that refuses and one that fails halfway.
+
 **No AMD or Intel card has been tried.** Their drivers may differ in ways that only show there. A driver that sends its headers once, instead of with every keyframe, is prepared for but was not seen here.
