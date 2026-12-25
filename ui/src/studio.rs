@@ -3010,6 +3010,12 @@ impl Studio {
         };
         let copy = p.edit.copy && !p.edit.share;
         self.note.clear();
+        // A GIF goes to the clipboard too.
+        let gif = p.edit.share && p.edit.look.gif;
+        let tell = (gif && !self.home.as_os_str().is_empty()).then(|| self.home.join("small.txt"));
+        if let Some(tell) = &tell {
+            let _ = std::fs::remove_file(tell);
+        }
         self.queue.add(export::Order {
             title: p.title.clone(),
             source: p.path.clone(),
@@ -3030,8 +3036,11 @@ impl Studio {
                 ..p.edit.look.clone()
             }),
             game: self.game.clone(),
-            tell: None,
+            tell: tell.clone(),
         });
+        if let Some(tell) = tell {
+            self.sending = Sending::Making(tell);
+        }
     }
     /// Make a copy that fits into a chat, and put it on the clipboard.
     pub fn small_copy(&mut self, ctx: &Context, source: PathBuf, title: String, game: String) {
@@ -3107,6 +3116,9 @@ impl Studio {
             }
         }
         picked
+    }
+    fn moving_picture(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.edit.look.gif)
     }
     fn modern(&self) -> bool {
         self.project.as_ref().is_some_and(|p| p.edit.look.av1)
@@ -3200,10 +3212,13 @@ impl Studio {
             self.change(|e| e.look.height = height);
         }
         let rates = [("30 fps", 30), ("60 fps", 60), ("120 fps", 120)];
-        if let Some(rate) = Self::choices(ui, (x, 334., w - 104.), Some(look.rate), &rates) {
+        if button(ui, rect(x + w - 66., 334., 66., 34.), "GIF", look.gif) {
+            self.change(|e| e.look.gif = !e.look.gif);
+        }
+        if let Some(rate) = Self::choices(ui, (x, 334., w - 142.), Some(look.rate), &rates) {
             self.change(|e| e.look.rate = rate);
         }
-        if button(ui, rect(x + w - 92., 334., 92., 34.), "AV1", look.av1) {
+        if button(ui, rect(x + w - 138., 334., 66., 34.), "AV1", look.av1) {
             self.change(|e| e.look.av1 = !e.look.av1);
         }
         if look.megabytes > 0 {
@@ -4118,6 +4133,8 @@ impl Studio {
             self.export(folder);
         }
         let busy = self.queue.busy();
+        // Puts a finished GIF on the clipboard.
+        self.sending(ui.ctx());
         let status = if busy || self.note.is_empty() {
             self.queue.status()
         } else {
@@ -4129,6 +4146,9 @@ impl Studio {
                     "Playback keeps the recorded sound levels. Export uses yours.".into()
                 }
                 Page::Edit if sounds => "Drag the dots on a track to fade. Shift fades all.".into(),
+                Page::Share if share && self.moving_picture() => {
+                    "Silent, up to 20 seconds and 640 pixels wide.".into()
+                }
                 Page::Share if share && self.modern() => {
                     "AV1 is sharper in small files. Old devices can't play it.".into()
                 }

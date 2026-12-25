@@ -269,6 +269,21 @@ class Export(unittest.TestCase):
         for a, b in zip(plain, shade(out)):
             self.assertAlmostEqual(a, 255-b, delta=14)
 
+    def test_a_gif_is_small_and_moves(self):
+        out, _ = self.look(((0, 240),), gif=True, shape='tall')
+        self.assertEqual((out.suffix, out.parent.name), ('.gif', 'GIFs'))
+        info = run_text([PROBE, '-v', 'error', '-count_frames', '-show_entries', 'stream=codec_name,width,height,nb_read_frames',
+                         '-of', 'csv=p=0', out]).strip().split(',')
+        self.assertEqual(info[:3], ['gif', '360', '640'])
+        self.assertAlmostEqual(int(info[3]), 50, delta=2)
+        out.unlink()
+        out, _ = self.look(((0, 240),), gif=True, megabytes=1)
+        self.assertLessEqual(out.stat().st_size, 1_000_000)
+        out.unlink()
+        with self.assertRaises(OverflowError):
+            self.pieces(dict(hold=100), dict(hold=100), gif=True)
+        out.parent.rmdir()
+
     def test_size_limit_holds(self):
         out, _ = self.look(((0, 480),), megabytes=1)
         self.assertLessEqual(out.stat().st_size, 1_000_000)

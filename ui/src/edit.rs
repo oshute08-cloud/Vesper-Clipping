@@ -320,6 +320,9 @@ pub struct Look {
     /// Smaller files at the same quality, which old devices cannot play.
     #[serde(default)]
     pub av1: bool,
+    /// A short silent GIF instead of a video.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gif: bool,
     pub caption: String,
     pub place: u32,
     /// Edits had a single song before there were several.
@@ -348,6 +351,7 @@ impl Default for Look {
             blur: 0,
             rtx: true,
             av1: false,
+            gif: false,
             caption: String::new(),
             place: 88,
             song: None,
@@ -433,6 +437,8 @@ impl Look {
     }
 }
 
+/// The longest GIF, in seconds.
+pub const GIF: f64 = 20.;
 /// Seconds of fade at the end of a video.
 pub const ENDING: f64 = 0.8;
 /// The export worker accepts this many separate cuts.

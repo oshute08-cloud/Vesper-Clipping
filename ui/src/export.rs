@@ -87,8 +87,14 @@ impl Queue {
                 self.job = None;
                 // Interrupted by capture. Keep it for later.
                 if !(code == 6 && std::mem::take(&mut self.held)) {
-                    self.waiting.remove(0);
-                    self.note = outcome(code).into();
+                    let order = self.waiting.remove(0);
+                    let gif = order.look.is_some_and(|l| l.gif);
+                    self.note = match code {
+                        0 if gif => "GIF ready to paste · Also in the GIFs folder",
+                        7 if gif => "A GIF can be 20 seconds long at most",
+                        _ => outcome(code),
+                    }
+                    .into();
                     self.store();
                 }
                 self.held = false;

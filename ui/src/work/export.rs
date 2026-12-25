@@ -646,7 +646,7 @@ pub fn main(order: &Order) -> Done {
         require(sound.is_some_and(|s| s.level <= 200), "Unknown sound")?;
     }
     let parts = check_parts(order)?;
-    let look = order.look.clone().map(Look::upgraded);
+    let mut look = order.look.clone().map(Look::upgraded);
     if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
     }
@@ -668,7 +668,29 @@ pub fn main(order: &Order) -> Done {
         Some(_) => "Share",
     };
     let name = fingerprint(&choices.to_string());
-    let target = folder.join(format!("{kind}-{name}.mp4"));
+    // Larger files than this do not open well anywhere.
+    let gif = look.as_ref().filter(|l| l.gif).map(|l| match l.megabytes {
+        0 => 50,
+        size => size.min(50),
+    });
+    if let Some(look) = look.as_mut().filter(|l| l.gif) {
+        (look.megabytes, look.av1, look.rate) = (0, false, 30);
+        look.height = look.height.min(720);
+        let lengths = (parts.iter()).map(|p| {
+            let frames = p.span[1] - p.span[0];
+            (frames, p.shot.speed, p.shot.still())
+        });
+        let all = Pace::new(lengths, look.speed, fps as f64).length();
+        require_short(all)?;
+    }
+    let shelf = folder.join("GIFs");
+    let target = match gif {
+        Some(_) => {
+            fs::create_dir_all(&shelf)?;
+            shelf.join(format!("{kind}-{name}.gif"))
+        }
+        None => folder.join(format!("{kind}-{name}.mp4")),
+    };
     let tell = || {
         if let Some(tell) = &order.tell {
             let _ = fs::write(tell, &*target.to_string_lossy());
@@ -715,12 +737,70 @@ pub fn main(order: &Order) -> Done {
         editable(&job, order, count, folder, &output)?;
     }
     require(stamp(source)? == key, "The clip has changed")?;
+    let output = match gif {
+        Some(megabytes) => animate(&output, &work.0, megabytes)?,
+        None => output,
+    };
     finish(&output, &target)?;
-    credit(&target);
+    if gif.is_none() {
+        credit(&target);
+    }
     tell();
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let name = target.strip_prefix(folder).unwrap_or(&target);
+    let name = name.to_string_lossy();
     say(&format!("Saved {name}"));
     Ok(())
+}
+fn require_short(seconds: f64) -> Done {
+    if seconds > edit::GIF {
+        return Err(Fail::TooLong);
+    }
+    Ok(())
+}
+/// A GIF of a finished video that fits into this many megabytes. Smaller and
+/// slower until it does.
+fn animate(video: &Path, work: &Path, megabytes: u32) -> Done<PathBuf> {
+    let streams = mp4::read(video)?;
+    let seconds = streams.first().map_or(0., |v| v.seconds);
+    let output = work.join("made.gif");
+    for (side, rate) in [
+        (640, 25),
+        (560, 20),
+        (480, 20),
+        (400, 15),
+        (320, 12),
+        (240, 10),
+    ] {
+        say("Making the GIF");
+        let mut args = words("-v error -xerror -nostdin -n");
+        args.extend(input(video));
+        args.extend([
+            "-filter_complex".into(),
+            format!(
+                // Colours are chosen for what moves, and still parts are not sent again.
+                "[0:v:0]fps={rate},scale={side}:{side}:force_original_aspect_ratio=decrease:\
+             force_divisible_by=2:flags=lanczos,split[a][b];\
+             [a]palettegen=max_colors=200:stats_mode=diff[p];\
+             [b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle[out]"
+            )
+            .into(),
+        ]);
+        args.extend(words("-map [out] -loop 0 -f gif"));
+        args.push(output.clone().into());
+        let total = (seconds * f64::from(rate)).ceil() as i64;
+        encode(
+            args,
+            (total.max(1), i64::from(rate)),
+            300,
+            Pictures::Files,
+            work,
+        )?;
+        if fs::metadata(&output)?.len() <= u64::from(megabytes) * 1_000_000 {
+            return Ok(output);
+        }
+        fs::remove_file(&output)?;
+    }
+    Err(Fail::TooLong)
 }
 /// A clip like the recording, with its separate sound tracks.
 fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) -> Done {
