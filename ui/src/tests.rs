@@ -77,6 +77,6 @@ fn review_at_display_sizes() {
     input(&mut a, &ctx, size, vec![]);
     click(&mut a, &ctx, size, 1311., 40.);
     assert!(a.settings);
-    click(&mut a, &ctx, size, 1200., 700.);
+    click(&mut a, &ctx, size, 150., 739.);
     assert!(a.quit);
 }

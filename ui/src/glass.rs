@@ -17,13 +17,7 @@ fn field(ctx: &Context, name: &'static str, sample: impl Fn(f32, f32) -> Color32
     if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
         return texture.id();
     }
-    let n = if matches!(name, "graphite" | "orchid" | "glacier" | "ember") {
-        1024
-    } else if name.ends_with("-haze") {
-        512
-    } else {
-        128
-    };
+    let n = 128;
     let mut image = ColorImage::new([n, n], Color32::TRANSPARENT);
     for (i, pixel) in image.pixels.iter_mut().enumerate() {
         *pixel = sample(
@@ -119,6 +113,7 @@ fn picture(ctx: &Context, path: &std::path::Path) -> Picture {
 }
 /// Drop pictures that nothing drew lately. Call once at the end of a frame.
 pub fn tidy(ctx: &Context) {
+    crate::paper::tidy(ctx);
     let pass = ctx.cumulative_pass_nr();
     let now = ctx.input(|i| i.time);
     let fading = ctx
@@ -158,43 +153,6 @@ pub fn picture_status(ctx: &Context) -> &'static str {
         .unwrap_or("")
 }
 
-fn ribbons(ctx: &Context, palette: u8, diffuse: bool) -> TextureId {
-    field(
-        ctx,
-        if diffuse {
-            ["graphite-haze", "glacier-haze", "orchid-haze", "ember-haze"]
-        } else {
-            ["graphite", "glacier", "orchid", "ember"]
-        }[palette as usize],
-        |x, y| {
-            let ridge = |d: f32, w: f32| 1. / (1. + (d / w).powi(2));
-            // Break up 8-bit contours in the long dark gradients.
-            let noise = ((x * 1291.7 + y * 7873.3).sin() * 43758.547).rem_euclid(1.);
-            let a = y - 0.075 - 0.57 * (x - 0.73).powi(2) + 0.076 * (6.4 * x).sin();
-            let b = x - 1.04 + 0.53 * y - 0.19 * y * y;
-            let c = y - 1.06 + 0.67 * x - 0.14 * (5. * x).sin();
-            let bloom = ridge(a, 0.14) * 0.64 + ridge(b, 0.13) * 0.62 + ridge(c, 0.23) * 0.48;
-            let silk = if diffuse {
-                0.34 * ridge(a, 0.029) + 0.26 * ridge(b, 0.032) + 0.21 * ridge(c, 0.041)
-            } else {
-                0.61 * ridge(a, 0.013)
-                    + 0.45 * ridge(b, 0.016)
-                    + 0.25 * ridge(c, 0.024)
-                    + 0.27 * ridge(a + 0.032, 0.004)
-                    + 0.15 * ridge(c - 0.045, 0.005)
-            };
-            let (base, accent) = match palette {
-                1 => ([38., 120., 156.], [175., 246., 232.]),
-                2 => ([95., 66., 151.], [246., 178., 232.]),
-                3 => ([145., 64., 49.], [251., 192., 123.]),
-                _ => ([85., 85., 86.], [191., 192., 193.]),
-            };
-            let [r, g, b] =
-                std::array::from_fn(|i| (11. + base[i] * bloom + accent[i] * silk + noise) as u8);
-            Color32::from_rgb(r, g, b)
-        },
-    )
-}
 pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8) {
     let ctx = ui.ctx();
     let rect = ui.max_rect();
@@ -214,12 +172,8 @@ pub fn background(ui: &Ui, palette: u8, path: Option<&std::path::Path>, dim: u8)
             Some(Picture::Failed) => "Cannot open picture. Choose a smaller PNG or JPEG.",
             _ => "",
         };
-        let tex = ribbons(ctx, palette, false);
-        (
-            tex,
-            ribbons(ctx, palette, true),
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-        )
+        let (sharp, soft) = crate::paper::textures(ctx, palette as usize);
+        (sharp, soft, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)))
     };
     let dim = [158, 128, 92, 56][dim as usize];
     let now = ctx.input(|i| i.time);

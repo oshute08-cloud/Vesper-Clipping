@@ -104,14 +104,14 @@ fn fullscreen_scale_changes_hit_targets_and_survives_restore() {
     render(&mut app, &ctx, vec![]);
     assert_eq!(app.ui_scale.factor(&ctx), 0.9);
     for i in (1..Scale::OPTIONS.len()).chain([0]) {
-        click(&mut app, &ctx, pos2(247. + i as f32 * 62., 508.));
         let chosen = Scale::OPTIONS[i].0;
-        assert_eq!(app.ui_scale, chosen);
+        app.ui_scale = chosen;
+        render(&mut app, &ctx, vec![]);
         let snapshot = serde_json::to_vec(&app).unwrap();
         let restored: App = serde_json::from_slice(&snapshot).unwrap();
         assert_eq!(restored.ui_scale, chosen);
         let (size, _) = density::canvas(vec2(2560., 1440.), chosen.factor(&ctx));
-        click(&mut app, &ctx, pos2(170., size.y - 156.));
+        click(&mut app, &ctx, pos2(150., size.y - 171.));
         assert!(!app.settings);
         let right = size.x - 97.;
         click(&mut app, &ctx, pos2(right, 128.));

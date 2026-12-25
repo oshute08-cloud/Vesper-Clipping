@@ -117,7 +117,9 @@ private:
         s->pool=cap::Direct3D11CaptureFramePool::CreateFreeThreaded(device,
             dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,desktop ? 3 : 2,s->size);
         s->session=s->pool.CreateCaptureSession(s->item);
-        s->session.IsCursorCaptureEnabled(desktop);
+        wchar_t shown[2];
+        const bool hidden=GetEnvironmentVariableW(L"VESPER_CURSOR",shown,2)==1 && shown[0]==L'0';
+        s->session.IsCursorCaptureEnabled(desktop && !hidden);
         try {
             if (auto border=s->session.try_as<cap::IGraphicsCaptureSession3>()) border.IsBorderRequired(false);
         } catch (const winrt::hresult_error&) {}

@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 #[cfg(windows)]
+mod advanced;
+#[cfg(windows)]
 mod air;
 mod bloom;
 mod chrome;
@@ -48,6 +50,7 @@ mod mixer;
 mod moments;
 mod motion;
 mod optics;
+mod paper;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
@@ -60,6 +63,8 @@ mod reel;
 mod scale_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(windows)]
+mod settings;
 #[cfg(windows)]
 mod studio;
 #[cfg(test)]
@@ -373,6 +378,14 @@ struct App {
     selected: usize,
     draft: Option<Draft>,
     settings: bool,
+    /// The open section of Settings, and when it was opened.
+    #[serde(default)]
+    section: usize,
+    #[serde(skip)]
+    section_since: f64,
+    /// Whether Vesper starts with Windows, and when that was read.
+    #[serde(skip)]
+    starts: Option<(bool, f64)>,
     /// A storage limit that waits for a second press.
     #[cfg(windows)]
     pending_limit: Option<Option<u32>>,
@@ -408,6 +421,23 @@ struct App {
     rounded: Option<bool>,
 }
 impl App {
+    /// The saved choices of a new session.
+    #[cfg(windows)]
+    fn load_saved(&mut self) {
+        self.glass_quality =
+            library::read(&library::settings().join("glass.json")).unwrap_or_default();
+        self.ui_scale = density::Scale::load();
+        let recorder = &mut self.recorder;
+        recorder.hotkey = hotkey::Hotkey::load();
+        recorder.extras = extras::Extras::load();
+        recorder.profile = recorder::Profile::load();
+        recorder.priority = recorder::Priority::load();
+        recorder.automation = detect::Automation::load();
+        recorder.load_sounds();
+        recorder.mix = mixer::Mix::load();
+        recorder.advanced = advanced::Advanced::load();
+        recorder.layouts = framing::Layouts::load();
+    }
     fn new(ctx: &Context) -> Self {
         let mut fonts = FontDefinitions::default();
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
@@ -491,6 +521,9 @@ impl App {
             selected: 0,
             draft: None,
             settings: false,
+            section: 0,
+            section_since: 0.,
+            starts: None,
             #[cfg(windows)]
             pending_limit: None,
             start: Instant::now(),
@@ -1693,412 +1726,6 @@ impl App {
             self.notice = "Sample cancelled".into();
         }
     }
-    fn preferences(&mut self, ui: &mut Ui) {
-        let (dx, dy) = extra(ui);
-        panel(ui, rect(24., 86., 1352. + dx, 694. + dy));
-        text(ui, 62., 141., "Settings", 29., WHITE);
-        #[cfg(windows)]
-        let real = self.shelf.is_some();
-        #[cfg(not(windows))]
-        let real = false;
-        #[cfg(windows)]
-        if real {
-            self.real_settings(ui);
-        }
-        if !real {
-            self.demo_settings(ui);
-        }
-        text(
-            ui,
-            62.,
-            186.,
-            if real {
-                "Everything here is saved on this PC. Nothing leaves it unless you go live."
-            } else {
-                "Shortcut, scale, glass and background are saved on this PC. Device controls are simulated."
-            },
-            20.,
-            MUTED,
-        );
-        text(ui, 63., 508., "UI scale", 18., MUTED);
-        let segment = 62.;
-        let width = segment * density::Scale::OPTIONS.len() as f32;
-        surface(ui, rect(211., 484., width + 10., 48.), 24, Surface::Well);
-        for (index, (choice, label)) in density::Scale::OPTIONS.into_iter().enumerate() {
-            let bounds = rect(216. + index as f32 * segment, 489., segment, 38.);
-            let hit = interaction(ui, bounds, label);
-            let selected = self.ui_scale == choice;
-            if selected {
-                surface(ui, bounds, 19, Surface::Lens);
-            } else if hit.hovered() {
-                ui.painter()
-                    .rect_filled(bounds, 19, Color32::from_white_alpha(3));
-            }
-            if hit.has_focus() {
-                ui.painter()
-                    .rect_stroke(bounds, 19, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
-            }
-            ui.painter().text(
-                bounds.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(17.),
-                if selected || hit.hovered() {
-                    WHITE
-                } else {
-                    MUTED
-                },
-            );
-            if hit.clicked() && !selected {
-                self.ui_scale = choice;
-                #[cfg(windows)]
-                if !cfg!(test)
-                    && self.review.is_none()
-                    && self.draws.is_none()
-                    && choice.store().is_err()
-                {
-                    self.notice = "Scale changed for this session only".into();
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        text(
-            ui,
-            63.,
-            554.,
-            "Auto uses 90% on large maximised and fullscreen windows.",
-            16.,
-            MUTED,
-        );
-        text(ui, 63., 602. + dy, "Liquid Glass", 19., WHITE);
-        use optics::Quality;
-        for (i, (mode, name)) in [
-            (Quality::Adaptive, "Adaptive"),
-            (Quality::Full, "Full"),
-            (Quality::Light, "Light"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if button(
-                ui,
-                rect(211. + i as f32 * 128., 582. + dy, 120., 40.),
-                name,
-                self.glass_quality == mode,
-            ) {
-                self.glass_quality = mode;
-                #[cfg(windows)]
-                if self.shelf.is_some()
-                    && library::store(&library::settings().join("glass.json"), &mode).is_err()
-                {
-                    self.notice = "Glass selection applies to this session only".into();
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        let engine = if self.glass_program.is_some() {
-            "GPU glass"
-        } else {
-            "Classic glass"
-        };
-        let hint = match self.glass_quality {
-            Quality::Adaptive => format!("{engine} in focus · Light when in background"),
-            Quality::Full => format!("{engine} while the window is visible"),
-            Quality::Light => "Simplified reflections and reduced motion".into(),
-        };
-        text(ui, 617., 602. + dy, hint, 17., MUTED);
-        text(ui, 63., 654. + dy, "Background", 19., WHITE);
-        #[cfg(windows)]
-        let (owner, save) = self
-            .shelf
-            .as_ref()
-            .map_or((0, false), |lib| (lib.owner, true));
-        #[cfg(not(windows))]
-        let (owner, save) = (0, false);
-        if let Some(error) = self.workspace.background_row(ui, 634. + dy, owner, save) {
-            self.notice = error.into();
-        }
-        let status = self.workspace.picture_hint(ui.ctx());
-        text(
-            ui,
-            307.,
-            716. + dy,
-            if status.is_empty() {
-                "Used on every tab. Pictures can be PNG or JPEG and stay out of clips."
-            } else {
-                status
-            },
-            17.,
-            if status.is_empty() { MUTED } else { WHITE },
-        );
-        if button(ui, rect(63., 691. + dy, 220., 49.), "Return", true) {
-            self.settings = false;
-        }
-        if button(
-            ui,
-            rect(1080. + dx, 691. + dy, 248., 49.),
-            if self.window_active() {
-                "Stop capture and quit"
-            } else if self.recording {
-                "Stop demo and quit"
-            } else if real {
-                "Quit Vesper"
-            } else {
-                "Quit demo"
-            },
-            false,
-        ) {
-            if self.recording || self.window_active() {
-                self.confirm_stop = true;
-            } else {
-                self.quit_demo(ui.ctx());
-            }
-        }
-    }
-    /// The simulated controls of the design demo.
-    fn demo_settings(&mut self, ui: &mut Ui) {
-        let (dx, _) = extra(ui);
-        if row(
-            ui,
-            63.,
-            244.,
-            "Demo camera",
-            if self.demo.camera_connected {
-                "Connected"
-            } else {
-                "Disconnected"
-            },
-        ) {
-            self.demo.camera_connected = !self.demo.camera_connected;
-        }
-        if row(
-            ui,
-            63.,
-            302.,
-            "Storage",
-            if self.demo.low_space {
-                "Low space"
-            } else {
-                "Available"
-            },
-        ) {
-            self.demo.low_space = !self.demo.low_space;
-        }
-        if row(ui, 63., 360., "Source", self.name()) {
-            self.source()
-        }
-        text(ui, 63., 437., "Replay", 18., MUTED);
-        if replay_switch(ui, rect(380., 417., 86., 40.), self.demo.enabled) {
-            self.toggle()
-        }
-        for (j, (key, action)) in [
-            ("Ctrl + 1–5", "Change tab"),
-            ("", "Save clip"),
-            ("Esc", "Discard draft or close settings"),
-            ("Tab", "Move keyboard focus"),
-            ("Space", "Activate focused button"),
-            ("F11", "Toggle fullscreen"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let x = 680. + dx * 0.5;
-            let y = 265. + j as f32 * 54.;
-            #[cfg(windows)]
-            if j == 1 {
-                if self.recorder.active {
-                    text(
-                        ui,
-                        x,
-                        y,
-                        format!(
-                            "{}    ·    Stop recording to change clip shortcut",
-                            self.shortcut().label()
-                        ),
-                        17.,
-                        MUTED,
-                    );
-                } else if button(
-                    ui,
-                    rect(x, y - 21., 430., 42.),
-                    format!(
-                        "Clip shortcut     {}     ·     Change",
-                        self.shortcut().label()
-                    ),
-                    false,
-                ) {
-                    self.recorder.editor.begin()
-                }
-                continue;
-            }
-            let keycap = rect(x, y - 16., 98., 32.);
-            ui.painter().rect(
-                keycap,
-                9,
-                Color32::from_black_alpha(49),
-                Stroke::new(1_f32, LINE),
-                StrokeKind::Inside,
-            );
-            ui.painter().text(
-                keycap.center(),
-                Align2::CENTER_CENTER,
-                *key,
-                FontId::proportional(16.),
-                WHITE,
-            );
-            text(ui, x + 118., y, *action, 18., MUTED);
-        }
-    }
-    /// Library, clip and shortcut settings that really apply.
-    #[cfg(windows)]
-    fn real_settings(&mut self, ui: &mut Ui) {
-        let (dx, _) = extra(ui);
-        let Some(lib) = &mut self.shelf else {
-            return;
-        };
-        let on = |v: bool| if v { "On" } else { "Off" };
-        let smart = lib.details.smart;
-        if row(ui, 63., 220., "Smart Titles", on(smart)) && !lib.details.set_smart(!smart) {
-            self.notice = "Smart Titles changed for this session only".into();
-        }
-        let status = lib.details.status();
-        let hint = if status.is_empty() {
-            "Names clips on this PC".into()
-        } else {
-            status
-        };
-        text(ui, 480., 239., hint, 15., MUTED);
-        const LIMITS: [Option<u32>; 6] =
-            [None, Some(500), Some(250), Some(100), Some(50), Some(25)];
-        let limit = self.pending_limit.unwrap_or(lib.limit);
-        let label = limit.map_or("No limit".into(), |gb| format!("{gb} GB"));
-        let used = lib.used();
-        if row(ui, 63., 268., "Clip storage", label) {
-            let at = LIMITS.iter().position(|l| *l == limit).unwrap_or(0);
-            let next = LIMITS[(at + 1) % LIMITS.len()];
-            // A limit that would move clips right now waits for a second yes.
-            if next.is_some_and(|gb| f64::from(gb) < used) {
-                self.pending_limit = Some(next);
-            } else {
-                self.pending_limit = None;
-                lib.set_limit(ui.ctx(), next);
-            }
-        }
-        if let Some(Some(gb)) = self.pending_limit {
-            let over = used - f64::from(gb);
-            if button(
-                ui,
-                rect(478., 268., 186., 38.),
-                format!("Recycle {over:.1} GB"),
-                true,
-            ) {
-                self.pending_limit = None;
-                lib.set_limit(ui.ctx(), Some(gb));
-            }
-        } else {
-            let hint = if limit.is_some() {
-                format!("{used:.1} GB · Oldest are recycled")
-            } else {
-                format!("{used:.1} GB used")
-            };
-            text(ui, 480., 287., hint, 15., MUTED);
-        }
-        let extras = &mut self.recorder.extras;
-        let before = extras.clone();
-        if row(ui, 63., 316., "Clip sounds", on(extras.chime)) {
-            extras.chime = !extras.chime;
-        }
-        text(ui, 480., 335., "Heard on save and record", 15., MUTED);
-        let length = format!("{} seconds", extras.short);
-        if row(ui, 63., 364., "Short clip", length) {
-            extras.longer();
-        }
-        text(ui, 480., 383., "Saved by its own shortcut", 15., MUTED);
-        if *extras != before && !extras.save() {
-            self.notice = "Clip settings apply to this session only".into();
-        }
-        let active = self.recorder.active;
-        let folder = lib.root.clone();
-        let care = self.care.as_ref().map(|(task, job)| (*task, job.report()));
-        text(ui, 63., 431., "This PC", 18., MUTED);
-        for (i, (label, task)) in [
-            ("Check", "check"),
-            ("Report", "report"),
-            ("Back up", "backup"),
-            ("Restore", "restore"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let sure =
-                task == "restore" && self.restore_sure.is_some_and(|t| t.elapsed().as_secs() < 5);
-            let label = if sure { "Sure?" } else { label };
-            let r = rect(216. + i as f32 * 113., 412., 107., 38.);
-            if button(ui, r, label, sure)
-                && care.as_ref().is_none_or(|(_, (_, code))| code.is_some())
-            {
-                if task == "restore" && !sure {
-                    self.restore_sure = Some(Instant::now());
-                    continue;
-                }
-                self.restore_sure = None;
-                let args = vec![task.into(), folder.clone().into()];
-                let message = "Working…".into();
-                let job =
-                    join::Job::launch(ui.ctx(), "care", args, vec![], message, |code| match code {
-                        0 => "",
-                        2 => "No backup found",
-                        4 => "Could not write to the clip folder",
-                        _ => "Did not finish",
-                    });
-                self.care = Some((task, job));
-            }
-        }
-        let x = 710. + dx * 0.5;
-        text(ui, x, 239., "Shortcuts", 19., WHITE);
-        let hint = if active {
-            "Stop capture to change"
-        } else {
-            "Work in every game"
-        };
-        right(ui, x + 560., 239., hint, 15., MUTED);
-        for slot in 0..6 {
-            let y = 260. + slot as f32 * 43.;
-            let (name, key) = if slot == 0 {
-                ("Save clip", Some(self.recorder.hotkey))
-            } else {
-                (
-                    extras::ACTIONS[slot - 1].0,
-                    self.recorder.extras.keys[slot - 1],
-                )
-            };
-            text(ui, x, y + 20., name, 17., MUTED);
-            let label = key.map_or("Not set".into(), |k| k.label());
-            let hit = ui
-                .add_enabled_ui(!active, |ui| {
-                    button(ui, rect(x + 330., y, 230., 38.), label, false)
-                })
-                .inner;
-            if hit {
-                self.recorder.editor.begin_for(slot);
-            }
-        }
-        let line = match care {
-            Some((task, (_, Some(0)))) => match task {
-                "check" => "This PC is ready to capture".into(),
-                "report" => "Report saved in “Vesper backups” in your clip folder".into(),
-                "backup" => "Settings saved in “Vesper backups” in your clip folder".into(),
-                _ => "Settings restored. Quit and open Vesper again.".into(),
-            },
-            Some(("check", (_, Some(5)))) => {
-                "Something needs attention. Report has the details.".into()
-            }
-            Some((_, (message, _))) => message,
-            None if active => "Clip sounds and length change with the next capture.".into(),
-            None => "Ctrl 1–5  Tabs   ·   Esc  Close   ·   F11  Fullscreen   ·   Tab  Focus".into(),
-        };
-        text(ui, x, 534., line, 15., MUTED);
-    }
     /// The real Library and Studio, instead of the demo.
     fn has_library(&self) -> bool {
         #[cfg(windows)]
@@ -2841,17 +2468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.notice = "Safe mode · Most saved settings are not used".into();
                 }
                 if session.data.is_empty() && !session.measure && !safe {
-                    app.glass_quality =
-                        library::read(&library::settings().join("glass.json")).unwrap_or_default();
-                    app.ui_scale = density::Scale::load();
-                    app.recorder.hotkey = hotkey::Hotkey::load();
-                    app.recorder.extras = extras::Extras::load();
-                    app.recorder.profile = recorder::Profile::load();
-                    app.recorder.priority = recorder::Priority::load();
-                    app.recorder.automation = detect::Automation::load();
-                    app.recorder.load_sounds();
-                    app.recorder.mix = mixer::Mix::load();
-                    app.recorder.layouts = framing::Layouts::load();
+                    app.load_saved();
                 }
                 app.draws = session.measure.then_some(0);
                 if !session.measure {
@@ -2864,6 +2481,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     library.latest = app.recorder.latest_path();
                     app.shelf = Some(library);
                     app.desk = studio::Studio::load(library::settings().join("studio"));
+                    if session.data.is_empty() && !safe && app.recorder.advanced.begin {
+                        app.recorder.begin(false);
+                    }
                 }
                 return Ok(Box::new(app));
             }

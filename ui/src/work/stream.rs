@@ -244,6 +244,7 @@ impl Show {
              -f rawvideo -pix_fmt nv12 -s 1920x1080 -r 60 -color_range tv -colorspace bt709 \
              -color_primaries bt709 -color_trc bt709 -i pipe:0",
         );
+        let voice = sound::Finish::chosen().voice();
         let mut pipes = vec![];
         for name in &routes {
             let label = name.to_ascii_lowercase();
@@ -255,15 +256,27 @@ impl Show {
             pipes.push((*name, path, pipe));
         }
         if routes.len() > 1 {
-            let inputs: String = (1..=routes.len()).map(|i| format!("[{i}:a]")).collect();
+            let mut before = String::new();
+            let inputs: String = (1..=routes.len())
+                .map(|i| match voice {
+                    Some(filters) if routes[i - 1] == "Mic" => {
+                        before = format!("[{i}:a]{filters}[mic];");
+                        "[mic]".into()
+                    }
+                    _ => format!("[{i}:a]"),
+                })
+                .collect();
             line.push("-filter_complex".into());
             line.push(format!(
-                "{inputs}amix=inputs={}:normalize=0,alimiter=limit=0.95:latency=1[a]",
+                "{before}{inputs}amix=inputs={}:normalize=0,alimiter=limit=0.95:latency=1[a]",
                 routes.len()
             ));
             line.extend(args("-map 0:v -map [a]"));
         } else {
             line.extend(args("-map 0:v -map 1:a"));
+            if let Some(filters) = voice.filter(|_| routes[0] == "Mic") {
+                line.extend(["-af".into(), filters.into()]);
+            }
         }
         line.extend(args(&format!(
             "-vf hwupload -c:v h264_nvenc -surfaces 8 -preset p4 -tune hq -profile:v high -rc cbr \

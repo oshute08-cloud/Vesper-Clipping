@@ -85,7 +85,7 @@ const TINTS: [(&str, [u8; 3]); 5] = [
 const SMALLEST: f32 = 55.;
 const LARGEST: f32 = 150.;
 const CORNERS: [Vec2; 4] = [vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.)];
-const PAPERS: [&str; 4] = ["Graphite", "Glacier", "Orchid", "Ember"];
+use paper::NAMES as PAPERS;
 /// `desk` selects the working Studio instead of the demo page.
 fn regions(tab: usize, desk: bool, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
     let g = dy - (dy * 0.35).min(90.);
@@ -332,62 +332,99 @@ impl Workspace {
         let b = &self.background;
         glass::background(ui, b.palette, b.picture.as_deref(), b.dim);
     }
-    /// The Settings row for the shared background. Choices apply at once.
-    /// Returns a message if the picker or the save fails.
-    pub fn background_row(
+    /// The backgrounds to choose from. Choices apply at once.
+    /// Returns a message if the picker or the save fails, and the lower edge.
+    pub fn papers(
         &mut self,
         ui: &mut Ui,
-        y: f32,
+        area: Rect,
         owner: usize,
         save: bool,
-    ) -> Option<&'static str> {
+    ) -> (Option<&'static str>, f32) {
+        const COLUMNS: usize = 5;
+        const GAP: f32 = 12.;
         let mut next = self.background.clone();
         let mut error = None;
-        for (i, name) in PAPERS.iter().enumerate() {
-            let lit = next.picture.is_none() && next.palette as usize == i;
-            if button(ui, rect(211. + i as f32 * 128., y, 120., 40.), *name, lit) {
-                next.palette = i as u8;
-                next.picture = None;
+        let width = (area.width() - GAP * (COLUMNS as f32 - 1.)) / COLUMNS as f32;
+        let height = (width * 0.44).min(104.);
+        let place = |i: usize| {
+            rect(
+                area.left() + (i % COLUMNS) as f32 * (width + GAP),
+                area.top() + (i / COLUMNS) as f32 * (height + GAP),
+                width,
+                height,
+            )
+        };
+        for i in 0..=PAPERS.len() {
+            let name = PAPERS.get(i).copied().unwrap_or("Your picture…");
+            let r = place(i);
+            let hit = interaction(ui, r, name);
+            let lit = match PAPERS.get(i) {
+                Some(_) => next.picture.is_none() && next.palette as usize == i,
+                None => next.picture.is_some(),
+            };
+            let on = tween(ui, hit.id.with("on"), lit);
+            let hover = tween(ui, hit.id.with("hover"), hit.hovered() || hit.has_focus());
+            let r = r.expand(1.6 * hover);
+            if i < PAPERS.len() {
+                paper::sample(ui, i, r, 14);
+            } else {
+                surface(ui, r, 14, Surface::Well);
+            }
+            let p = ui.painter();
+            let label = p.layout_no_wrap(name.into(), FontId::proportional(14.5), WHITE);
+            let tag = Rect::from_min_size(
+                r.left_bottom() + vec2(8., -32.),
+                vec2(label.size().x + 20., 24.),
+            );
+            p.rect_filled(tag, 12, Color32::from_black_alpha(150));
+            p.galley(
+                tag.min + vec2(10., 12. - label.size().y * 0.5),
+                label,
+                WHITE,
+            );
+            let edge = Color32::from_white_alpha((36. + 60. * hover + 159. * on) as u8);
+            p.rect_stroke(r, 14, Stroke::new(1. + 1.2 * on, edge), StrokeKind::Inside);
+            if hit.clicked() {
+                if i < PAPERS.len() {
+                    next.palette = i as u8;
+                    next.picture = None;
+                } else {
+                    match player::pick(owner, 2) {
+                        Ok(Some(path)) => next.picture = Some(path),
+                        Err(()) => error = Some("Picture picker unavailable"),
+                        _ => {}
+                    }
+                }
             }
         }
-        if button(
-            ui,
-            rect(723., y, 150., 40.),
-            "Picture…",
-            next.picture.is_some(),
-        ) {
-            #[cfg(windows)]
-            match player::pick(owner, 2) {
-                Ok(Some(path)) => next.picture = Some(path),
-                Err(()) => error = Some("Picture picker unavailable"),
-                _ => {}
-            }
+        let error = error.or(self.set_background(ui.ctx(), next, save));
+        (error, place(PAPERS.len()).bottom())
+    }
+    fn set_background(
+        &mut self,
+        ctx: &Context,
+        next: Background,
+        save: bool,
+    ) -> Option<&'static str> {
+        if next == self.background {
+            return None;
         }
-        if button(
-            ui,
-            rect(881., y, 150., 40.),
-            format!("Dim   {}%    ›", [38, 50, 64, 78][next.dim as usize]),
-            false,
-        ) {
-            next.dim = (next.dim + 1) % 4;
-        }
-        if next != self.background {
-            self.background = next;
-            #[cfg(windows)]
-            if save
-                && library::store(
-                    &library::settings().join("background.json"),
-                    &self.background,
-                )
-                .is_err()
-            {
-                error = Some("Background applies to this session only");
-            }
-            ui.ctx().request_repaint();
-        }
-        #[cfg(not(windows))]
-        let _ = (owner, save);
-        error
+        self.background = next;
+        ctx.request_repaint();
+        let file = library::settings().join("background.json");
+        (save && library::store(&file, &self.background).is_err())
+            .then_some("Background applies to this session only")
+    }
+    pub fn dim(&self) -> u8 {
+        self.background.dim
+    }
+    pub fn set_dim(&mut self, ctx: &Context, dim: u8, save: bool) -> Option<&'static str> {
+        let next = Background {
+            dim,
+            ..self.background.clone()
+        };
+        self.set_background(ctx, next, save)
     }
     pub fn picture_hint(&self, ctx: &Context) -> &'static str {
         if self.background.picture.is_some() {
@@ -670,7 +707,7 @@ mod tests {
     #[test]
     fn tab_backgrounds_become_one_and_layouts_survive() {
         let old = r#"[{"cards":[C,C,C,C,C],"palette":0,"picture":null,"dim":0},
-            {"cards":[C,C,C,C,C],"palette":9,"picture":null,"dim":0},
+            {"cards":[C,C,C,C,C],"palette":99,"picture":null,"dim":0},
             {"cards":[C,C,C,C,C],"palette":2,"picture":null,"dim":1},
             {"cards":[C,C,C,C,C],"palette":1,"picture":null,"dim":0},
             {"cards":[C,C,C,C,C],"palette":0,"picture":null,"dim":0}]"#

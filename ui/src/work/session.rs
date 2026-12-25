@@ -401,7 +401,7 @@ impl Session {
             .args([target.window.to_string(), target.pid.to_string()])
             .args(["0", "2", "20000"])
             .arg(self.folder.join("wgc.csv"))
-            .args(["--continuous", "6", "1", "0", "cs16", "f8"])
+            .args(["--continuous", "6", &effort(), "0", "cs16", "f8"])
             .args([target.born.to_string(), self.owner.to_string()])
             .args([self.fps, self.mbps, self.history].map(|v| v.to_string()))
             .env("VESPER_GAME_FIRST", if relaxed { "1" } else { "0" })
@@ -591,6 +591,14 @@ impl Session {
             send(pipe, &data)
         });
     }
+}
+
+/// The encoder preset for this session. See `advanced.rs`.
+fn effort() -> String {
+    var("VESPER_EFFORT")
+        .ok()
+        .filter(|v| matches!(v.as_str(), "1" | "3" | "5"))
+        .unwrap_or("1".into())
 }
 
 #[cfg(test)]

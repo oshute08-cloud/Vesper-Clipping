@@ -167,7 +167,16 @@ pub fn mux(
         .collect::<io::Result<Vec<_>>>()?;
     let paths: Vec<&str> = feeds.iter().map(|f| f.path.as_str()).collect();
     let levels = std::env::var("VESPER_MIX").unwrap_or_default();
-    let (inputs, maps, names) = sound::mixing(&names, &paths, &levels);
+    let mut finish = sound::Finish::chosen();
+    if path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("Recording-"))
+    {
+        // Parts are joined later. A filter that starts again in each of them
+        // would be heard at every seam.
+        finish.clean = 0;
+    }
+    let (inputs, maps, names) = sound::mixing(&names, &paths, &levels, finish);
     let mut muxed = false;
     let mut work = || {
         let mut child = Command::new(ffmpeg())

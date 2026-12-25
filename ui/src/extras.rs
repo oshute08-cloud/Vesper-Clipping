@@ -52,10 +52,6 @@ impl Extras {
             .any(|(i, k)| i != slot && *k == Some(key))
     }
     /// The next length in the list.
-    pub fn longer(&mut self) {
-        let at = LENGTHS.iter().position(|s| *s == self.short).unwrap_or(0);
-        self.short = LENGTHS[(at + 1) % LENGTHS.len()];
-    }
     pub fn configure(&self, command: &mut Command, clip: Hotkey, exe: &str) {
         let keys: Vec<_> = ACTIONS
             .iter()
@@ -184,7 +180,7 @@ mod tests {
         assert_eq!(value("VESPER_KEYS").unwrap(), "short=373");
         assert_eq!(value("VESPER_GAME").unwrap(), "Rocket League");
         assert_eq!(value("VESPER_SHORT").unwrap(), "15");
-        extras.longer();
+        extras.short = 20;
         assert_eq!(extras.short, 20);
     }
 }

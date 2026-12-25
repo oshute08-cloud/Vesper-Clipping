@@ -66,6 +66,62 @@ pub fn tab(p: &Painter, i: usize, c: Pos2, color: Color32) {
     }
 }
 
+/// The sections of Settings, in their order.
+pub fn section(p: &Painter, i: usize, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let line = |points: &[(f32, f32)]| {
+        p.line(points.iter().map(|v| at(v.0, v.1)).collect(), stroke);
+    };
+    match i {
+        0 => {
+            for (y, x) in [(-5., 3.), (5., -3.)] {
+                line(&[(-8., y), (x - 2.5, y)]);
+                line(&[(x + 2.5, y), (8., y)]);
+                p.circle_stroke(at(x, y), 2.5, stroke);
+            }
+        }
+        1 => {
+            p.circle_stroke(c, 8., stroke);
+            p.circle_filled(c, 3.6, color);
+        }
+        2 => {
+            for (x, h) in [(-7., 3.), (-3.5, 6.5), (0., 9.), (3.5, 5.), (7., 2.5)] {
+                line(&[(x, -h), (x, h)]);
+            }
+        }
+        3 => {
+            let r = Rect::from_center_size(c, vec2(18., 13.));
+            p.rect_stroke(r, 3, stroke, StrokeKind::Middle);
+            for x in [-5., 0., 5.] {
+                p.circle_filled(at(x, -2.5), 1., color);
+            }
+            line(&[(-4., 2.8), (4., 2.8)]);
+        }
+        4 => {
+            for y in [-5., 3.] {
+                let r = Rect::from_center_size(at(0., y + 1.), vec2(17., 7.));
+                p.rect_stroke(r, 2, stroke, StrokeKind::Middle);
+                p.circle_filled(at(5., y + 1.), 1.1, color);
+            }
+        }
+        5 => {
+            p.circle_stroke(c, 8., stroke);
+            for k in 0..9 {
+                let x = k as f32 * 0.9;
+                let h = (64. - x * x).max(0.).sqrt();
+                line(&[(x, -h), (x, h)]);
+            }
+        }
+        _ => {
+            let r = Rect::from_center_size(at(0., -2.), vec2(18., 12.));
+            p.rect_stroke(r, 2, stroke, StrokeKind::Middle);
+            line(&[(-4.5, 8.), (4.5, 8.)]);
+            line(&[(0., 4.), (0., 8.)]);
+        }
+    }
+}
+
 pub fn gear(p: &Painter, c: Pos2, color: Color32) {
     let stroke = Stroke::new(1.55_f32, color);
     p.circle_stroke(c, 2.7, stroke);

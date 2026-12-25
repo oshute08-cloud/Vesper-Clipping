@@ -24,6 +24,13 @@ fn default_root() -> PathBuf {
         })
         .join("Vesper")
 }
+fn configured() -> Option<PathBuf> {
+    read::<PathBuf>(&settings().join("clip-root.json")).filter(|p| p.is_absolute())
+}
+/// The folder that clips are saved to.
+pub fn root() -> PathBuf {
+    configured().unwrap_or_else(default_root)
+}
 pub(super) fn store<T: serde::Serialize>(file: &Path, value: &T) -> io::Result<()> {
     fs::create_dir_all(file.parent().unwrap())?;
     let temp = file.with_extension(format!("{}.tmp", std::process::id()));
@@ -353,6 +360,19 @@ impl Library {
         }
         found.into_iter().map(|(g, n)| (g.into(), n)).collect()
     }
+    /// Gigabytes for each game in the open folder, the largest first.
+    pub fn weights(&self) -> Vec<(String, f64)> {
+        let mut found = HashMap::<&str, u64>::new();
+        for c in &self.clips {
+            *found.entry(self.details.game(&c.id, &c.path)).or_default() += c.bytes;
+        }
+        let mut all: Vec<_> = found
+            .into_iter()
+            .map(|(g, n)| (g.to_owned(), n as f64 / 1e9))
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all
+    }
     pub fn count(&self) -> usize {
         self.clips.len()
     }
@@ -362,8 +382,7 @@ impl Library {
     }
     pub fn load() -> Self {
         let config = settings();
-        let configured =
-            read::<PathBuf>(&config.join("clip-root.json")).filter(|p| p.is_absolute());
+        let configured = configured();
         let first = configured.is_none();
         let root = configured.unwrap_or_else(default_root);
         Self {

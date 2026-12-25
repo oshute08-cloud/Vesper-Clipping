@@ -559,11 +559,56 @@ impl Drop for Feed {
     }
 }
 
+/// Details of the sound in finished clips.
+#[derive(Clone, Copy)]
+pub struct Finish {
+    /// Kilobits per second for a stereo track.
+    pub rate: u16,
+    pub clean: u8,
+}
+impl Default for Finish {
+    fn default() -> Self {
+        Self {
+            rate: 192,
+            clean: 0,
+        }
+    }
+}
+impl Finish {
+    pub fn chosen() -> Self {
+        let read = |name: &str| std::env::var(name).ok()?.parse::<u16>().ok();
+        let usual = Self::default();
+        Self {
+            rate: read("VESPER_SOUND")
+                .filter(|v| matches!(v, 128 | 192 | 256 | 320))
+                .unwrap_or(usual.rate),
+            clean: read("VESPER_CLEAN").map_or(0, |v| v.min(2) as u8),
+        }
+    }
+    /// Remove rumble, steady noise and what is left between words.
+    pub fn voice(self) -> Option<&'static str> {
+        match self.clean {
+            0 => None,
+            1 => Some(
+                "highpass=f=85,afftdn=nr=12:nf=-45:tn=1,\
+                 agate=threshold=0.01:ratio=3:range=0.1:attack=5:release=250",
+            ),
+            _ => Some(
+                "highpass=f=85,afftdn=nr=24:nf=-40:tn=1,\
+                 agate=threshold=0.02:ratio=4:range=0.03:attack=4:release=200",
+            ),
+        }
+    }
+}
+/// The noise filter hands its sound on this many samples late.
+const LATE: u32 = 1200;
+
 /// FFmpeg arguments for the inputs and outputs of these tracks, in order.
 pub fn mixing(
     names: &[&'static str],
     paths: &[&str],
     levels: &str,
+    finish: Finish,
 ) -> (Vec<String>, Vec<String>, Vec<&'static str>) {
     let mut inputs = vec![];
     for path in paths {
@@ -571,6 +616,19 @@ pub fn mixing(
     }
     let mut maps = vec![];
     let mut out = names.to_vec();
+    let mic = names.iter().position(|n| *n == "Mic");
+    let voice = mic.and(finish.voice()).map(|filters| {
+        let i = mic.unwrap() + 1;
+        let both = if names.len() > 1 {
+            ",asplit[mic][own]"
+        } else {
+            "[mic]"
+        };
+        format!(
+            "[{i}:a]apad=pad_len={LATE},{filters},atrim=start_sample={LATE},\
+             asetpts=PTS-STARTPTS{both}"
+        )
+    });
     if names.len() > 1 {
         // Keep isolated tracks untouched. Leave room for game sounds when
         // voices or music are present in the default mix.
@@ -590,20 +648,34 @@ pub fn mixing(
                 (f64::from(level) / 100.).to_string()
             })
             .collect();
-        let sources: String = (1..=names.len()).map(|i| format!("[{i}:a]")).collect();
+        let sources: String = (1..=names.len())
+            .map(|i| match &voice {
+                Some(_) if mic == Some(i - 1) => "[mic]".into(),
+                _ => format!("[{i}:a]"),
+            })
+            .collect();
+        let before = voice.as_ref().map_or(String::new(), |v| format!("{v};"));
         inputs.push("-filter_complex".into());
         inputs.push(format!(
-            "{sources}amix=inputs={}:weights='{}':normalize=0,alimiter=latency=1[mix]",
+            "{before}{sources}amix=inputs={}:weights='{}':normalize=0,alimiter=latency=1[mix]",
             names.len(),
             weights.join(" ")
         ));
         maps.extend(["-map".into(), "[mix]".into()]);
         out.insert(0, "Mix");
+    } else if let Some(voice) = &voice {
+        inputs.extend(["-filter_complex".into(), voice.clone()]);
     }
     for i in 1..=names.len() {
-        maps.extend(["-map".into(), format!("{i}:a:0")]);
+        let track = match &voice {
+            Some(_) if mic != Some(i - 1) => format!("{i}:a:0"),
+            Some(_) if names.len() > 1 => "[own]".into(),
+            Some(_) => "[mic]".into(),
+            None => format!("{i}:a:0"),
+        };
+        maps.extend(["-map".into(), track]);
     }
-    maps.extend(describe(&out));
+    maps.extend(describe_at(&out, finish.rate));
     if !out.is_empty() {
         maps.extend(["-c:a", "aac", "-ar", "48000"].map(String::from));
     }
@@ -611,6 +683,9 @@ pub fn mixing(
 }
 /// Name, size and default flag of each sound track in a file.
 pub fn describe(names: &[&str]) -> Vec<String> {
+    describe_at(names, Finish::default().rate)
+}
+fn describe_at(names: &[&str], rate: u16) -> Vec<String> {
     let mut args = vec![];
     for (i, name) in names.iter().enumerate() {
         let voice = *name == "Mic";
@@ -618,7 +693,7 @@ pub fn describe(names: &[&str]) -> Vec<String> {
             format!("-metadata:s:a:{i}"),
             format!("handler_name={name}"),
             format!("-b:a:{i}"),
-            if voice { "128k" } else { "192k" }.into(),
+            format!("{}k", if voice { rate.min(256) * 2 / 3 } else { rate }),
             format!("-ac:a:{i}"),
             if voice { "1" } else { "2" }.into(),
             format!("-disposition:a:{i}"),
@@ -630,7 +705,10 @@ pub fn describe(names: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::media::{Scratch, words},
+        *,
+    };
     fn packet(stamp: i64, frames: u32, level: u64, value: u8) -> Vec<u8> {
         let mut out = vec![];
         out.extend(((stamp * 625 + 1) as u64 / 3).to_le_bytes());
@@ -706,10 +784,97 @@ mod tests {
     #[test]
     fn the_mix_follows_the_mixer() {
         let names = ["Game", "Discord", "Media"];
-        let mix = |levels| mixing(&names, &["a", "b", "c"], levels).0.pop().unwrap();
+        let usual = Finish::default();
+        let mix = |levels| {
+            mixing(&names, &["a", "b", "c"], levels, usual)
+                .0
+                .pop()
+                .unwrap()
+        };
         assert!(mix("auto,auto,auto,auto").contains("weights='1 0.5 0.5'"));
         assert!(mix("80,100,auto,0").contains("weights='0.8 0.5 0'"));
-        assert_eq!(mixing(&names[..1], &["a"], "").2, ["Game"]);
-        assert_eq!(mixing(&names, &["a", "b", "c"], "").2[0], "Mix");
+        assert_eq!(mixing(&names[..1], &["a"], "", usual).2, ["Game"]);
+        assert_eq!(mixing(&names, &["a", "b", "c"], "", usual).2[0], "Mix");
+    }
+    #[test]
+    fn a_cleaned_voice_keeps_its_place() {
+        use std::io::Write;
+        let folder = Scratch::new(&std::env::temp_dir(), "voice").unwrap();
+        // Quiet noise with a loud burst from 1.0 to 1.4 seconds.
+        let mut seed = 1u32;
+        let mut noise = |level: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) as i32 % (2 * level) - level) as i16
+        };
+        let sound: Vec<i16> = (0..96000)
+            .flat_map(|i| {
+                let v = noise(if (48000..67200).contains(&i) {
+                    9000
+                } else {
+                    60
+                });
+                [v, v]
+            })
+            .collect();
+        let raw = folder.0.join("mic.raw");
+        let bytes: Vec<u8> = sound.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::File::create(&raw).unwrap().write_all(&bytes).unwrap();
+        let path = raw.to_str().unwrap();
+        let finish = Finish {
+            clean: 1,
+            rate: 192,
+        };
+        for names in [&["Mic"][..], &["Game", "Mic"]] {
+            let paths = vec![path; names.len()];
+            let (inputs, maps, out) = mixing(names, &paths, "", finish);
+            // The plan counts the video as the first input.
+            let mut args = words("-v error -nostdin -f lavfi -i color=s=16x16:d=2");
+            args.extend(inputs.into_iter().map(Into::into));
+            let own = maps.iter().rposition(|m| m == "-map").unwrap();
+            for map in &maps[..own + 2] {
+                if map == "-map" {
+                    continue;
+                }
+                args.extend(words("-map"));
+                args.push(map.into());
+                args.extend(words("-f s16le -y"));
+                args.push(
+                    folder
+                        .0
+                        .join(if *map == maps[own + 1] { "own" } else { "x" })
+                        .into(),
+                );
+            }
+            run(&ffmpeg(), args, 20, HIDDEN).unwrap();
+            assert_eq!(out.len(), if names.len() > 1 { 3 } else { 1 });
+            let made = fs::read(folder.0.join("own")).unwrap();
+            let made: Vec<i16> = made
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| i16::from_le_bytes([v[0], v[1]]))
+                .collect();
+            assert_eq!(made.len(), 96000);
+            let likeness = |shift: i64| -> f64 {
+                (55000..60000)
+                    .map(|i| {
+                        f64::from(made[(i + shift) as usize]) * f64::from(sound[i as usize * 2])
+                    })
+                    .sum()
+            };
+            let best = (-1500..=1500)
+                .max_by(|a, b| likeness(*a).total_cmp(&likeness(*b)))
+                .unwrap();
+            assert!(best.abs() <= 1, "{best} samples late");
+            let loud = |range: std::ops::Range<usize>| -> i64 {
+                made[range]
+                    .iter()
+                    .map(|v| i64::from(v.unsigned_abs()))
+                    .max()
+                    .unwrap()
+            };
+            let (rest, voice) = (loud(20000..40000), loud(50000..60000));
+            assert!(rest < 25 && voice > 6000, "{rest} {voice}");
+        }
     }
 }

@@ -25,7 +25,7 @@ try {
             throw "Review render failed at $density%"
         }
         if ($Clip) {
-            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Capture-picker','Capture-desktop','Library','Library-games','Settings','Live-stream','Live-air','Live-scene','Studio','Studio-fade','Studio-trim','Studio-format','Studio-vertical','Studio-look','Studio-colour','Studio-layers','Studio-song','Studio-piece') {
+            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Capture-picker','Capture-desktop','Library','Library-games','Settings','Settings-recording','Settings-sound','Settings-shortcuts','Settings-storage','Settings-appearance','Settings-pc','Live-stream','Live-air','Live-scene','Studio','Studio-fade','Studio-trim','Studio-format','Studio-vertical','Studio-look','Studio-colour','Studio-layers','Studio-song','Studio-piece') {
                 if (!(Get-Item -LiteralPath (Join-Path $output.FullName "$name.png")).Length) { throw "Empty $name render" }
             }
             # Playback skipped the cut, stopped on the last kept frame and exported.

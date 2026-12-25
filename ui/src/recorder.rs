@@ -297,6 +297,8 @@ pub(super) struct Recorder {
     covered: bool,
     routes: Routes,
     pub mix: mixer::Mix,
+    #[serde(default)]
+    pub advanced: advanced::Advanced,
     pub layouts: framing::Layouts,
     #[serde(skip)]
     pub framing_draft: Option<framing::Layouts>,
@@ -354,6 +356,37 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    /// Take a changed profile from Settings.
+    pub fn adopt(&mut self, profile: Profile) {
+        let old = std::mem::replace(&mut self.profile, profile);
+        if !cfg!(test) {
+            self.persist(old);
+        }
+    }
+    pub fn prefer(&mut self, priority: Priority) {
+        self.priority = priority;
+        if !cfg!(test) && library::store(&Priority::file(), &priority).is_err() {
+            self.feedback = Some((Instant::now(), "Could not save capture priority".into()));
+        }
+    }
+    pub fn automate(&mut self, automation: detect::Automation) {
+        self.automation = automation;
+        // Turning detection on hands the choice back to Vesper.
+        self.picked &= !automation.detect;
+        self.scanned = None;
+        if !cfg!(test) && !automation.store() {
+            self.feedback = Some((Instant::now(), "Could not save capture preferences".into()));
+        }
+    }
+    pub fn route(&self, i: usize) -> bool {
+        self.routes.0[i]
+    }
+    pub fn set_route(&mut self, i: usize, on: bool) {
+        self.routes.0[i] = on;
+        if !cfg!(test) && library::store(&Routes::file(), &self.routes).is_err() {
+            self.feedback = Some((Instant::now(), "Could not save audio preferences".into()));
+        }
+    }
     pub fn load_sounds(&mut self) {
         self.routes = library::read(&Routes::file()).unwrap_or_default();
     }
@@ -421,11 +454,7 @@ impl Recorder {
                 format!("{name}  {}", if enabled { "On" } else { "Off" }),
                 enabled,
             ) {
-                self.routes.0[i] = !enabled;
-                if !cfg!(test) && library::store(&Routes::file(), &self.routes).is_err() {
-                    self.feedback =
-                        Some((Instant::now(), "Could not save audio preferences".into()));
-                }
+                self.set_route(i, !enabled);
             }
         }
     }
@@ -584,6 +613,7 @@ impl Recorder {
         let name = format!("window-{id}");
         let mut command = Command::new(std::env::current_exe()?);
         self.mix.configure(&mut command);
+        self.advanced.configure(&mut command);
         self.extras.configure(&mut command, self.hotkey, exe);
         self.muted = false;
         command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
@@ -1634,11 +1664,7 @@ impl Recorder {
                 format!("Priority   ·   {}   ›", self.priority.label()),
                 false,
             ) {
-                self.priority = self.priority.next();
-                if library::store(&Priority::file(), &self.priority).is_err() {
-                    self.feedback =
-                        Some((Instant::now(), "Could not save capture priority".into()));
-                }
+                self.prefer(self.priority.next());
             }
             let old = self.profile;
             let p = &mut self.profile;

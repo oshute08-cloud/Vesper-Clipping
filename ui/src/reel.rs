@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 25] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 31] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -15,6 +15,12 @@ const SHOTS: [(&str, bool, Option<Pos2>); 25] = [
     ("Library", false, Some(pos2(330., 380.))),
     ("Library-games", false, Some(pos2(1255., 206.))),
     ("Settings", false, None),
+    ("Settings-recording", false, None),
+    ("Settings-sound", false, None),
+    ("Settings-shortcuts", false, None),
+    ("Settings-storage", false, None),
+    ("Settings-appearance", false, None),
+    ("Settings-pc", false, None),
     ("Live-stream", false, None),
     ("Live-air", false, None),
     ("Live-scene", false, None),
@@ -159,7 +165,8 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             reel.pending = true;
         }
-        let shot = SHOTS.get(reel.step);
+        let shown = reel.step;
+        let shot = SHOTS.get(shown);
         if shot.is_some_and(|s| s.0.starts_with("Studio")) {
             if self.tab != 3 {
                 self.desk = studio::Studio::load(dir.join("studio"));
@@ -216,12 +223,15 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if let Some(s) = shot.filter(|s| s.0.starts_with("Library") || s.0 == "Settings") {
+        if let Some(s) = shot.filter(|s| s.0.starts_with("Library") || s.0.starts_with("Settings"))
+        {
             self.recorder.open = false;
             if s.0 == "Library" && self.tab != 1 {
                 self.go(1);
             }
-            self.settings = s.0 == "Settings";
+            self.settings = s.0.starts_with("Settings");
+            let first = SHOTS.iter().position(|s| s.0 == "Settings").unwrap();
+            self.section = shown.saturating_sub(first);
             if let Some(lib) = &mut self.shelf {
                 lib.player = None;
             }

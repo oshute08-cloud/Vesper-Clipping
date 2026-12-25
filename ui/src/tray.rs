@@ -2,16 +2,18 @@
 //! a blocking Win32 message loop remain. No files or listening IPC endpoint.
 use super::App;
 use std::{
+    ffi::OsString,
     io::{self, Read, Write},
     mem::{size_of, zeroed},
+    os::windows::ffi::OsStringExt,
     process::{Command, Stdio},
-    ptr::null_mut,
+    ptr::{null, null_mut},
     time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
         Foundation::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     w,
@@ -85,7 +87,25 @@ pub fn run() -> io::Result<()> {
     if safe_mode() {
         command.arg("--safe-mode");
     }
+    let hidden = std::env::args_os().any(|arg| arg == "--tray");
+    if !measuring() && !safe_mode() && wake_other(!hidden) {
+        return Ok(());
+    }
     let tray = Tray::register()?;
+    if hidden {
+        // Started with Windows. No window opens until someone asks for it.
+        let mut state = App::new(&eframe::egui::Context::default());
+        state.load_saved();
+        state.recorder.destination = Some(crate::library::root());
+        if state.recorder.advanced.begin {
+            state.recorder.begin(false);
+        }
+        if !tray.wait_for_restore(&mut state, 60)? {
+            state.recorder.command(true);
+            return Ok(());
+        }
+        snapshot = serde_json::to_vec(&state)?;
+    }
     loop {
         let mut child = command.spawn()?;
         {
@@ -103,11 +123,71 @@ pub fn run() -> io::Result<()> {
         }
         let mut state: App = serde_json::from_slice(&result.stdout)?;
         state.start = start;
-        if !tray.wait_for_restore(&mut state)? {
+        if !tray.wait_for_restore(&mut state, 0)? {
             state.recorder.command(true);
             return Ok(());
         }
         snapshot = serde_json::to_vec(&state)?;
+    }
+}
+
+/// The program that a window belongs to.
+fn owner(hwnd: HWND) -> Option<(u32, OsString)> {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0; 1024];
+        let mut size = name.len() as u32;
+        let found = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut size) != 0;
+        CloseHandle(process);
+        found.then(|| (pid, OsString::from_wide(&name[..size as usize])))
+    }
+}
+
+/// Bring up the Vesper that already runs, if there is one. Two would
+/// compete for the same shortcuts.
+fn wake_other(show: bool) -> bool {
+    let Ok(own) = std::env::current_exe() else {
+        return false;
+    };
+    unsafe {
+        for (class, name) in [(CLASS, null()), (null(), w!("Vesper"))] {
+            let mut hwnd = null_mut();
+            loop {
+                hwnd = FindWindowExW(null_mut(), hwnd, class, name);
+                if hwnd.is_null() {
+                    break;
+                }
+                let Some((pid, exe)) = owner(hwnd) else {
+                    continue;
+                };
+                // Measurements and tests mark their windows. Leave them alone.
+                if !own.as_os_str().eq_ignore_ascii_case(&exe)
+                    || (class.is_null()
+                        && (IsWindowVisible(hwnd) == 0
+                            || !GetPropW(hwnd, w!("VesperDemoDraws")).is_null()))
+                {
+                    continue;
+                }
+                if show {
+                    AllowSetForegroundWindow(pid);
+                    if class.is_null() {
+                        if IsIconic(hwnd) != 0 {
+                            ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        SetForegroundWindow(hwnd);
+                    } else {
+                        PostMessageW(hwnd, RESTORE, 1, WM_LBUTTONUP as LPARAM);
+                    }
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -130,7 +210,8 @@ impl Tray {
         }
     }
 
-    fn wait_for_restore(&self, state: &mut App) -> io::Result<bool> {
+    /// The taskbar may not be there yet when Windows starts, so try for a while.
+    fn wait_for_restore(&self, state: &mut App, tries: u32) -> io::Result<bool> {
         unsafe {
             let hwnd = CreateWindowExW(
                 0,
@@ -153,7 +234,15 @@ impl Tray {
             let restart = RegisterWindowMessageW(w!("TaskbarCreated"));
             // Restore immediately if Explorer cannot display the icon.
             let mut restore = Ok(true);
-            if Shell_NotifyIconW(NIM_ADD, &icon) != 0 {
+            let mut shown = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
+            for _ in 0..tries {
+                if shown {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                shown = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
+            }
+            if shown {
                 let mut msg = zeroed();
                 loop {
                     match GetMessageW(&mut msg, null_mut(), 0, 0) {
@@ -267,6 +356,7 @@ const PAUSE_FILE: i32 = 10;
 const SPLIT_FILE: i32 = 11;
 const START_FILE: i32 = 12;
 const SWITCH_REPLAY: i32 = 13;
+const BEGIN: i32 = 14;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -286,6 +376,7 @@ fn act(state: &mut App, choice: i32) -> Outcome {
         STOP_FILE if state.recorder.active => state.recorder.set_recording(false),
         STOP if state.recorder.active => state.recorder.command(true),
         SAVE if state.recorder.active => state.recorder.command(false),
+        BEGIN if !state.recorder.active => state.recorder.begin(false),
         REPLAY => state.toggle(),
         STOP if state.recording => {
             state.recording = false;
@@ -368,6 +459,8 @@ impl Menu {
                 )?;
             }
             menu.add(STOP, "S&top capture", true)?;
+        } else if state.recorder.destination.is_some() {
+            menu.add(BEGIN, "Start &replay", state.recorder.ready())?;
         }
         if state.recording && !state.recorder.active {
             menu.add(STOP, "S&top demo recording", true)?;

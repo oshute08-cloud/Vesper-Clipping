@@ -60,6 +60,13 @@ class NvEncoder {
         return value;
     }
     unsigned hz=120, mbps=40;
+    // Only a rolling capture reads these. Anything unexpected keeps the default.
+    static int setting(const wchar_t* name, int usual, std::initializer_list<int> allowed) {
+        wchar_t raw[8];
+        const DWORD n = GetEnvironmentVariableW(name,raw,8);
+        const int value = n && n<8 ? _wtoi(raw) : usual;
+        return std::find(allowed.begin(),allowed.end(),value) != allowed.end() ? value : usual;
+    }
     void configure(GUID chosen) {
         check(api.nvEncGetEncodeGUIDCount(session,&codecs),"codec count");
         std::vector<GUID> list(codecs);
@@ -97,17 +104,19 @@ class NvEncoder {
         config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         auto& rc = config.rcParams;
         rc.averageBitRate = rc.maxBitRate = mbps*1000000;
-        if (sink) {
+        const int target = sink ? setting(L"VESPER_QUALITY",20,{0,17,20,24}) : 0;
+        if (target) {
             // The chosen bitrate is a ceiling. Quiet scenes stop at a quality
             // target instead of filling replay memory with invisible detail.
             rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
             rc.averageBitRate = 0;
-            rc.targetQuality = 20;
+            rc.targetQuality = static_cast<uint8_t>(target);
             rc.targetQualityLSB = 0;
         } else rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = rc.enableTemporalAQ = rc.enableAQ = 0;
         rc.lookaheadDepth = 0;
+        if (sink && setting(L"VESPER_ADAPTIVE",0,{0,1})) rc.enableAQ = 1;
         auto& avc = config.encodeCodecConfig.h264Config;
         avc.level = hz>120 ? NV_ENC_LEVEL_H264_52 : NV_ENC_LEVEL_H264_51;
         avc.idrPeriod = config.gopLength;
