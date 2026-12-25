@@ -185,19 +185,31 @@ pub fn main(args: &[std::ffi::OsString]) -> Done {
         switching,
         owner.parse().map_err(bad)?,
     )
-    .and_then(|session| session.record(digits));
-    if result.is_err()
-        && let Ok(mut out) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(folder.join("events"))
-    {
-        let _ = out.write_all(b"failed\n");
+    .and_then(|session| {
+        let result = session.record(digits);
+        if result.is_err() {
+            failed(&folder);
+            // Someone in a game only learns about it from here.
+            session.extras.hear("failed");
+            thread::sleep(Duration::from_millis(2600));
+        }
+        result
+    });
+    if result.is_err() {
+        failed(&folder);
     }
     if var("VESPER_CLIP_IMAGE").is_ok_and(|v| v == "1") {
         let _ = fs::remove_file(folder.join("overlay.rgba"));
     }
     result
+}
+/// Tell the window that this session is over, once.
+fn failed(folder: &Path) {
+    let path = folder.join("events");
+    let told = fs::read_to_string(&path).is_ok_and(|t| t.ends_with("\nfailed\n"));
+    if !told && let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = out.write_all(b"\nfailed\n");
+    }
 }
 fn prepare(
     folder: &Path,
@@ -300,9 +312,10 @@ impl Session {
         })
     }
     fn attempts(&self, digits: &str) -> Done {
-        let (mut attempts, mut close) = (0, 0);
+        let (mut attempts, mut close, mut odd) = (0, 0, 0);
         let mut id = digits.to_owned();
         let mut start = var("VESPER_START").unwrap_or_default();
+        let mut told = false;
         loop {
             *self.interrupted.lock().unwrap() = None;
             let began = Instant::now();
@@ -315,11 +328,36 @@ impl Session {
                 }
                 Err(error) => error,
             };
-            let reason = *self.interrupted.lock().unwrap();
-            let (phase, replay, saved) = {
+            let mut reason = *self.interrupted.lock().unwrap();
+            // A driver reset or an encoder fault has no name here. Capture ran
+            // before, so it may again. A few tries, then give up.
+            if reason.is_none() && !self.stopped() {
                 let state = self.state.lock().unwrap();
-                (state.phase.clone(), state.replay.clone(), state.saved)
+                let known = matches!(state.reason.as_str(), "hotkey" | "source");
+                let ran = state.phase == "armed" || odd > 0 && state.phase == "recovering";
+                drop(state);
+                if began.elapsed().as_secs() > 60 {
+                    odd = 0;
+                }
+                if !known && ran && odd < 3 {
+                    odd += 1;
+                    reason = Some("failed");
+                    self.event("recovering");
+                }
+            }
+            let (phase, replay, saved, recording) = {
+                let state = self.state.lock().unwrap();
+                let recording = state.recording.clone();
+                (
+                    state.phase.clone(),
+                    state.replay.clone(),
+                    state.saved,
+                    recording,
+                )
             };
+            if recording == "part-interrupted" && !std::mem::replace(&mut told, true) {
+                self.extras.hear("part-interrupted");
+            }
             let Some(reason) = reason.filter(|_| phase != "stopping") else {
                 return Err(error);
             };
@@ -397,6 +435,8 @@ impl Session {
     fn once(&self, id: &str, start: &str) -> Done<serde_json::Value> {
         let target = *self.target.lock().unwrap();
         let relaxed = save::GENTLE.load(Ordering::Relaxed);
+        // Frame numbers begin again with every capture process.
+        self.extras.covered(-1);
         let mut child = Command::new(tool("wgc.exe"))
             .args([target.window.to_string(), target.pid.to_string()])
             .args(["0", "2", "20000"])

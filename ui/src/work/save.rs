@@ -3,14 +3,12 @@ use super::*;
 use serde_json::{Value, json};
 use std::io::Write;
 
-/// Give CPU time to the game during validation, sound encoding and muxing.
+/// Set while the game comes first, which also slows other small work down.
 pub static GENTLE: AtomicBool = AtomicBool::new(false);
+/// Validation, sound encoding and muxing never compete with a game. On a PC
+/// with time to spare this changes nothing.
 pub fn flags() -> u32 {
-    if GENTLE.load(Ordering::Relaxed) {
-        HIDDEN | BELOW_NORMAL
-    } else {
-        HIDDEN
-    }
+    HIDDEN | BELOW_NORMAL
 }
 
 /// Decode one pixel of a frame. The file index alone cannot show damage.
@@ -251,18 +249,26 @@ pub fn mux(
 pub fn publish(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-            wide(from).as_ptr(),
-            wide(to).as_ptr(),
-            0,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+    let (from, wanted) = (wide(from), wide(to));
+    // A virus scanner or a sync program can hold a new file for a moment.
+    let until = Instant::now() + PATIENCE;
+    loop {
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), wanted.as_ptr(), 0)
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // Access denied, sharing violation and lock violation.
+        let passing = matches!(error.raw_os_error(), Some(5 | 32 | 33)) && !to.exists();
+        if !passing || Instant::now() >= until {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(120));
     }
-    Ok(())
 }
+const PATIENCE: Duration = Duration::from_secs(6);
 
 /// Reads at most one snapshot, so a failed save cannot lose the next one.
 struct Payload<'a, R> {
@@ -363,6 +369,8 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
     let mut recent = std::collections::VecDeque::new();
     let (mut saved, mut failed) = (0u64, 0u64);
     let (mut previous, mut part_end) = (-1, -1);
+    // Parts in a row that could not be saved.
+    let mut lost = 0;
     let fps = job.fps;
     loop {
         let mut line = vec![];
@@ -436,6 +444,12 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             source: &mut source,
             left: size as u64,
         };
+        // An unplugged drive must not cost the clip.
+        let spare = (!job.folder.is_dir()).then(crate::library::default_root);
+        let folder = match &spare {
+            Some(spare) if fs::create_dir_all(spare).is_ok() => spare,
+            _ => job.folder,
+        };
         let mut save = || -> Done<Value> {
             let mut ahead = vec![];
             if kept > first {
@@ -446,11 +460,11 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             let routes = job.audio.tracks.len() as i64;
             let seconds = (last - kept + fps) / fps;
             let sound = (routes + i64::from(routes > 1)) * seconds * 32_000;
-            if free_space(job.folder)? < bytes + 2_000_000 + sound as u64 {
+            if free_space(folder)? < bytes + 2_000_000 + sound as u64 {
                 return Err(Fail::Space);
             }
-            let (sounds, report) = job.audio.snapshot(kept, last, origin, clock, fps);
-            let path = job.folder.join(&name);
+            let (sounds, report) = job.audio.snapshot(kept, last, origin, clock, fps, part);
+            let path = folder.join(&name);
             let mut video = (&ahead[..]).chain(&mut payload);
             let done = mux(&mut video, bytes, &path, last - kept + 1, fps, sounds)?;
             let took = |from: i64, to: i64| ((to - from) as f64 * 1e7 / clock as f64).round() / 1e4;
@@ -471,8 +485,12 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
                 // Stay aligned with the stream without keeping a second copy.
                 payload.drain()?;
                 failed += 1;
+                lost += i32::from(part);
                 (job.event)(match error {
-                    _ if part => "part-failed",
+                    // One bad moment should not end a long recording.
+                    Fail::Space if part => "part-failed",
+                    _ if part && lost > 2 => "part-failed",
+                    _ if part => "part-lost",
                     Fail::Space => "low-space",
                     _ => "save-failed",
                 });
@@ -490,6 +508,9 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             })
             .map(|(name, _)| format!(" {name}"))
             .collect();
+        if part {
+            lost = 0;
+        }
         saved += 1;
         recent.push_back(clip);
         if recent.len() > 128 {
@@ -500,6 +521,9 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
             job.extras.covered(last);
         }
         (job.event)(&format!("ready {name}"));
+        if folder != job.folder {
+            (job.event)("elsewhere");
+        }
         if !gaps.is_empty() {
             (job.event)(&format!("audio-gap{gaps}"));
         }
@@ -509,6 +533,34 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_file_that_is_held_for_a_moment_is_still_published() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("vesper-publish-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (from, to) = (folder.join("a.partial"), folder.join("a.mp4"));
+        fs::write(&from, b"clip").unwrap();
+        // Like a virus scanner: open without letting anyone rename.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&from)
+            .unwrap();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            drop(held);
+        });
+        let began = Instant::now();
+        publish(&from, &to).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(500));
+        assert_eq!(fs::read(&to).unwrap(), b"clip");
+        // Something that exists is never replaced, and that is known at once.
+        fs::write(&from, b"other").unwrap();
+        let began = Instant::now();
+        assert!(publish(&from, &to).is_err() && began.elapsed() < Duration::from_secs(1));
+        assert_eq!(fs::read(&to).unwrap(), b"clip");
+        fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn whole_seconds_are_skipped_at_any_block_boundary() {
         for pad in [100, (1 << 20) - 9, (1 << 20) - 5, (1 << 20) - 2, 1 << 20] {

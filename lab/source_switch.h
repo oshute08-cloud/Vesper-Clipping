@@ -47,7 +47,7 @@ private:
     Size hint{};
     bool hintDesktop{}, target{}, proposed{}, announced{}, lastView{};
     Tick proposedAt{}, nextCheck{}, retryAt{}, lostAt{};
-    unsigned switches{}, failures{};
+    unsigned switches{}, failures{}, opens{};
     Tick slowest{};
 
     bool owned() const {
@@ -91,10 +91,15 @@ private:
         return !s.stale && s.desktop==target && (s.desktop ? s.monitor==monitor : s.window==window);
     }
     std::unique_ptr<Source> open(bool desktop) {
+        ++opens;
         auto s=std::make_unique<Source>(desktop,window);
         auto interop=winrt::get_activation_factory<cap::GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         if (desktop) {
-            s->monitor=monitor ? monitor : MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+            // Remember the choice. Otherwise the open source never looks right.
+            MONITORINFO info{sizeof(info)};
+            if (!monitor || !GetMonitorInfoW(monitor,&info))
+                monitor=MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY);
+            s->monitor=monitor;
             winrt::check_hresult(interop->CreateForMonitor(s->monitor,
                 winrt::guid_of<cap::GraphicsCaptureItem>(),winrt::put_abi(s->item)));
         } else {
@@ -227,6 +232,9 @@ public:
         else if (!lostAt) lostAt=t;
         else if (t-lostAt>5*frequency) return false;
         locate();
+        // An unplugged monitor gives no more frames, so take another one.
+        MONITORINFO info{sizeof(info)};
+        if (monitor && active->desktop && !GetMonitorInfoW(monitor,&info)) monitor=nullptr;
         // Ignore focus flickers, such as a tooltip or notification.
         const bool want=wantsDesktop();
         if (want!=proposed) { proposed=want; proposedAt=t; }
@@ -255,7 +263,7 @@ public:
     }
     void close() { pending.reset(); active.reset(); }
     void report() const {
-        printf("\"view_switches\":%u,\"switch_failures\":%u,\"slowest_switch_ms\":%.2f,",
-               switches,failures,slowest*1000.0/frequency);
+        printf("\"view_switches\":%u,\"switch_failures\":%u,\"source_opens\":%u,\"slowest_switch_ms\":%.2f,",
+               switches,failures,opens,slowest*1000.0/frequency);
     }
 };

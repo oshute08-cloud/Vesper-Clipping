@@ -313,6 +313,10 @@ impl Extras {
             "save-failed" => ("Could not save the clip", Bad),
             "low-space" => ("Not enough space", Bad),
             "part-failed" => ("Could not save the recording", Bad),
+            "part-lost" => ("Part of the recording is missing", Bad),
+            "part-interrupted" => ("Recording interrupted", Bad),
+            "elsewhere" => ("Clip folder missing, saved in Videos", Bad),
+            "failed" => ("Capture has stopped", Bad),
             "shot-failed" => ("Could not save the screenshot", Bad),
             m if m.starts_with("ready Vesper-") => ("Clip saved", Good),
             _ => return None,
@@ -331,7 +335,8 @@ impl Extras {
             "shot" => self.play("shot"),
             "part-on" => self.play("record-on"),
             "part-off" | "part-timed" => self.play("record-off"),
-            "save-failed" | "low-space" | "part-failed" | "shot-failed" => self.play("refused"),
+            "save-failed" | "low-space" | "part-failed" | "part-lost" | "part-interrupted"
+            | "elsewhere" | "failed" | "shot-failed" => self.play("refused"),
             other if other.starts_with("request ") => {
                 self.short.store(false, Ordering::Relaxed);
                 self.play("refused");
@@ -436,6 +441,9 @@ mod tests {
         assert_eq!(extras.shorten(0, 3599, 60), 3300);
         // The replay may have started again since.
         assert_eq!(extras.shorten(3420, 3599, 60), 3420);
+        // A new capture process counts from zero again.
+        extras.covered(-1);
+        assert_eq!(extras.shorten(0, 1799, 60), 0);
     }
     #[test]
     fn bookmarks_become_notes() {

@@ -426,6 +426,9 @@ impl Audio {
         origin: i64,
         clock: i64,
         fps: i64,
+        // Parts of one recording need the same tracks, also while a program
+        // that fills one of them is not open yet.
+        every: bool,
     ) -> (Vec<Clip>, serde_json::Map<String, serde_json::Value>) {
         let at = |slot: i64| (slot as f64 * RATE as f64 / fps as f64).round_ties_even() as i64;
         let wide = i128::from(origin) * i128::from(RATE) + i128::from(clock / 2);
@@ -447,6 +450,9 @@ impl Audio {
             let opened = track.held.lock().unwrap().opened;
             if !opened {
                 report.insert(track.name.into(), serde_json::json!({"unavailable": true}));
+                if every {
+                    sounds.push((track.name, track.cut(start, samples).0));
+                }
                 continue;
             }
             let (data, gap) = track.cut(start, samples);
@@ -726,6 +732,19 @@ mod tests {
         out.extend(u64::from(on).to_le_bytes());
         out.extend([0; 16]);
         out
+    }
+    #[test]
+    fn parts_of_a_recording_always_have_the_same_tracks() {
+        // Nothing is started, so no track has ever been connected.
+        let audio = Audio::new(15, "Game,Discord", &Arc::default());
+        let names = |every| -> Vec<_> {
+            let (sounds, report) = audio.snapshot(0, 119, 0, 10_000_000, 120, every);
+            assert!(report.values().all(|v| v["unavailable"] == true));
+            assert!(sounds.iter().all(|(_, d)| d.len() == 48000 * 4));
+            sounds.iter().map(|(name, _)| *name).collect()
+        };
+        assert!(names(false).is_empty());
+        assert_eq!(names(true), ["Game", "Discord"]);
     }
     #[test]
     fn packets_line_up_and_old_ones_leave() {

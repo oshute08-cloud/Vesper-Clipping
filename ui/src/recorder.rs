@@ -1069,6 +1069,12 @@ impl Recorder {
                     }
                     .into();
                 }
+                "part-lost" => {
+                    self.status = "A recording part could not be saved · Still recording".into();
+                }
+                "elsewhere" => {
+                    self.status = "Clip folder missing · Saved in Videos\\Vesper instead".into();
+                }
                 "request accepted" => self.status = "Saving replay…".into(),
                 "request busy" => self.status = "Writer busy. Try again.".into(),
                 "save-failed" => self.status = "Save failed. Replay still running.".into(),

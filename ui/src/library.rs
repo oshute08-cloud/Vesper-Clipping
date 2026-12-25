@@ -18,7 +18,7 @@ pub(super) fn settings() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows local application data"))
         .join("Vesper")
 }
-fn default_root() -> PathBuf {
+pub fn default_root() -> PathBuf {
     player::folder(None)
         .ok()
         .flatten()

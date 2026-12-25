@@ -158,3 +158,12 @@ cargo test --manifest-path lab/queue-model/Cargo.toml --target-dir target/queue-
 ## Remaining validation
 
 A broken transport, loss of the original source or exhausted history still ends recording and requires manual restart. A completely full volume can prevent status updates and final report publication until space returns. The two-transfer limit applies to native leases. A previously transferred clip may still be under validation. Audio and synchronized game-cost trials belong to M3. PresentMon trace access was unavailable without elevation. The optional overlapped writer, alternative queue and compiler comparisons remain open.
+
+## When something goes wrong
+
+- **Capture ends for a reason Vesper does not know**, such as a driver reset: it starts again up to three times if it had been working. After that a sound and a note on screen say that capture has stopped, if those are switched on. Before, it stopped without a word. `lab/failure_check.py` tests this with a stand-in for the capture program.
+- **A file is held by another program** when a clip gets its final name: Vesper keeps trying for six seconds.
+- **The clip folder is gone**, for example on an unplugged drive: clips go to `Videos\Vesper`, and a note says so.
+- **One part of a recording cannot be saved**: the recording goes on, and a note says that a part is missing. It ends after three in a row, or when the disk is full.
+- **A program that fills a sound track is not open yet**: every part of a recording still gets that track, silent, so the parts can be joined.
+- **No game is open**: capture stays on the desktop with one source. Until 25 December 2026 it opened a new one about six times a second (62 times in 10 seconds), and each took up to 104 ms.
