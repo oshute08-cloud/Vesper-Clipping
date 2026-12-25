@@ -1283,12 +1283,21 @@ mod tests {
     #[test]
     fn a_trial_measures_how_fast_the_window_draws() {
         let mut beat = Beat::new();
-        let draw = |beat: &mut Beat| {
+        // When each draw began and ended. A busy PC sleeps longer than asked.
+        let mut times = vec![];
+        let mut draw = |beat: &mut Beat| {
             std::thread::sleep(Duration::from_millis(5));
-            beat.trial()
+            let began = Instant::now();
+            let more = beat.trial();
+            times.push((began, Instant::now()));
+            more
         };
         assert_eq!((0..Beat::TRIAL).filter(|_| draw(&mut beat)).count(), 7);
-        assert!((5..20).contains(&beat.each.as_millis()), "{:?}", beat.each);
+        let (half, last) = (times[3], times[7]);
+        let least = (last.0 - half.1) / 4;
+        assert!(least >= Duration::from_millis(5) && beat.each >= least);
+        assert!(beat.each <= (last.1 - half.0) / 4, "{:?}", beat.each);
+        let draw = |beat: &mut Beat| beat.trial();
         // Then no more, until it is time to look again.
         assert!(!draw(&mut beat));
         beat.done -= Duration::from_secs(3);
