@@ -8,11 +8,11 @@ This makes `dist\Vesper` (237 MB) and a zip (94 MB). FFmpeg is most of it. The f
 
 The installer checks every program file against `package.json` before it copies, and keeps the old version until the new copy is complete. It does not go near a folder with other files in it.
 
-**The package is not signed.** Windows SmartScreen will warn on another PC. Signing needs a certificate. Vesper never checks for updates by itself.
+**The package is not signed.** Windows SmartScreen will warn on another PC. Signing needs a certificate. Vesper only checks for updates when asked, as described below.
 
 ## Safe mode
 
-**Vesper (safe mode)** in the Start menu, or `Vesper.exe --safe-mode`, starts without most saved settings and with light graphics. Use it if a setting causes trouble.
+`Vesper.exe --safe-mode` starts without most saved settings and with light graphics. Use it if a setting causes trouble.
 
 ## Settings → This PC
 
@@ -32,8 +32,7 @@ The installer checks every program file against `package.json` before it copies,
 
 ## Not tested or built
 
-- Another PC, a clean Windows installation, Windows 10, or any other graphics card. Vesper needs an NVIDIA card.
-- The Start menu entries and the entry in Windows' app list.
+- Another PC, a clean Windows installation, Windows 10, or any other graphics card.
 - AMD and Intel, which need hardware that was not available. [HDR screens](M2-REPLAY.md#hdr-screens) are converted to ordinary colours, and clips stay SDR. HEVC and AV1 recording were measured and [did not earn a place](CAPTURE-PERFORMANCE.md). Studio can export AV1.
 - A capture from the installed copy during a real game.
 

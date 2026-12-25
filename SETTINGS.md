@@ -57,3 +57,13 @@ If you save twice within the replay length, the second clip begins where the fir
 ## Saving a clip with a controller
 
 **Settings → Shortcuts → Save clip with a controller** is off at first. It can use both sticks pressed together, View and down, or View and RB. The game gets the buttons too. Vesper only looks at controllers while capture runs and this is on, 33 times a second. It uses XInput, so Xbox controllers work, and others only if they appear as one. Tested without a real controller so far.
+
+## Customise Vesper
+
+Open **Customise** beside Settings on Home, Library, Capture, Studio or Live. Drag a widget in the layout preview to move it, or drag one of its corners to resize it smoothly from 55% to 150%. The opposite corner stays in place. The size buttons move in steps of 5%. You can also cycle the tint and glass finish. Click the widget name to select hidden sections. Reset widget affects the selected section. Reset tab restores the whole page. Separate overlapping sections and choose **Save layout** to keep the changes. Cancel or Esc discards the draft.
+
+Each tab has its own widget layout, saved in `%LOCALAPPDATA%\Vesper\workspace.json`. The background and its dimming level are shared by every tab. Set them under **Settings → Appearance**, with a built-in background or a local PNG or JPEG. Changes apply at once and are saved in `background.json`. Keep the original picture at its selected location. A background from an earlier per-tab layout carries over, using the first tab that had one. If a new window shape makes widgets overlap, Vesper temporarily uses their original positions. The Capture picker, mixer and framing editor also use the standard layout while open.
+
+For a Library clip or an enabled Capture preview, use **Fullscreen**, double-click the picture or press **F**. Esc restores the previous view. Motion follows the Windows animation preference at launch. Glass samples the app background, or the clip itself in fullscreen. It does not read the desktop or change the recording layout.
+
+`ui/src/glass.frag` bends the background with Snell refraction through a convex rim and leaves the centre flat for text. Body colour, widget tint and highlights are applied in the same pass. Tune each surface in `optical()` in `ui/src/glass.rs`. Review renders use Full glass because a hidden window never has focus. Set `VESPER_REVIEW_GLASS=Light` to check the simplified path, and `VESPER_REVIEW_PAPER` to the name of a background or a picture path. `VESPER_REVIEW_FINISHES=1` shows Clear on Capture, Smoked on Studio and Jade on Live.

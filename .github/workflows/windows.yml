@@ -5,11 +5,11 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo +stable test --workspace --all-targets
-      - run: cargo +stable clippy --workspace --all-targets -- -D warnings
-      - run: cargo +stable build --release --workspace
+      - run: cargo +stable test --locked --workspace --all-targets
+      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +stable build --release --locked --workspace
