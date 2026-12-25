@@ -189,6 +189,23 @@ impl Kind {
         })
     }
 }
+/// The largest file that Discord takes for free, in bytes. 20 MB since
+/// August 2026.
+const CHAT: u64 = 20_000_000;
+/// A copy of a clip on its way to the clipboard.
+#[derive(Default)]
+enum Sending {
+    #[default]
+    Nothing,
+    /// The exporter writes the name of the new file here.
+    Making(PathBuf),
+    Over(bool, Instant),
+}
+impl Sending {
+    fn over(good: bool) -> Self {
+        Self::Over(good, Instant::now())
+    }
+}
 /// Seconds before a cut at which the next piece is made ready.
 const AHEAD: f64 = 2.5;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -334,6 +351,7 @@ pub struct Studio {
     part: usize,
     still: Option<Receiver<Result<(PathBuf, ColorImage), ()>>>,
     pub queue: export::Queue,
+    sending: Sending,
     adding: Option<Adding>,
     /// Clips being picked to add, in order.
     pub choosing: Option<library::Chooser>,
@@ -2797,7 +2815,66 @@ impl Studio {
             copy,
             look: p.edit.share.then(|| p.edit.look.clone()),
             game: self.game.clone(),
+            tell: None,
         });
+    }
+    /// Make a copy that fits into a chat, and put it on the clipboard.
+    pub fn small_copy(&mut self, ctx: &Context, source: PathBuf, title: String, game: String) {
+        let bytes = source.metadata().map_or(0, |m| m.len());
+        if (1..CHAT).contains(&bytes) {
+            // It fits as it is.
+            self.sending = Sending::over(details::copy_file(&source));
+            ctx.request_repaint_after(Duration::from_secs(3));
+            return;
+        }
+        let Some(clip) = inspect(&source) else {
+            self.sending = Sending::over(false);
+            return;
+        };
+        let whole = vec![[0, clip.frames]];
+        let tell = self.home.join("small.txt");
+        let _ = std::fs::remove_file(&tell);
+        let edit = Edit::new(clip.frames, &clip.names);
+        self.queue.add(export::Order {
+            title,
+            folder: self.root.clone(),
+            bytes,
+            fps: clip.fps,
+            frames: clip.frames,
+            spans: whole,
+            sounds: edit.sounds,
+            parts: vec![],
+            copy: false,
+            look: Some(edit::Look {
+                megabytes: (CHAT / 1_000_000) as u32,
+                ..edit::Look::default()
+            }),
+            game,
+            tell: Some(tell.clone()),
+            source,
+        });
+        self.sending = Sending::Making(tell);
+    }
+    /// How the copy for a chat is going, in a word or two.
+    pub fn sending(&mut self, ctx: &Context) -> &'static str {
+        if let Sending::Making(tell) = &self.sending {
+            if let Ok(made) = std::fs::read_to_string(tell) {
+                let _ = std::fs::remove_file(tell);
+                self.sending = Sending::over(details::copy_file(Path::new(&made)));
+            } else if !self.queue.busy() {
+                self.sending = Sending::over(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+                return "Making it…";
+            }
+        }
+        match self.sending {
+            Sending::Over(good, at) if at.elapsed() < Duration::from_secs(4) => {
+                ctx.request_repaint_after(Duration::from_millis(500));
+                if good { "Paste it now" } else { "Not possible" }
+            }
+            _ => "",
+        }
     }
     /// One row of choices. Returns the one just picked.
     fn choices<T: Copy + PartialEq>(
@@ -2891,7 +2968,7 @@ impl Studio {
         let limits = [
             ("Any", 0),
             ("10 MB", 10),
-            ("25 MB", 25),
+            ("20 MB", 20),
             ("50 MB", 50),
             ("100 MB", 100),
         ];
@@ -3131,6 +3208,19 @@ impl Studio {
         if !videos.is_empty() {
             self.gather(ctx, videos);
         }
+    }
+    /// Leave the open clip and start a timeline with these.
+    pub fn start_with(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+        if self.adding.is_some() {
+            self.note = "Another clip is being added".into();
+            return;
+        }
+        self.close();
+        self.parked = None;
+        self.project = None;
+        self.chosen = None;
+        self.note.clear();
+        self.gather(ctx, files);
     }
     /// Put videos behind the last piece, or start with them.
     pub fn gather(&mut self, ctx: &Context, mut files: Vec<PathBuf>) {

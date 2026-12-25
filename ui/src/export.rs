@@ -22,6 +22,9 @@ pub struct Order {
     /// The game the source shows, for the tag of the new video.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub game: String,
+    /// A file that gets the path of the finished video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tell: Option<PathBuf>,
 }
 #[derive(Default)]
 pub struct Queue {
@@ -145,6 +148,7 @@ mod tests {
             copy: false,
             look: None,
             game: String::new(),
+            tell: None,
         }
     }
     #[test]

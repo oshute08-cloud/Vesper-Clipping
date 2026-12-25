@@ -647,8 +647,13 @@ impl Player {
             ui.ctx().request_repaint();
         } else {
             let busy = self.state != 3 && self.state != 1 || self.sent.is_some() || self.resume;
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(if busy { 8 } else { 120 }));
+            let wait = match self.state {
+                // Beside a game or another window, 30 pictures a second will do.
+                2 if self.sent.is_none() && self.aim.is_none() => 33,
+                _ if busy => 8,
+                _ => 120,
+            };
+            ui.ctx().request_repaint_after(Duration::from_millis(wait));
         }
         if self.sent.is_some() || self.aim.is_some() {
             ui.ctx().request_repaint();

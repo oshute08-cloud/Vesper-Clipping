@@ -650,7 +650,13 @@ pub fn main(order: &Order) -> Done {
     };
     let name = fingerprint(&choices.to_string());
     let target = folder.join(format!("{kind}-{name}.mp4"));
+    let tell = || {
+        if let Some(tell) = &order.tell {
+            let _ = fs::write(tell, &*target.to_string_lossy());
+        }
+    };
     if target.exists() {
+        tell();
         return Err(Fail::Exists);
     }
     let count: i64 = spans.iter().map(|[a, b]| b - a).sum();
@@ -692,6 +698,7 @@ pub fn main(order: &Order) -> Done {
     require(stamp(source)? == key, "The clip has changed")?;
     finish(&output, &target)?;
     credit(&target);
+    tell();
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     say(&format!("Saved {name}"));
     Ok(())

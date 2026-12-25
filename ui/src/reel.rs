@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 34] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 35] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -13,6 +13,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 34] = [
     ("Capture-picker", false, Some(pos2(708., 538.))),
     ("Capture-desktop", false, None),
     ("Library", false, Some(pos2(330., 380.))),
+    ("Library-pick", false, None),
     ("Library-games", false, Some(pos2(1255., 206.))),
     ("Settings", false, None),
     ("Settings-recording", false, None),
@@ -287,6 +288,7 @@ impl App {
             self.section = shown.saturating_sub(first);
             if let Some(lib) = &mut self.shelf {
                 lib.player = None;
+                lib.pose_pick(s.0 == "Library-pick");
             }
             self.draw(ctx);
             ctx.request_repaint();

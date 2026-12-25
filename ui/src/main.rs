@@ -1205,6 +1205,15 @@ impl App {
     }
     fn library(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
+        if let Some(lib) = &mut self.shelf {
+            if let Some((path, title)) = lib.small_copy.take() {
+                let game = lib.game_of(&path);
+                self.desk.root.clone_from(&lib.root);
+                self.desk.small_copy(ui.ctx(), path, title, game);
+            }
+            lib.small_state = self.desk.sending(ui.ctx()).into();
+        }
+        #[cfg(windows)]
         if let Some(lib) = &mut self.shelf
             && lib.player.is_some()
         {
@@ -1219,6 +1228,12 @@ impl App {
                 self.desk.open(path, title);
                 self.desk.bookmarks = marks;
             }
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(files) = self.shelf.as_mut().and_then(|l| l.together.take()) {
+            self.go(3);
+            self.desk.start_with(ui.ctx(), files);
             return;
         }
         let mut grid = widgets::section(ui, 1);

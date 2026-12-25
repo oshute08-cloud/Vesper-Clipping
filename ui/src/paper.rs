@@ -290,32 +290,62 @@ fn shade(kind: usize, x: f32, y: f32) -> Rgb {
         _ => ribbons(x, y, [85., 85., 86.], [191., 192., 193.], 0.),
     }
 }
-/// Draw a background with every processor, so changing it never stutters.
-fn draw(kind: usize, [w, h]: [usize; 2]) -> ColorImage {
-    let mut image = ColorImage::new([w, h], Color32::BLACK);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
-    let rows = h.div_ceil(workers * 4);
-    let parts = std::sync::Mutex::new(image.pixels.chunks_mut(rows * w).enumerate());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
+type Strip = Box<dyn FnOnce() + Send>;
+/// Threads for drawing, kept for good. The graphics driver holds on to memory
+/// for every thread that starts, and one look at all backgrounds took 192.
+fn crew() -> &'static (usize, std::sync::mpsc::Sender<Strip>) {
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    static CREW: OnceLock<(usize, mpsc::Sender<Strip>)> = OnceLock::new();
+    CREW.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+        let (tx, rx) = mpsc::channel::<Strip>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..count {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
                 loop {
-                    let Some((part, pixels)) = parts.lock().unwrap().next() else {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(strip) = next else {
                         return;
                     };
-                    for (i, pixel) in pixels.iter_mut().enumerate() {
-                        let (px, py) = (i % w, part * rows + i / w);
-                        let at = |v: usize, n: usize| (v as f32 + 0.5) / n as f32;
-                        let c = shade(kind, at(px, w) * WIDE, at(py, h));
-                        // Break up 8-bit steps in the long dark gradients.
-                        let grain = hash(px as i32, py as i32);
-                        let [r, g, b] = c.map(|v| (v + grain) as u8);
-                        *pixel = Color32::from_rgb(r, g, b);
-                    }
+                    strip();
                 }
             });
         }
-    });
+        (count, tx)
+    })
+}
+/// Draw a background with every processor, so changing it never stutters.
+fn draw(kind: usize, [w, h]: [usize; 2]) -> ColorImage {
+    let (count, queue) = crew();
+    let rows = h.div_ceil(count * 4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let parts = h.div_ceil(rows);
+    for part in 0..parts {
+        let tx = tx.clone();
+        let strip = move || {
+            let from = part * rows;
+            let size = (h - from).min(rows) * w;
+            let mut pixels = Vec::with_capacity(size);
+            for i in 0..size {
+                let (px, py) = (i % w, from + i / w);
+                let at = |v: usize, n: usize| (v as f32 + 0.5) / n as f32;
+                let c = shade(kind, at(px, w) * WIDE, at(py, h));
+                // Break up 8-bit steps in the long dark gradients.
+                let grain = hash(px as i32, py as i32);
+                let [r, g, b] = c.map(|v| (v + grain) as u8);
+                pixels.push(Color32::from_rgb(r, g, b));
+            }
+            let _ = tx.send((part, pixels));
+        };
+        queue.send(Box::new(strip)).expect("the crew never leaves");
+    }
+    drop(tx);
+    let mut image = ColorImage::new([w, h], Color32::BLACK);
+    for (part, pixels) in rx {
+        let from = part * rows * w;
+        image.pixels[from..from + pixels.len()].copy_from_slice(&pixels);
+    }
     image
 }
 /// The same picture as seen through frosted glass.
@@ -333,6 +363,7 @@ struct Pair {
     kind: usize,
     sharp: TextureHandle,
     soft: TextureHandle,
+    since: f64,
 }
 /// The textures of one background. The one before it stays for the fade.
 pub fn textures(ctx: &Context, kind: usize) -> (TextureId, TextureId) {
@@ -349,6 +380,7 @@ pub fn textures(ctx: &Context, kind: usize) -> (TextureId, TextureId) {
         kind,
         sharp: ctx.load_texture("paper", sharp, TextureOptions::LINEAR),
         soft: ctx.load_texture("paper-haze", soft, TextureOptions::LINEAR),
+        since: ctx.input(|i| i.time),
     };
     let ids = (pair.sharp.id(), pair.soft.id());
     if kept.len() > 1 {
@@ -400,7 +432,17 @@ pub fn sample(ui: &Ui, kind: usize, r: Rect, radius: u8) {
 pub fn tidy(ctx: &Context) {
     let key = Id::new("paper-samples");
     let pass = ctx.cumulative_pass_nr();
+    let now = ctx.input(|i| i.time);
     ctx.data_mut(|d| {
+        // The fade from the last background is over by now.
+        let papers = Id::new("papers");
+        if let Some(mut kept) = d.get_temp::<Vec<Pair>>(papers)
+            && kept.len() > 1
+            && now - kept[kept.len() - 1].since > 1.5
+        {
+            kept.remove(0);
+            d.insert_temp(papers, kept);
+        }
         if d.get_temp::<Samples>(key)
             .is_some_and(|Samples(_, last)| pass - last > 2)
         {

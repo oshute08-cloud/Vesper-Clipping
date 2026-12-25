@@ -425,13 +425,17 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
 }
 /// Put the file itself on the clipboard, ready to paste into a chat.
 pub fn copy_file(path: &Path) -> bool {
+    copy_files(&[path])
+}
+/// Put files on the clipboard, as Explorer does.
+pub fn copy_files(paths: &[&Path]) -> bool {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         System::{DataExchange::*, Memory::*},
         UI::Shell::DROPFILES,
     };
     const CF_HDROP: u32 = 15;
-    let mut names = wide(path.as_os_str());
+    let mut names: Vec<u16> = paths.iter().flat_map(|p| wide(p.as_os_str())).collect();
     names.push(0);
     let head = size_of::<DROPFILES>();
     unsafe {

@@ -29,3 +29,11 @@ Off by default. When a limit is set, the oldest replays go to the Recycle Bin. S
 ## Checks
 
 `test_titles`, `test_reel` and the `details`, `moments` and `library` tests in `cargo test`.
+
+## Several clips at once
+
+**Select** (or Ctrl and a click) starts choosing. The chosen clips can be opened together on one Studio timeline, in the order they were clicked, starred, copied as files, made into a reel or moved to the Recycle Bin. Delete asks once more and leaves out starred clips. Moving to the Recycle Bin happens in the background.
+
+## For Discord
+
+**For Discord** in a clip's details makes a copy of at most 20 MB, the free limit since August 2026, and puts it on the clipboard. A 60-second clip of 304 MB became 18.4 MB at 720p and 60 frames a second in 25 seconds. A clip that is small enough is copied as it is. Like every export it waits while a game is being captured.

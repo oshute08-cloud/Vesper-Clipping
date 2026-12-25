@@ -13,6 +13,8 @@ use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 #[path = "chooser.rs"]
 mod chooser;
 pub use chooser::{Chooser, Verdict};
+#[path = "picking.rs"]
+mod picking;
 
 pub(super) fn settings() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows local application data"))
@@ -132,6 +134,7 @@ fn surplus(clips: &[Clip], limit: u64, kept: impl Fn(&Clip) -> bool) -> Vec<usiz
         .collect()
 }
 
+#[derive(Clone)]
 struct Clip {
     path: PathBuf,
     title: String,
@@ -140,11 +143,12 @@ struct Clip {
     id: String,
 }
 impl Clip {
-    fn new(path: PathBuf) -> Option<Self> {
+    /// `metadata` comes with a folder listing, without opening the file.
+    fn new(path: PathBuf, metadata: io::Result<fs::Metadata>) -> Option<Self> {
         if !path.extension()?.eq_ignore_ascii_case("mp4") {
             return None;
         }
-        let metadata = path.symlink_metadata().ok()?;
+        let metadata = metadata.ok()?;
         if !metadata.is_file() || metadata.len() == 0 {
             return None;
         }
@@ -202,10 +206,10 @@ fn scan(dir: &Path, earlier: bool) -> io::Result<Vec<Clip>> {
                     files
                         .flatten()
                         .filter(|f| recorder::valid_clip(&f.file_name().to_string_lossy()))
-                        .filter_map(|f| Clip::new(f.path())),
+                        .filter_map(|f| Clip::new(f.path(), f.metadata())),
                 );
             }
-        } else if let Some(c) = Clip::new(item.path()) {
+        } else if let Some(c) = Clip::new(item.path(), item.metadata()) {
             clips.push(c)
         }
     }
@@ -288,6 +292,16 @@ pub struct Library {
     /// When Delete was pressed once.
     sure: Option<Instant>,
     done: Option<(Instant, &'static str)>,
+    /// Clips chosen for one action, by their id. None while not choosing.
+    picked: Option<Vec<String>>,
+    /// Clips on their way to the Recycle Bin, and what came of it.
+    leaving: Vec<PathBuf>,
+    left: Option<Receiver<Vec<PathBuf>>>,
+    /// Clips to put on a new timeline in Studio.
+    pub together: Option<Vec<PathBuf>>,
+    /// A clip to make small enough for a chat, and how that is going.
+    pub small_copy: Option<(PathBuf, String)>,
+    pub small_state: String,
     sort: Sort,
     /// Show one game. An empty name shows clips without one.
     game: Option<String>,
@@ -415,6 +429,12 @@ impl Library {
             typing: None,
             sure: None,
             done: None,
+            picked: None,
+            leaving: vec![],
+            left: None,
+            together: None,
+            small_copy: None,
+            small_state: String::new(),
             sort: Sort::default(),
             game: None,
             naming: None,
@@ -520,6 +540,8 @@ impl Library {
                         self.error.clear();
                     }
                     self.clips = clips;
+                    let leaving = &self.leaving;
+                    self.clips.retain(|c| !leaving.contains(&c.path));
                     self.details.refresh();
                     self.clean(ctx);
                     if self.first && self.clips.is_empty() {
@@ -540,6 +562,7 @@ impl Library {
         {
             self.refresh(ctx)
         }
+        self.farewell(ctx);
         if let Some(rx) = &self.pending
             && let Ok((id, image, duration, small)) = rx.try_recv()
         {
@@ -615,6 +638,10 @@ impl Library {
     }
     fn title<'a>(&'a self, clip: &'a Clip) -> &'a str {
         self.details.title(&clip.id).unwrap_or(&clip.title)
+    }
+    fn title_of(&self, path: &Path) -> String {
+        let clip = self.clips.iter().find(|c| c.path == path);
+        clip.map_or(String::new(), |c| self.title(c).to_owned())
     }
     pub fn close(&mut self) {
         self.player = None;
@@ -865,9 +892,12 @@ impl Library {
         let copied = self
             .done
             .is_some_and(|(at, what)| what == "Copied" && at.elapsed() < Duration::from_secs(2));
+        // The middle one has the longest words.
+        let side = (w - 16.) * 0.29;
+        let middle = (w - 16.) * 0.42;
         if button(
             ui,
-            rect(x, bottom + 14., half, 42.),
+            rect(x, bottom + 14., side, 42.),
             if copied { "Copied" } else { "Copy file" },
             copied,
         ) && !blocked
@@ -879,10 +909,26 @@ impl Library {
                 self.error = "Another program is using the clipboard.".into();
             }
         }
+        let state = self.small_state.clone();
+        let label = if state.is_empty() {
+            "For Discord"
+        } else {
+            &*state
+        };
         if button(
             ui,
-            rect(x + half + 10., bottom + 14., half, 42.),
-            "Show in folder",
+            rect(x + side + 8., bottom + 14., middle, 42.),
+            label,
+            !state.is_empty(),
+        ) && !blocked
+            && state.is_empty()
+        {
+            self.small_copy = Some((path.clone(), self.title_of(&path)));
+        }
+        if button(
+            ui,
+            rect(x + side + middle + 16., bottom + 14., side, 42.),
+            "In folder",
             false,
         ) && !blocked
             && !details::show_in_folder(&path)
@@ -914,12 +960,7 @@ impl Library {
                 self.sure = None;
                 // The decoder holds the file open.
                 self.player = None;
-                if details::recycle(&path) {
-                    self.clips.retain(|c| c.path != path);
-                } else {
-                    self.error = "Windows did not move this clip to the Recycle Bin.".into();
-                }
-                self.refresh(ui.ctx());
+                self.discard(ui.ctx(), vec![path.clone()]);
             } else {
                 self.sure = Some(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_secs(4));
@@ -1116,9 +1157,9 @@ impl Library {
         length
     }
     fn tile(&mut self, ui: &mut Ui, index: usize, r: Rect, compact: bool) {
-        let clip = &self.clips[index];
+        let clip = self.clips[index].clone();
         let id = clip.id.clone();
-        let title = self.title(clip).to_owned();
+        let title = self.title(&clip).to_owned();
         let response = interaction(ui, r, &format!("Play {title}"))
             .on_hover_text(clip.path.display().to_string());
         let hover = tween(
@@ -1128,7 +1169,6 @@ impl Library {
         );
         let r = r.translate(vec2(0., -2.0 * hover));
         let length = self.cover(ui, index, r, hover, response.id);
-        let clip = &self.clips[index];
         ui.painter().rect_stroke(
             r,
             16,
@@ -1174,6 +1214,7 @@ impl Library {
                 self.scroll = 0.;
             }
         }
+        let choosing = !compact && self.pickable_tile(ui, &id, r, &response);
         if compact {
             let tag = rect(r.left() + 12., r.bottom() - 42., 116., 30.);
             ui.painter()
@@ -1221,6 +1262,9 @@ impl Library {
             15.,
             MUTED,
         );
+        if choosing {
+            return;
+        }
         let favorite = self.favorites.contains(&id);
         if button(
             ui,
@@ -1381,7 +1425,9 @@ impl Library {
             .map(|(sort, name)| bloom::Choice::new(*name, "", *sort == self.sort))
             .collect();
         let place = rect(1210. + dx, 154., 158., 38.);
-        if let Some(i) = bloom::picker(ui, place, self.sort.name(), false, 190., &orders) {
+        if self.picked.is_none()
+            && let Some(i) = bloom::picker(ui, place, self.sort.name(), false, 190., &orders)
+        {
             self.sort = Sort::ALL[i].0;
             self.scroll = 0.;
         }
@@ -1402,12 +1448,23 @@ impl Library {
             let label = self.game.as_deref().map_or("All games".into(), name);
             let place = rect(998. + dx, 154., 202., 38.);
             let lit = self.game.is_some();
-            if let Some(i) = bloom::picker(ui, place, &label, lit, 300., &choices) {
+            if self.picked.is_none()
+                && let Some(i) = bloom::picker(ui, place, &label, lit, 300., &choices)
+            {
                 self.game = i.checked_sub(1).map(|i| games[i].0.clone());
                 self.scroll = 0.;
             }
         }
-        let reel = self.joining.is_none() && self.recovery.is_none() && self.clips.len() > 1;
+        if self.picked.is_some() {
+            self.pick_bar(ui, rect(420., 154., 948. + dx, 38.), rec.active);
+        }
+        let picking = self.picked.is_some();
+        let reel =
+            self.joining.is_none() && self.recovery.is_none() && self.clips.len() > 1 && !picking;
+        let choose = !self.clips.is_empty() && !picking;
+        if choose {
+            space -= 98.;
+        }
         if reel {
             space -= 168.;
         }
@@ -1422,12 +1479,17 @@ impl Library {
         } else {
             self.error.clone()
         };
-        text(ui, 420., 173., message, 17., MUTED);
+        if !picking {
+            text(ui, 420., 173., message, 17., MUTED);
+        }
+        if choose && button(ui, rect(420. + space, 154., 88., 38.), "Select", false) {
+            self.picked = Some(vec![]);
+        }
         let ids = self.matches(query, favorites);
         if reel
             && button(
                 ui,
-                rect(420. + space, 154., 158., 38.),
+                rect(518. + space, 154., 158., 38.),
                 "Highlight reel",
                 false,
             )
@@ -1547,7 +1609,7 @@ mod tests {
         draw(&mut app, 0.);
         assert_eq!(app.shelf.as_ref().unwrap().scroll, 0.);
     }
-    fn clip(name: &str, bytes: u64, age: u64) -> Clip {
+    pub fn clip(name: &str, bytes: u64, age: u64) -> Clip {
         Clip {
             path: PathBuf::from(name),
             title: name.into(),
