@@ -22,6 +22,10 @@ pub struct Screen {
     soft: [glow::Texture; 3],
     buffers: [glow::Framebuffer; 2],
     ids: [TextureId; 2],
+    /// The last picture of a piece, while the next one blends in.
+    held: glow::Texture,
+    held_id: TextureId,
+    held_size: (i32, i32),
     format: i32,
     size: (i32, i32),
     /// Applies a colour grade. Made when Studio first needs one.
@@ -168,6 +172,8 @@ impl Screen {
             Some(t)
         };
         let sharp = texture(true)?;
+        let held = texture(false)?;
+        let held_id = frame.register_native_glow_texture(held);
         let soft = [texture(false)?, texture(false)?, texture(false)?];
         let buffers = unsafe { [gl.create_framebuffer().ok()?, gl.create_framebuffer().ok()?] };
         let ids = [sharp, soft[2]].map(|t| frame.register_native_glow_texture(t));
@@ -177,6 +183,9 @@ impl Screen {
             soft,
             buffers,
             ids,
+            held,
+            held_id,
+            held_size: (0, 0),
             format,
             size: (0, 0),
             press: None,
@@ -211,6 +220,10 @@ impl Screen {
     }
     /// Give the full-size texture back while no clip is open.
     pub fn release(&mut self) {
+        if self.held_size != (1, 1) {
+            self.held_size = (1, 1);
+            self.allocate(self.held, self.held_size);
+        }
         if self.size != (1, 1) {
             self.size = (1, 1);
             self.allocate(self.sharp, self.size);
@@ -266,6 +279,30 @@ impl Screen {
         if press.size == self.size && self.size != (1, 1) {
             self.develop(None);
         }
+    }
+    /// Keep a copy of the picture that is shown now.
+    pub fn hold(&mut self) -> TextureId {
+        let (w, h) = self.size;
+        if self.held_size != self.size {
+            self.held_size = self.size;
+            self.allocate(self.held, self.size);
+        }
+        let gl = &self.gl;
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.buffers[0]));
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.sharp),
+                0,
+            );
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.held));
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        self.held_id
     }
     /// Copy one decoded frame, then derive its mipmaps and diffusion.
     pub fn store(&mut self, source: glow::Texture, w: u32, h: u32) -> Picture {

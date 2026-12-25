@@ -28,12 +28,16 @@ pub enum Enter {
     Cut,
     Black,
     White,
+    /// The piece before goes on under it and fades away.
+    Blend,
 }
+/// Seconds of a blend, which lie inside the piece that begins with it.
+pub const BLEND: f64 = 0.5;
 impl Enter {
     /// Seconds of cover before and after the join.
     pub fn times(self) -> (f64, f64) {
         match self {
-            Self::Cut => (0., 0.),
+            Self::Cut | Self::Blend => (0., 0.),
             Self::Black => (0.2, 0.25),
             Self::White => (0.06, 0.35),
         }
@@ -674,6 +678,15 @@ impl Edit {
         }
         most.map(|(enter, part)| (enter, part.clamp(0., 1.) as f32))
     }
+    /// How much of the piece before still lies over a blended one.
+    pub fn blend(&self, at: f64, pace: &Pace) -> f32 {
+        let i = self.source(at as i64).0;
+        if i == 0 || self.shots[i].enter != Enter::Blend || self.joins(i) {
+            return 0.;
+        }
+        let since = pace.seconds(at) - pace.start(i);
+        (1. - since / BLEND).clamp(0., 1.) as f32
+    }
     /// How dark the end of the video is.
     pub fn dusk(&self, at: f64, pace: &Pace) -> f32 {
         let left = pace.length() - pace.seconds(at);
@@ -993,6 +1006,14 @@ mod tests {
         assert_eq!(e.parts(None).len(), 4);
         let pace = e.pace(100);
         assert_eq!(e.cover(200., &pace), Some((Enter::White, 1.)));
+        // A blend needs a cut before it.
+        let mut b = Edit::new(1000, &[]);
+        b.set_spans(vec![[0, 120], [240, 480], [480, 600]]);
+        (b.shot_mut(1).enter, b.shot_mut(2).enter) = (Enter::Blend, Enter::Blend);
+        b.share = true;
+        let own = b.pace(120);
+        let blends = [119., 120., 150., 180., 361.].map(|at| b.blend(at, &own));
+        assert_eq!(blends, [0., 1., 0.5, 0., 0.]);
         assert_eq!(e.cover(100., &pace), None);
         assert!(e.remove(1) && e.shots.len() == 3 && e.fits(1000, &["Game".into(), "Mic".into()]));
     }

@@ -163,7 +163,10 @@ impl App {
         if let Some(image) = shot {
             let bytes: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
             image::save_buffer(
-                dir.join(format!("{}.png", SHOTS[reel.step].0)),
+                dir.join(format!(
+                    "{}.png",
+                    SHOTS.get(reel.step).map_or("Studio-blend", |s| s.0)
+                )),
                 &bytes,
                 image.width() as u32,
                 image.height() as u32,
@@ -227,6 +230,10 @@ impl App {
         }
         if shot.is_none() && self.tab == 3 {
             let dir = dir.clone();
+            // One picture from the middle of a blend while it plays.
+            if (0.3..0.7).contains(&self.desk.veil()) && reel.step == SHOTS.len() {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+            }
             let trial = &mut reel.trial;
             if let Some(report) = self.desk.rehearse(trial, &dir) {
                 std::fs::write(dir.join("studio.txt"), report).expect("write Studio report");

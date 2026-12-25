@@ -398,6 +398,30 @@ class Export(unittest.TestCase):
         self.assertLess(red(92), 60)
         mark.unlink()
 
+    def test_a_blend_goes_on_with_the_piece_before(self):
+        spans, last = [[0, 120], [240, 480]], [[0, 120], [400, 480]]
+        for vesper in (VESPER, self.without_tool()):
+            for cuts, shot in ((spans, {}), (spans, dict(speed=200)), (last, {})):
+                parts = [dict(span=s, fades=[[0, 0]]*3, shot=k) for s, k in zip(cuts, ({}, dict(enter='Blend') | shot))]
+                out = export(self.order(cuts, parts=parts) | dict(look={}), vesper)
+                kind = run_text([PROBE, '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=pix_fmt',
+                                 '-of', 'csv=p=0', out]).strip()
+                self.assertEqual(kind, 'yuv420p')
+                raw = run_bytes([FF, '-v', 'error', '-i', out, '-vf', 'scale=16:1:flags=area,format=gray',
+                                 '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'])
+                step = 2*shot.get('speed', 100)//100
+                self.assertAlmostEqual(len(raw)//16, 60+(cuts[1][1]-cuts[1][0])/step, delta=1)
+                bits = lambda n: [255*(n >> b & 1) for b in range(14)]
+                for j in (0, 6, 12, 18, 24, 29, 30, 36):
+                    old, new, part = bits(120+j*step), bits(cuts[1][0]+j*step), max(0, 1-j/30)
+                    got = raw[(60+j)*16:][:14]
+                    wrong = [abs(g-(a*part+b*(1-part))) for g, a, b in zip(got, old, new)]
+                    # The low bits change with every frame, so rates may differ by one.
+                    self.assertLess(max(wrong[3:]), 16, (vesper == VESPER, shot, j, list(got), old, new))
+                # The sound still changes exactly at the cut.
+                self.assertAlmostEqual(len(sound(out, 0))/48000, 1+(cuts[1][1]-cuts[1][0])/120*2/step, delta=.03)
+                out.unlink()
+
     def test_looks_reject_unknown_or_extreme_settings(self):
         for bad in (dict(zoom=900), dict(shape='round'), dict(height=1079), dict(speed=-1), dict(caption=5)):
             with self.assertRaises(ValueError):

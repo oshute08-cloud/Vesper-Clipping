@@ -45,7 +45,7 @@ A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes th
 
 - **Text and pictures** (up to 24) lie over a finished video. They are drawn by `ui/src/layers.rs` for both the preview and the export, so both match. Each one covers a range of source frames, so it stays with its moment when something before it is cut.
 - **A song** can be any audio FFmpeg reads. Studio decodes it once to raw samples in `edits/songs` (the newest five are kept) and `listen.cpp` reads it from there while playing. The export mixes from the original file. Beats are estimated in `tune.rs`; *Cut on beats* moves the end of each piece to the nearest one.
-- **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black or flash). A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
+- **Each piece** can have its own speed (10 to 400%, pitch kept), zoom and way in (cut, black, flash or blend). A blend lets the piece before run on for half a second under the new one while it fades. The length of the video stays the same. A zoom glides where nothing was cut out. `enhance.exe pieces` makes in-between frames for slow parts.
 - Playback pauses briefly at a cut to find the next frame, and the song pauses with it. The export has no such gap.
 - Leaving Studio releases the decoder, textures, song, waveforms and audio thread (`lab/switch_check.py`).
 
@@ -88,6 +88,7 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 - Only 1080p H.264 recordings made by Vesper open.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
 - Playback shows about one frame too many at a cut before it jumps. The exported file does not.
+- A blend changes the picture only. Use the fade dots for the sound. While playing, the preview fades a still of the piece before. The export keeps it moving. A blend is not shown while the timeline is paused or dragged.
 - Fades change sound only. The picture does not fade.
-- Not built yet: gain curves, solo, shifting a track in time, crossfades between pieces and using the same moment twice. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
+- Not built yet: gain curves, solo, shifting a track in time and using the same moment twice. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.

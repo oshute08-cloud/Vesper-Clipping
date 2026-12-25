@@ -138,6 +138,11 @@ pub struct Player {
     /// Shared with the decoder. Must be deleted after it closes.
     source: Option<(Arc<glow::Context>, glow::Texture)>,
     picture: Option<cinema::Picture>,
+    /// Keep the picture on screen before the next one replaces it.
+    pub keep: bool,
+    kept: Option<TextureId>,
+    /// How much of the kept picture lies over the current one.
+    pub veil: f32,
     flight: motion::Flight,
     pub path: PathBuf,
     position: f64,
@@ -254,6 +259,9 @@ impl Player {
             handle,
             source: None,
             picture: None,
+            keep: false,
+            kept: None,
+            veil: 0.,
             tracks: audio_tracks(&path).unwrap_or_default(),
             selected: 0,
             path,
@@ -376,6 +384,9 @@ impl Player {
         let result = unsafe { vesper_frame(p, texture, &mut stamp, &mut w, &mut h) };
         if result != 0 {
             if let (Some(screen), Some((_, texture))) = (screen, &self.source) {
+                if std::mem::take(&mut self.keep) {
+                    self.kept = Some(screen.hold());
+                }
                 self.picture = Some(screen.store(*texture, w, h));
             }
             if result == 1 {
@@ -591,6 +602,9 @@ impl Player {
             p.add(epaint::RectShape::filled(r, radius, tint).with_texture(id, from));
         };
         let ratio = out.aspect_ratio();
+        // Until the next picture has come, the one to keep is still shown.
+        let veil = (self.kept.filter(|_| self.veil > 0. && !self.keep))
+            .map(|id| (id, Color32::WHITE.gamma_multiply(self.veil)));
         // The kept part over the full width. Shorter than the frame when it
         // holds more than the crop would.
         let height = out.width() * (h * 9.) / (w * 16.);
@@ -600,8 +614,14 @@ impl Player {
             put(out, 12, picture.soft, back, Color32::from_gray(210));
             let inner = Rect::from_center_size(out.center(), vec2(out.width(), height));
             put(inner, 0, picture.sharp, rect(x, y, w, h), Color32::WHITE);
+            if let Some((id, tint)) = veil {
+                put(inner, 0, id, rect(x, y, w, h), tint);
+            }
         } else {
             put(out, 12, picture.sharp, rect(x, y, w, h), Color32::WHITE);
+            if let Some((id, tint)) = veil {
+                put(out, 12, id, rect(x, y, w, h), tint);
+            }
         }
     }
     fn keep_awake(&self, ui: &Ui) {

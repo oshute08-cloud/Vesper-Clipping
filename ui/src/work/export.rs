@@ -233,8 +233,10 @@ fn cut_video(
     spans: &[Span],
     fps: i64,
     extra: Option<(&[String], i64)>,
-) -> (Vec<String>, Args) {
+    tails: &[Tail],
+) -> (Vec<String>, Args, usize) {
     let (mut graph, mut inputs, mut all) = (vec![], vec![], String::new());
+    let mut count = spans.len();
     for (i, [a, b]) in spans.iter().enumerate() {
         if *a > 0 {
             let at = (*a as f64 - 0.5) / fps as f64;
@@ -243,21 +245,71 @@ fn cut_video(
         let length = (b - a + 2) as f64 / fps as f64;
         inputs.extend(words(&format!("-t {length:.6}")));
         inputs.extend(input(source));
-        graph.push(format!(
-            "[{i}:v:0]trim=end_frame={},setpts=N/({fps}*TB){}[v{i}]",
-            b - a,
-            extra.map_or(String::new(), |(all, _)| format!(",{}", all[i]))
-        ));
+        let extra = extra.map_or(String::new(), |(all, _)| format!(",{}", all[i]));
+        let main = format!("[{i}:v:0]trim=end_frame={},setpts=N/({fps}*TB)", b - a);
+        if let Some(tail) = tails.iter().find(|t| t.span == i) {
+            // What followed the piece before fades away over this one. Both
+            // keep their colours: a free choice here once gave 4:4:4 pictures.
+            let kind = format!("settb=1/{fps},setpts=N,fps={fps},format=yuv420p|yuvj420p");
+            graph.push(format!("{main},{kind}[w{i}]"));
+            graph.push(format!(
+                "[{count}:v:0]tpad=stop_mode=clone:stop=-1,trim=end_frame={},{kind}[t{i}]",
+                tail.frames
+            ));
+            graph.push(format!(
+                "[t{i}][w{i}]xfade=transition=fade:duration={:.6}:offset=0,\
+                 format=yuv420p|yuvj420p,settb=1/{fps}000,setpts=N*1000{extra}[v{i}]",
+                tail.frames as f64 / fps as f64
+            ));
+            count += 1;
+        } else {
+            graph.push(format!("{main}{extra}[v{i}]"));
+        }
         all += &format!("[v{i}]");
     }
     // Number frames after joining. A one-frame span has no known duration, so
     // the next one would otherwise replace it.
-    let fps = extra.map_or(fps, |(_, rate)| rate);
+    let made = extra.map_or(fps, |(_, rate)| rate);
     graph.push(format!(
-        "{all}concat=n={}:v=1:a=0,setpts=N/({fps}*TB),fps={fps}[v]",
+        "{all}concat=n={}:v=1:a=0,setpts=N/({made}*TB),fps={made}[v]",
         spans.len()
     ));
-    (graph, inputs)
+    for tail in tails {
+        let at = (tail.from as f64 - 0.5).max(0.) / fps as f64;
+        let length = (tail.frames + 2) as f64 / fps as f64;
+        inputs.extend(words(&format!("-ss {at:.6} -t {length:.6}")));
+        inputs.extend(input(source));
+    }
+    (graph, inputs, count)
+}
+/// Frames that go on under the start of a range which begins with a blend.
+struct Tail {
+    span: usize,
+    from: i64,
+    frames: i64,
+}
+/// The blends between these ranges, which each hold one or more whole parts.
+fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, frames: i64) -> Vec<Tail> {
+    let mut found = vec![];
+    for (i, pair) in spans.windows(2).enumerate() {
+        let [_, end] = pair[0];
+        let part = parts.iter().find(|p| p.span[0] == pair[1][0]);
+        let Some(part) = part.filter(|p| p.shot.enter == edit::Enter::Blend) else {
+            continue;
+        };
+        // Its finished length does not depend on the speed of the piece.
+        let speed = f64::from(look.speed * part.shot.speed) / 10000.;
+        let wanted = (edit::BLEND * fps as f64 * speed).round() as i64;
+        let length = wanted.min(part.span[1] - part.span[0]);
+        if end != pair[1][0] && length > 1 {
+            found.push(Tail {
+                span: i + 1,
+                from: end.min(frames - 1),
+                frames: length,
+            });
+        }
+    }
+    found
 }
 
 /// Decoded frames through the graphics tool, as a pipe for the encoder.
@@ -344,7 +396,8 @@ fn finished(
     let size = look::canvas(&look.shape, short);
     let total = ((seconds * rate as f64).round_ties_even() as i64).max(1);
     let plan = look::plan(look, size, (spans, job.parts), fps, rate, total);
-    let (pictures, cuts) = cut_video(source, spans, fps, None);
+    let blends = |spans: &[Span]| tails(spans, job.parts, look, fps, job.frames);
+    let (pictures, cuts, used) = cut_video(source, spans, fps, None, &blends(spans));
     let inner = plan.as_ref().map_or(size, |p| p.size);
     let tool = match &plan {
         Some(plan) if !simple => Some(plan.arguments(work)?),
@@ -370,12 +423,11 @@ fn finished(
         let own = plan.as_ref().map_or(vec![], |p| p.stand_ins(fps, rate));
         if own.is_empty() {
             first = format!("[v]{stand_in}setpts=PTS/{speed},fps={rate},");
-            (graph, inputs, next) = (pictures.clone(), cuts.clone(), spans.len());
+            (graph, inputs, next) = (pictures.clone(), cuts.clone(), used);
         } else {
             let all: Vec<Span> = job.parts.iter().map(|p| p.span).collect();
             first = format!("[v]{stand_in}");
-            (graph, inputs) = cut_video(source, &all, fps, Some((&own, rate)));
-            next = all.len();
+            (graph, inputs, next) = cut_video(source, &all, fps, Some((&own, rate)), &blends(&all));
         }
     }
     graph.push(format!("{first}{}[made]", look::backdrop(size, inner)));
@@ -651,8 +703,7 @@ fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) 
             }
             Err(Fail::Cancelled) => return Err(Fail::Cancelled),
             Err(_) => {
-                (graph, inputs) = cut_video(source, spans, fps, None);
-                used = spans.len();
+                (graph, inputs, used) = cut_video(source, spans, fps, None, &[]);
                 video = words(&format!(
                     "-map [v] -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 21 -b:v 0 \
                      -maxrate 100M -bufsize 200M -bf 0 -g {fps} -profile:v high \

@@ -249,6 +249,8 @@ pub struct Studio {
     slides: Vec<(i64, f32)>,
     /// The piece being played.
     on: Option<usize>,
+    /// The piece that playback jumped to with a picture kept for its blend.
+    blending: Option<usize>,
     pull: Option<Pull>,
     /// Plays the edit's own levels and fades. The player itself stays silent.
     sound: Option<listen::Listener>,
@@ -339,6 +341,7 @@ fn told(edit: &Edit, piece: usize, mut length: String) -> String {
             Enter::Cut => {}
             Enter::Black => length = format!("◐ {length}"),
             Enter::White => length = format!("○ {length}"),
+            Enter::Blend => length = format!("~ {length}"),
         }
         if shot.speed != 100 {
             length += &format!("  ·  {}%", shot.speed);
@@ -881,9 +884,11 @@ impl Studio {
             movie.show_frame(p.edit.source(at).1);
         }
         self.on = None;
+        self.blending = None;
     }
     fn toggle(&mut self) {
         self.on = None;
+        self.blending = None;
         let at = self.position() as i64;
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
             if movie.playing() {
@@ -940,6 +945,9 @@ impl Studio {
             };
             if let Some(next) = next.filter(|&i| i < spans.len()) {
                 if here != Some(next) {
+                    let blend = p.edit.share && p.edit.shot(next).enter == Enter::Blend;
+                    self.blending = blend.then_some(next);
+                    movie.keep = blend;
                     movie.show_frame(spans[next][0]);
                 }
                 self.on = Some(next);
@@ -997,6 +1005,10 @@ impl Studio {
         self.compose(ctx);
         self.follow();
         self.listen();
+    }
+    /// How much of a blend is on screen now.
+    pub fn veil(&self) -> f32 {
+        self.movie.as_ref().map_or(0., |m| m.veil)
     }
     /// The project, once ready, for review renders.
     pub fn review(&mut self) -> bool {
@@ -1116,7 +1128,11 @@ impl Studio {
                         e.set_fade(1, 0, true, 60);
                     }
                     e.copy = false;
-                    e.share = false;
+                    e.share = std::env::var_os("VESPER_REVIEW_BLEND").is_some();
+                    if e.share {
+                        e.look = Default::default();
+                        e.shot_mut(1).enter = Enter::Blend;
+                    }
                 });
                 self.go(60);
                 self.quiet = true;
@@ -1267,6 +1283,17 @@ impl Studio {
                         .framing(at, &p.edit.pace(p.clip.fps), ratio, plan.whole);
                     close = p.edit.shot(p.edit.source(at as i64).0).zoom > 100;
                 }
+                movie.veil = match &self.project {
+                    Some(p) if self.blending.is_some() && p.edit.share => {
+                        let at = p.edit.place(movie.head());
+                        if self.blending == Some(p.edit.source(at as i64).0) {
+                            p.edit.blend(at, &p.edit.pace(p.clip.fps))
+                        } else {
+                            0.
+                        }
+                    }
+                    _ => 0.,
+                };
                 movie.rehearse(&viewer, out, part);
                 if hit.dragged() && !blocked {
                     let map = viewer
@@ -2823,6 +2850,7 @@ impl Studio {
             ("Cut", Enter::Cut),
             ("Black", Enter::Black),
             ("Flash", Enter::White),
+            ("Blend", Enter::Blend),
         ];
         if let Some(enter) = Self::choices(ui, (x + 92., 334., w - 92.), Some(shot.enter), &ways) {
             self.change(|e| {
