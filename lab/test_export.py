@@ -269,6 +269,25 @@ class Export(unittest.TestCase):
         for a, b in zip(plain, shade(out)):
             self.assertAlmostEqual(a, 255-b, delta=14)
 
+    def test_hdr_is_what_phones_expect(self):
+        out, _ = self.look(((0, 240),), hdr=True)
+        info = run_text([PROBE, '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=codec_name,codec_tag_string,profile,'
+                         'width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries,nb_frames', '-of',
+                         'default=nw=1:nk=1', out]).split('\n')
+        self.assertEqual({v.strip() for v in info if v.strip()}, {
+            'hevc', 'hvc1', 'Main 10', '1920', '1080', 'yuv420p10le', 'tv', 'bt2020nc', 'arib-std-b67', 'bt2020', '120'})
+        self.assertAlmostEqual(len(sound(out, 0))/48000, 2, delta=.05)
+        out.unlink()
+        # Nothing may be drawn into the picture, in any corner and at any size.
+        for w, h in (1920, 1080), (1080, 1920), (3840, 2160), (1280, 720):
+            flat = (bytes([110])*(w*h)+bytes([140, 120])*(w*h//4))*3
+            for mode in 'rtx', 'plain':
+                made = sp.run([BIN/'enhance.exe', 'hdr', mode, 'in', f'{w},{h}'], input=flat, stdout=sp.PIPE,
+                              stderr=sp.DEVNULL, check=True).stdout
+                self.assertEqual(len(made), 3*w*h*3)
+                luma = array('H', made[-w*h*3:][:w*h*2])
+                self.assertLessEqual((max(luma)-min(luma))/64, 6, (w, h, mode))
+
     def test_a_gif_is_small_and_moves(self):
         out, _ = self.look(((0, 240),), gif=True, shape='tall')
         self.assertEqual((out.suffix, out.parent.name), ('.gif', 'GIFs'))

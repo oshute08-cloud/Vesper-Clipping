@@ -382,7 +382,39 @@ pub fn tempo(mut speed: f64) -> String {
     }
     format!("{steps}atempo={speed}")
 }
-pub fn encoder(kilobits: i64, rate: i64, short: i64, av1: bool) -> Args {
+/// Ten bits and wide colours, tagged as HLG. Phones know this kind best.
+pub const TALL: &str =
+    "-color_range tv -colorspace bt2020nc -color_primaries bt2020 -color_trc arib-std-b67";
+pub fn tall_encoder(kilobits: i64, rate: i64, short: i64) -> Args {
+    let limits = if kilobits > 0 {
+        format!(
+            "-multipass fullres -b:v {kilobits}k -maxrate {}k -bufsize {}k",
+            kilobits * 3 / 2,
+            kilobits * 2
+        )
+    } else {
+        // Above this TikTok is said to compress a video once more.
+        let ceiling = if short <= 1080 { 35 } else { 80 };
+        format!(
+            "-cq 20 -b:v 0 -maxrate {ceiling}M -bufsize {}M",
+            ceiling * 2
+        )
+    };
+    words(&format!(
+        "-c:v hevc_nvenc -profile:v main10 -tag:v hvc1 -pix_fmt p010le -bf 2 -preset p5 -tune hq \
+         -g {} -spatial-aq 1 -rc-lookahead 16 -rc vbr {limits}",
+        rate * 2
+    ))
+}
+/// `fine` is for a picture that will be worked on once more.
+pub fn encoder(kilobits: i64, rate: i64, short: i64, av1: bool, fine: bool) -> Args {
+    if fine {
+        return words(&format!(
+            "-c:v h264_nvenc -profile:v high -bf 2 -preset p5 -tune hq -g {} -spatial-aq 1 \
+             -rc vbr -cq 10 -b:v 0 -maxrate 240M -bufsize 480M",
+            rate * 2
+        ));
+    }
     // Ten bits keep skies smooth, also when the source has eight.
     let kind = if av1 {
         "av1_nvenc -highbitdepth 1"

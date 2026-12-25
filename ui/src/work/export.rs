@@ -563,7 +563,7 @@ fn finished(
         args.extend(["-filter_complex".into(), graph.join(";").into()]);
         args.extend(words("-map [out]"));
         args.extend(sound.iter().cloned());
-        args.extend(look::encoder(kilobits, rate, short, look.av1));
+        args.extend(look::encoder(kilobits, rate, short, look.av1, look.hdr));
         args.extend(words(&format!("{COLOURS} -movflags +faststart -f mp4")));
         args.push(output.into());
         if let Some(tool) = &tool {
@@ -683,6 +683,23 @@ pub fn main(order: &Order) -> Done {
         let all = Pace::new(lengths, look.speed, fps as f64).length();
         require_short(all)?;
     }
+    // HDR is made from a finished video, so its words are part of the picture.
+    let mut tall = None;
+    if let Some(look) = look.as_mut().filter(|l| l.hdr) {
+        look.hdr = !look.gif;
+        look.av1 = false;
+        if look.hdr && look.megabytes > 0 {
+            let lengths = (parts.iter()).map(|p| {
+                let frames = p.span[1] - p.span[0];
+                (frames, p.shot.speed, p.shot.still())
+            });
+            let seconds = Pace::new(lengths, look.speed, fps as f64).length();
+            let (_, short, rate) = look::budget(look.megabytes, seconds).ok_or(Fail::TooLong)?;
+            look.height = look.height.min(short as u32);
+            look.rate = look.rate.min(rate as u32);
+        }
+        tall = look.hdr.then(|| std::mem::take(&mut look.megabytes));
+    }
     let shelf = folder.join("GIFs");
     let target = match gif {
         Some(_) => {
@@ -739,6 +756,7 @@ pub fn main(order: &Order) -> Done {
     require(stamp(source)? == key, "The clip has changed")?;
     let output = match gif {
         Some(megabytes) => animate(&output, &work.0, megabytes)?,
+        None if tall.is_some() => brighten(&output, &work.0, tall.unwrap_or(0))?,
         None => output,
     };
     finish(&output, &target)?;
@@ -750,6 +768,67 @@ pub fn main(order: &Order) -> Done {
     let name = name.to_string_lossy();
     say(&format!("Saved {name}"));
     Ok(())
+}
+/// The finished video in HDR, no larger than this many megabytes if not zero.
+fn brighten(video: &Path, work: &Path, megabytes: u32) -> Done<PathBuf> {
+    let streams = mp4::read(video)?;
+    let (picture, sounds) = streams.split_first().ok_or(Fail::Bad("No streams"))?;
+    let (w, h) = (picture.width, picture.height);
+    let rate = picture.fps().ok_or(Fail::Bad("Uneven frames"))?;
+    let frames = picture.packets.len() as i64;
+    let mut kilobits = 0;
+    if megabytes > 0 {
+        let budget = look::budget(megabytes, picture.seconds).ok_or(Fail::TooLong)?;
+        kilobits = budget.0;
+    }
+    let output = work.join("made.mp4");
+    let limit = u64::from(megabytes) * 1_000_000;
+    let graph = vec!["[0:v:0]null[v]".to_string()];
+    let tool = words(&format!("hdr rtx in {w},{h}"));
+    for _ in 0..3 {
+        say("Making it HDR");
+        let mut args = words(&format!(
+            "-v error -xerror -nostdin -n -f rawvideo -pix_fmt p010le -s {w}x{h} -r {rate} {} -i pipe:0",
+            look::TALL
+        ));
+        args.extend(input(video));
+        args.extend(words("-map 0:v:0 -map 1:a? -c:a copy"));
+        args.extend(look::tall_encoder(kilobits, rate, i64::from(w.min(h))));
+        args.extend(words(look::TALL));
+        args.extend(words("-movflags +faststart -f mp4"));
+        args.push(output.clone().into());
+        let (mut made, pictures) = Finisher::start(&input(video), &graph, &tool)?;
+        let timeout = 180 + frames / rate.max(1) * 20;
+        let result = encode(
+            args,
+            (frames, rate),
+            timeout,
+            Pictures::Pipe(pictures),
+            work,
+        );
+        if matches!(result, Err(Fail::Bad(_))) {
+            made.finish()?;
+        }
+        result?;
+        made.finish()?;
+        let size = fs::metadata(&output)?.len();
+        if limit == 0 || size <= limit {
+            let after = mp4::read(&output)?;
+            let good = after.first().is_some_and(|v| {
+                v.codec == "hvc1"
+                    && (v.width, v.height) == (w, h)
+                    && v.packets.len() as i64 == frames
+            });
+            require(
+                good && after.len() == 1 + sounds.len(),
+                "The HDR video is not as expected",
+            )?;
+            return Ok(output);
+        }
+        kilobits = (kilobits as f64 * limit as f64 / size as f64 * 0.95) as i64;
+        fs::remove_file(&output)?;
+    }
+    Err(Fail::TooLong)
 }
 fn require_short(seconds: f64) -> Done {
     if seconds > edit::GIF {

@@ -323,6 +323,9 @@ pub struct Look {
     /// A short silent GIF instead of a video.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gif: bool,
+    /// Ten bits, with the brightness of lights guessed by RTX Video.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hdr: bool,
     pub caption: String,
     pub place: u32,
     /// Edits had a single song before there were several.
@@ -352,6 +355,7 @@ impl Default for Look {
             rtx: true,
             av1: false,
             gif: false,
+            hdr: false,
             caption: String::new(),
             place: 88,
             song: None,

@@ -201,6 +201,107 @@ static std::array<double, 4> kicked(std::array<double, 4> v, int kick, double t)
     return {v[0]+(v[2]-w)/2+shake*std::sin(9.5*turn)*w, v[1]+(v[3]-h)/2+0.8*shake*std::sin(12.5*turn+0.9)*h, w, h};
 }
 
+// Ordinary NV12 frames in, HDR frames out as P010. RTX Video guesses how bright
+// light really was. The same switch as in Chromium's swap_chain_presenter.cc.
+// NVIDIA's app can make the driver write "RTX HDR" into the top right corner.
+// So the picture gets a strip above it, which takes the label and is cut off.
+static int brighten(UINT w, UINT h, bool plain) {
+    const UINT strip = (h/8+15)/16*16, tall = h+strip;
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    setvbuf(stdin, nullptr, _IONBF, 0);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    Gpu gpu;
+    const auto device = gpu.device.as<ID3D11VideoDevice>();
+    const auto context = gpu.context.as<ID3D11VideoContext1>();
+    com_ptr<ID3D11VideoProcessorEnumerator> list;
+    com_ptr<ID3D11VideoProcessor> processor;
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC d{D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {60, 1}, w, tall, {60, 1}, w, tall,
+                                         D3D11_VIDEO_USAGE_OPTIMAL_QUALITY};
+    check_hresult(device->CreateVideoProcessorEnumerator(&d, list.put()));
+    check_hresult(device->CreateVideoProcessor(list.get(), 0, processor.put()));
+    const auto p = processor.get();
+    const GUID nvidia{0xfdd62bb4, 0x620b, 0x4fd7, {0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3}};
+    UINT able = 0;
+    if (FAILED(context->VideoProcessorGetStreamExtension(p, 0, &nvidia, sizeof able, &able)) || able != 1) plain = true;
+    struct { UINT version, method, enable; } info{4, 3, 1};
+    if (!plain && FAILED(context->VideoProcessorSetStreamExtension(p, 0, &nvidia, sizeof info, &info))) plain = true;
+    fprintf(stderr, "hdr=%s\n", plain ? "plain" : "rtx");
+    com_ptr<ID3D11Texture2D> input;
+    // The video processor refuses a texture that only shaders can read.
+    D3D11_TEXTURE2D_DESC t{w, tall, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
+    check_hresult(gpu.device->CreateTexture2D(&t, nullptr, input.put()));
+    Tex shown;
+    t.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    check_hresult(gpu.device->CreateTexture2D(&t, nullptr, shown.t.put()));
+    check_hresult(gpu.device->CreateShaderResourceView(shown.t.get(), nullptr, shown.srv.put()));
+    com_ptr<ID3D11VideoProcessorInputView> from;
+    com_ptr<ID3D11VideoProcessorOutputView> to;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{0, D3D11_VPIV_DIMENSION_TEXTURE2D, {}};
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{D3D11_VPOV_DIMENSION_TEXTURE2D, {}};
+    check_hresult(device->CreateVideoProcessorInputView(input.get(), list.get(), &iv, from.put()));
+    check_hresult(device->CreateVideoProcessorOutputView(shown.t.get(), list.get(), &ov, to.put()));
+    const RECT all{0, 0, LONG(w), LONG(tall)};
+    context->VideoProcessorSetStreamFrameFormat(p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    context->VideoProcessorSetStreamAutoProcessingMode(p, 0, FALSE);
+    context->VideoProcessorSetStreamSourceRect(p, 0, TRUE, &all);
+    context->VideoProcessorSetStreamDestRect(p, 0, TRUE, &all);
+    context->VideoProcessorSetOutputTargetRect(p, TRUE, &all);
+    context->VideoProcessorSetStreamColorSpace1(p, 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+    context->VideoProcessorSetOutputColorSpace1(p, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    Tex y = gpu.texture(w, h, DXGI_FORMAT_R16_UNORM), c = gpu.texture(w/2, h/2, DXGI_FORMAT_R16G16_UNORM);
+    gpu.args.out[0] = float(w); gpu.args.out[1] = float(h);
+    gpu.args.count = plain;
+    gpu.args.first = float(strip);
+    struct Slot { com_ptr<ID3D11Texture2D> y, c; };
+    std::array<Slot, 3> slots;
+    for (auto& s : slots) for (auto [made, src] : {std::pair{&s.y, &y}, std::pair{&s.c, &c}}) {
+        src->t->GetDesc(&t);
+        t.Usage = D3D11_USAGE_STAGING; t.BindFlags = 0; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check_hresult(gpu.device->CreateTexture2D(&t, nullptr, made->put()));
+    }
+    std::vector<BYTE> in(size_t(w)*tall*3/2), out(size_t(w)*h*3);
+    // The strip mirrors the picture, so it does not change how that is judged.
+    const auto fill = [&](size_t at, UINT rows, UINT above) {
+        BYTE* top = in.data()+at;
+        if (fread(top+size_t(above)*w, 1, size_t(rows)*w, stdin) != size_t(rows)*w) return false;
+        for (UINT r = 0; r < above; r++) memcpy(top+size_t(r)*w, top+size_t(2*above-1-r)*w, w);
+        return true;
+    };
+    long long made = 0, sent = 0;
+    const auto collect = [&] {
+        Slot& s = slots[sent++%slots.size()];
+        BYTE* at = out.data();
+        for (auto [tex, rows] : {std::pair{s.y.get(), h}, std::pair{s.c.get(), h/2}}) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            check_hresult(gpu.context->Map(tex, 0, D3D11_MAP_READ, 0, &m));
+            for (UINT r = 0; r < rows; r++, at += size_t(w)*2) memcpy(at, static_cast<BYTE*>(m.pData)+size_t(r)*m.RowPitch, size_t(w)*2);
+            gpu.context->Unmap(tex, 0);
+        }
+        if (fwrite(out.data(), 1, out.size(), stdout) != out.size()) ExitProcess(4);
+    };
+    while (fill(0, h, strip) && fill(size_t(w)*tall, h/2, strip/2)) {
+        gpu.context->UpdateSubresource(input.get(), 0, nullptr, in.data(), w, 0);
+        D3D11_VIDEO_PROCESSOR_STREAM s{};
+        s.Enable = TRUE;
+        s.pInputSurface = from.get();
+        check_hresult(context->VideoProcessorBlt(p, to.get(), UINT(made), 1, &s));
+        gpu.run("TallPack", {shown.srv.get()}, {y.uav.get()}, w, h);
+        gpu.run("TallColor", {shown.srv.get()}, {nullptr, c.uav.get()}, w/2, h/2);
+        if (made-sent == static_cast<long long>(slots.size())) collect();
+        Slot& slot = slots[made++%slots.size()];
+        gpu.context->CopyResource(slot.y.get(), y.t.get());
+        gpu.context->CopyResource(slot.c.get(), c.t.get());
+        gpu.context->Flush();
+    }
+    while (sent < made) collect();
+    fflush(stdout);
+    return made ? 0 : 3;
+}
+
 int main(int argc, char** argv) try {
     std::map<std::string, std::string> given;
     for (int i = 1; i+1 < argc; i += 2) given[argv[i]] = argv[i+1];
@@ -216,6 +317,11 @@ int main(int argc, char** argv) try {
         return v;
     };
     const auto in = list("in"), out = list("out");
+    if (const auto size = list("in"); !given["hdr"].empty() && size.size() == 2) {
+        const UINT w = UINT(size[0]), h = UINT(size[1]);
+        if (w%2 || h%2 || w < 64 || h < 64 || w > 4096 || h > 4096) return 2;
+        return brighten(w, h, given["hdr"] == "plain");
+    }
     if (in.size() != 2 || out.size() != 2) {
         fprintf(stderr, "enhance in W,H out W,H [crop X,Y,W,H] [step N] [shutter N] [cuts A,B] [frames N] [sharpen 0..1] [lut FILE] [scaler rtx|clean]\n");
         return 2;

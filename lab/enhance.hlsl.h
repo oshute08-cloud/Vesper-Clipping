@@ -188,6 +188,42 @@ float dither(uint2 p) { return (frac(52.9829189*frac(dot(float2(p), float2(.0671
     PlaneC[id.xy] = (128+224*float2((c.b-l)/1.8556, (c.r-l)/1.5748)+dither(id.xy+7))/255;
 }
 
+// From an ordinary picture to HDR. The driver's RTX Video gives PQ in BT.2020.
+// `Count` is one without it, and then bright parts are lifted by a fixed curve.
+// The result is HLG for a screen of 1000 nits, as phones record it.
+Texture2D<float4> Shown : register(t0);
+RWTexture2D<float> TallY : register(u0);
+RWTexture2D<float2> TallC : register(u1);
+static const float3 Weight2020 = {.2627, .678, .0593};
+float3 hlg(uint2 at) {
+    // The strip above the picture only holds the driver's label.
+    float3 c = Shown[at+uint2(0, uint(First))].rgb, nits;
+    if (Count == 1) {
+        c = light(c);
+        float most = max(c.r, max(c.g, c.b)), up = smoothstep(.5, 1, most);
+        c *= 203*(1+2.4*up*up);
+        static const float3x3 Wide = {.6274, .3293, .0433, .0691, .9195, .0114, .0164, .0880, .8956};
+        nits = mul(Wide, c);
+    } else {
+        float3 p = pow(c, 1/78.84375);
+        nits = 10000*pow(max(p-.8359375, 0)/(18.8515625-18.6875*p), 1/.1593017578125);
+    }
+    float3 f = saturate(nits/1000);
+    float3 e = f*pow(max(dot(f, Weight2020), 1e-6), -.2/1.2);
+    return e <= 1./12 ? sqrt(3*e) : .17883277*log(max(12*e-.28466892, 1e-6))+.55991073;
+}
+[numthreads(8,8,1)] void TallPack(uint3 id : SV_DispatchThreadID) {
+    TallY[id.xy] = round(64+876*dot(hlg(id.xy), Weight2020))*64/65535;
+}
+[numthreads(8,8,1)] void TallColor(uint3 id : SV_DispatchThreadID) {
+    int2 p = id.xy*2, most = int2(OutSize)-1;
+    float3 c = 0;
+    [unroll] for (int y = 0; y < 2; y++) [unroll] for (int x = -1; x < 2; x++)
+        c += hlg(clamp(p+int2(x, y), 0, most))*(x ? .125 : .25);
+    float l = dot(c, Weight2020);
+    TallC[id.xy] = round(512+896*float2((c.b-l)/1.8814, (c.r-l)/1.4746))*64/65535;
+}
+
 // Resize with a round window. Enlarging keeps edges inside their neighbours,
 // which prevents the usual halos. Shrinking widens the window instead.
 float bessel(float x) {

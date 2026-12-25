@@ -3117,6 +3117,9 @@ impl Studio {
         }
         picked
     }
+    fn tall(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.edit.look.hdr)
+    }
     fn moving_picture(&self) -> bool {
         self.project.as_ref().is_some_and(|p| p.edit.look.gif)
     }
@@ -3212,14 +3215,19 @@ impl Studio {
             self.change(|e| e.look.height = height);
         }
         let rates = [("30 fps", 30), ("60 fps", 60), ("120 fps", 120)];
-        if button(ui, rect(x + w - 66., 334., 66., 34.), "GIF", look.gif) {
-            self.change(|e| e.look.gif = !e.look.gif);
+        // One kind of file at a time.
+        let kinds = [("HDR", look.hdr), ("AV1", look.av1), ("GIF", look.gif)];
+        for (i, (name, on)) in kinds.into_iter().enumerate() {
+            let r = rect(x + w - 180. + i as f32 * 62., 334., 56., 34.);
+            if button(ui, r, name, on) {
+                self.change(|e| {
+                    let l = &mut e.look;
+                    [l.hdr, l.av1, l.gif] = std::array::from_fn(|k| k == i && !on);
+                });
+            }
         }
-        if let Some(rate) = Self::choices(ui, (x, 334., w - 142.), Some(look.rate), &rates) {
+        if let Some(rate) = Self::choices(ui, (x, 334., w - 186.), Some(look.rate), &rates) {
             self.change(|e| e.look.rate = rate);
-        }
-        if button(ui, rect(x + w - 138., 334., 66., 34.), "AV1", look.av1) {
-            self.change(|e| e.look.av1 = !e.look.av1);
         }
         if look.megabytes > 0 {
             if work::budget(look.megabytes, seconds).is_none() {
@@ -4148,6 +4156,9 @@ impl Studio {
                 Page::Edit if sounds => "Drag the dots on a track to fade. Shift fades all.".into(),
                 Page::Share if share && self.moving_picture() => {
                     "Silent, up to 20 seconds and 640 pixels wide.".into()
+                }
+                Page::Share if share && self.tall() => {
+                    "Bright lights by RTX. This preview stays SDR.".into()
                 }
                 Page::Share if share && self.modern() => {
                     "AV1 is sharper in small files. Old devices can't play it.".into()
