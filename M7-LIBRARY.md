@@ -10,6 +10,10 @@ Rocket League and Rainbow Six Siege have their own rules. Other games get moment
 
 The player marks loud moments, evidence from Smart Titles and your own bookmarks. Set a **Bookmark this moment** shortcut in Settings to mark a play while you play. The marks open in Studio with the clip.
 
+## Playback
+
+While a clip plays, the window is drawn once for each frame of the clip, and at least 60 times a second. On this PC that took a 60 fps clip from 240 draws a second to 71, with no frame missed in 20 seconds before or after. At times the graphics driver did not wait for the display. Then it went from about 2,100 draws a second to 70, and both missed 14 of 1,190 frames. If the display is less than three times as fast as the clip, every refresh is drawn as before, because that keeps the frames even.
+
 ## Highlight reel
 
 **Library → Highlight reel** joins the best six seconds of up to eight clips from the current page into one 1080p60 video with short blends. Filter by game, search or show Favourites first to choose the clips. Each part uses a bookmark, else what Smart Titles saw, else the loudest moment. Clips are only read. On this PC a 46-second reel from eight clips took 14 seconds.
