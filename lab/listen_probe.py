@@ -56,14 +56,20 @@ def magnitude(samples, hz):
     return 2*abs(sum(s*complex(math.cos(step*i), math.sin(step*i)) for i, s in enumerate(samples)))/len(samples)
 
 
-def compare(binary, source, folder):
+def compare(binary, source, folder, spans=((100, 500), (500, 700), (900, 1500))):
     """Playback and export must agree in level, fade shape and timing."""
-    spans = [[100, 500], [500, 700], [900, 1500]]
+    spans = [list(s) for s in spans]
+    cuts = []
+    for a, b in spans:
+        if cuts and cuts[-1][1] == a:
+            cuts[-1][1] = b
+        else:
+            cuts.append([a, b])
     fades = [[[120, 0], [0, 0], [0, 240]], [[0, 0]]*3, [[0, 300], [0, 0], [240, 240]]]
     sounds = [dict(name='Game', muted=False, level=70), dict(name='Mic', muted=False, level=100),
               dict(name='Discord', muted=False, level=150)]
     out = export(dict(title='', source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
-                      frames=FRAMES, spans=[[100, 700], [900, 1500]], copy=False, sounds=sounds,
+                      frames=FRAMES, spans=cuts, copy=False, sounds=sounds,
                       parts=[dict(span=s, fades=f) for s, f in zip(spans, fades)]))
     valid = True
     weights = json.loads(job('weights', source, *NAMES)[1][-1])
@@ -201,6 +207,8 @@ if __name__ == '__main__':
         if 'render' in parts:
             make(temp/'loud.mp4', temp, .2/12*4)
             results.append(compare(program, temp/'loud.mp4', temp))
+            # Pieces in another order, two of them next to each other in the recording.
+            results.append(compare(program, temp/'loud.mp4', temp, ((300, 700), (100, 300), (900, 1500))))
             results.append(paced(program, temp/'loud.mp4', temp))
         if 'speakers' in parts:
             make(temp/'quiet.mp4', temp, QUIET)

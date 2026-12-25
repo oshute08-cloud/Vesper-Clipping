@@ -145,6 +145,10 @@ pub struct Player {
     fps: f64,
     /// The frame on screen, from its presentation time.
     shown: i64,
+    /// Seconds that Windows adds to every frame's time, usually none.
+    ahead: f64,
+    /// The frame to show after the one under way.
+    again: Option<i64>,
     state: i32,
     muted: bool,
     rate: usize,
@@ -258,6 +262,8 @@ impl Player {
             duration: 0.,
             fps: 0.,
             shown: 0,
+            ahead: 0.,
+            again: None,
             state: 0,
             muted: false,
             rate: 2,
@@ -280,7 +286,7 @@ impl Player {
     pub fn park(&self) -> Parked {
         let (frame, selected) = self
             .restore
-            .unwrap_or((self.aim.unwrap_or(self.shown), self.selected));
+            .unwrap_or((self.again.or(self.aim).unwrap_or(self.shown), self.selected));
         Parked {
             path: self.path.clone(),
             frame,
@@ -349,7 +355,15 @@ impl Player {
             }
             self.command(4, SPEEDS[self.rate]);
             self.command(3, f64::from(self.muted));
-            self.show_frame(frame);
+            // A first jump to the very end leaves Windows' player with wrong
+            // frame times. Coming from another frame, it gets there correctly.
+            let frames = self.frames();
+            if frame > 1 && frame + 3 >= frames {
+                self.show_frame(frame / 2);
+                self.again = Some(frame.min(frames - 1));
+            } else {
+                self.show_frame(frame);
+            }
         }
         if let Some(screen) = &screen
             && self.source.is_none()
@@ -367,7 +381,14 @@ impl Player {
             if result == 1 {
                 unsafe { vesper_unlock(p) };
             }
-            self.shown = (stamp * self.fps + 0.02).floor() as i64;
+            // Times past the end are shifted. The engine's own position is not,
+            // and equals the frame's time while paused.
+            if stamp - self.ahead > self.duration + 0.5 / self.fps {
+                self.ahead = stamp - self.position;
+            } else if stamp < self.ahead {
+                self.ahead = 0.;
+            }
+            self.shown = ((stamp - self.ahead) * self.fps + 0.02).floor() as i64;
         }
         self.settle(result != 0);
     }
@@ -389,12 +410,12 @@ impl Player {
             }
             self.sent = None;
             if self.aim == Some(target) {
-                self.aim = None;
+                self.aim = self.again.take();
             }
         }
         if let Some(target) = self.aim {
             if target == self.shown && self.state == 3 {
-                self.aim = None;
+                self.aim = self.again.take();
             } else {
                 // Decoding just the next frame is much quicker than a seek.
                 if self.state == 3 && target == self.shown + 1 {
@@ -413,6 +434,7 @@ impl Player {
         ((self.duration * self.fps).round() as i64).max(1)
     }
     pub fn show_frame(&mut self, frame: i64) {
+        self.again = None;
         self.aim = Some(frame.clamp(0, self.frames() - 1));
         self.settle(false);
     }
@@ -431,7 +453,7 @@ impl Player {
         if self.state == 2 && self.aim.is_none() {
             self.position * self.fps
         } else {
-            self.aim.unwrap_or(self.shown) as f64
+            self.again.or(self.aim).unwrap_or(self.shown) as f64
         }
     }
     pub fn pause(&mut self) {
@@ -1180,6 +1202,35 @@ mod tests {
         wait(&mut movie, |m| m.state == 1);
         movie.toggle_play();
         wait(&mut movie, |m| m.state == 2 && m.position < 1.);
+        // Frame numbers stay right after the end, by replaying and by a jump.
+        for target in [150, 90] {
+            movie.toggle_play();
+            wait(&mut movie, |m| m.state == 3);
+            movie.show_frame(target);
+            wait(&mut movie, |m| m.aim.is_none() && m.sent.is_none());
+            println!("asked {target}, shown {}", movie.shown);
+            assert_eq!(movie.shown, target);
+            movie.seek(movie.duration - 0.2);
+            movie.toggle_play();
+            wait(&mut movie, |m| m.state == 1);
+            movie.play_from(30);
+            wait(&mut movie, |m| m.state == 2 && m.position < 1.);
+        }
+        movie.toggle_play();
+        wait(&mut movie, |m| m.state == 3);
+        // Windows counts on from the end when a clip opens on its last frame.
+        let last = movie.frames() - 1;
+        movie.show_frame(last);
+        let parked = movie.park();
+        drop(movie);
+        let mut movie = parked.wake().expect("reopen");
+        wait(&mut movie, |m| m.resting() == Some(m.frames() - 1));
+        for target in [last, 200, last, 77, 78, 60] {
+            movie.show_frame(target);
+            wait(&mut movie, |m| m.aim.is_none() && m.sent.is_none());
+            println!("asked {target}, shown {}", movie.shown);
+            assert_eq!(movie.shown, target);
+        }
         // Minimising closes the decoder. Coming back restores the same view.
         movie.set_rate(3);
         movie.muted = true;

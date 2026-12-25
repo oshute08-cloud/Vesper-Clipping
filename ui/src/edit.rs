@@ -417,10 +417,12 @@ impl Edit {
     }
     /// Saved edits are only used with a clip they fit.
     pub fn fits(&self, frames: i64, names: &[String]) -> bool {
-        let mut end = 0;
-        !self.spans.is_empty()
-            && self.spans.len() <= MOST_PIECES
-            && self.spans.iter().all(|&[a, b]| {
+        // Pieces can be in any order, but none shows the same frames twice.
+        let (mut end, mut spans) = (0, self.spans.clone());
+        spans.sort_unstable();
+        !spans.is_empty()
+            && spans.len() <= MOST_PIECES
+            && spans.iter().all(|&[a, b]| {
                 let ok = end <= a && a < b && b <= frames;
                 end = b;
                 ok
@@ -501,18 +503,48 @@ impl Edit {
     /// Where a source position lies in the edit. Removed ones move to the next
     /// kept frame, or to the last one.
     pub fn place(&self, source: f64) -> f64 {
-        let mut before = 0.;
+        let (mut before, mut next) = (0., None);
         for &[a, b] in &self.spans {
             let (a, b) = (a as f64, b as f64);
-            if source < b {
-                return before + (source - a).max(0.);
+            if a <= source && source < b {
+                return before + source - a;
+            }
+            if source < a && next.is_none_or(|(from, _)| a < from) {
+                next = Some((a, before));
             }
             before += b - a;
         }
-        before - 1.
+        next.map_or(before - 1., |(_, at)| at)
+    }
+    /// The piece that shows a source frame.
+    pub fn holder(&self, source: i64) -> Option<usize> {
+        (self.spans.iter()).position(|&[a, b]| a <= source && source < b)
     }
     pub fn keeps(&self, source: i64) -> bool {
-        self.spans.iter().any(|&[a, b]| a <= source && source < b)
+        self.holder(source).is_some()
+    }
+    /// Take a piece out and put it back in another place, with its fades,
+    /// speed, zoom and entrance.
+    pub fn carry(&mut self, from: usize, to: usize) -> bool {
+        let count = self.spans.len();
+        if from == to || from >= count || to >= count {
+            return false;
+        }
+        let span = self.spans.remove(from);
+        self.spans.insert(to, span);
+        let fades = self.fades.remove(from);
+        self.fades.insert(to, fades);
+        let shot = self.shots.remove(from);
+        self.shots.insert(to, shot);
+        true
+    }
+    /// How far a piece can grow before it meets another one in the recording,
+    /// wherever that one is on the timeline.
+    fn reach(&self, index: usize, frames: i64) -> [i64; 2] {
+        let [a, b] = self.spans[index];
+        let low = self.spans.iter().map(|s| s[1]).filter(|e| *e <= a).max();
+        let high = self.spans.iter().map(|s| s[0]).filter(|s| *s >= b).min();
+        [low.unwrap_or(0), high.unwrap_or(frames)]
     }
     pub fn split(&mut self, at: i64) -> bool {
         let (i, frame) = self.source(at);
@@ -564,12 +596,7 @@ impl Edit {
     }
     /// Move one edge of a piece without crossing its neighbours.
     pub fn trim(&mut self, index: usize, end: bool, source: i64, frames: i64) {
-        let low = if index > 0 {
-            self.spans[index - 1][1]
-        } else {
-            0
-        };
-        let high = self.spans.get(index + 1).map_or(frames, |s| s[0]);
+        let [low, high] = self.reach(index, frames);
         let span = &mut self.spans[index];
         if end {
             span[1] = source.clamp(span[0] + 1, high);
@@ -662,7 +689,7 @@ impl Edit {
         for i in 0..self.spans.len() {
             let rate = f64::from(fps) * self.speed(i);
             let [a, b] = self.spans[i];
-            let most = self.spans.get(i + 1).map_or(frames, |s| s[0]);
+            let most = self.reach(i, frames)[1];
             let end = time + (b - a) as f64 / rate;
             let reach = time + (most - a) as f64 / rate;
             let near = (beats.iter())
@@ -680,14 +707,17 @@ impl Edit {
     /// given when cuts move back to keyframes. The added sound joins the fade
     /// in, so it cannot play at full level before the fade starts.
     pub fn parts(&self, keys: Option<&[i64]>) -> Vec<Part> {
-        let mut end = 0;
+        let mut last = [0; 2];
         let parts: Vec<_> = self
             .spans
             .iter()
             .enumerate()
             .map(|(i, &[a, b])| {
-                let start = keys.map_or(a, |k| keyframe(k, a)).max(end);
-                end = b;
+                let mut start = keys.map_or(a, |k| keyframe(k, a));
+                if (last[0]..last[1]).contains(&start) {
+                    start = last[1];
+                }
+                last = [start, b];
                 let fades = (0..self.sounds.len())
                     .map(|track| {
                         let [rise, fall] = self.fade(i, track);
@@ -719,7 +749,7 @@ fn joined(spans: impl Iterator<Item = [i64; 2]>) -> Vec<[i64; 2]> {
     let mut out: Vec<[i64; 2]> = vec![];
     for [a, b] in spans {
         match out.last_mut() {
-            Some(last) if a <= last[1] => last[1] = b.max(last[1]),
+            Some(last) if (last[0]..=last[1]).contains(&a) => last[1] = b.max(last[1]),
             _ => out.push([a, b]),
         }
     }
@@ -729,6 +759,39 @@ fn joined(spans: impl Iterator<Item = [i64; 2]>) -> Vec<[i64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pieces_can_change_places() {
+        let mut e = Edit::new(1000, &["Game".to_string()]);
+        e.set_spans(vec![[0, 100], [100, 300], [500, 600]]);
+        e.set_fade(2, 0, true, 40);
+        e.shot_mut(2).speed = 50;
+        assert!(e.carry(2, 0) && !e.carry(1, 1) && !e.carry(0, 3));
+        assert_eq!(e.spans, [[500, 600], [0, 100], [100, 300]]);
+        assert_eq!((e.fade(0, 0), e.shot(0).speed), ([0, 40], 50));
+        assert!(e.fits(1000, &["Game".to_string()]));
+        // The same frame is found in both directions.
+        for at in [0, 99, 100, 250, 399] {
+            assert_eq!(e.place(e.source(at).1 as f64), at as f64);
+        }
+        // Removed frames go to the next kept one of the recording.
+        assert_eq!((e.place(400.), e.place(900.)), (0., 399.));
+        assert_eq!(e.cuts(), [[500, 600], [0, 300]]);
+        assert_eq!((e.joins(1), e.joins(2)), (false, true));
+        // Edges stop at what is next in the recording, not on the timeline.
+        e.trim(0, false, 0, 1000);
+        assert_eq!(e.spans[0], [300, 600]);
+        e.trim(0, true, 5000, 1000);
+        assert_eq!(e.spans[0], [300, 1000]);
+        e.trim(2, true, 5000, 1000);
+        assert_eq!(e.spans[2], [100, 300]);
+        // Fast copy goes back to keyframes for each piece alone.
+        e.set_spans(vec![[500, 600], [110, 300], [310, 400]]);
+        let keys: Vec<i64> = (0..10).map(|k| k * 120).collect();
+        assert_eq!(e.copied(&keys), [[480, 600], [0, 400]]);
+        e.set_fade(0, 0, false, 10);
+        let spans: Vec<_> = e.parts(Some(&keys)).iter().map(|p| p.span).collect();
+        assert_eq!(spans, [[480, 600], [0, 300], [300, 400]]);
+    }
     #[test]
     fn a_longer_recording_keeps_the_edit_and_adds_a_piece() {
         let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();

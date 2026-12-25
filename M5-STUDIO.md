@@ -9,10 +9,11 @@ Open a clip in **Library** and select **Edit in Studio**. The timeline shows the
 | Action | Control |
 | --- | --- |
 | Play or pause | Space, or select the picture |
-| Move | Drag the timeline, slowly for single frames. Comma and full stop step one frame, arrow keys five seconds |
+| Move | Drag the ruler or a sound track, slowly for single frames. Comma and full stop step one frame, arrow keys five seconds |
 | Split | S |
 | Remove the piece under the playhead and close the gap | Delete |
 | Drop everything before or after the playhead | I and O, or **Start here** and **End here** |
+| Change the order | Drag a piece in the Clip row. The others slide aside. Ctrl+Left and Ctrl+Right move the piece under the playhead |
 | Trim one piece | Drag either end of it in the Clip row |
 | Fade a track in or out | Drag the dot at either end of a piece in that track's row. Shift fades every track |
 | Undo, redo | Ctrl+Z, Ctrl+Y. A whole drag is one step |
@@ -21,6 +22,8 @@ Open a clip in **Library** and select **Edit in Studio**. The timeline shows the
 Set Game, Mic and Discord from 0 to 200% or mute them. You hear levels, mutes and fades while the clip plays, including during a drag. **Hear** switches between the Mix and each separate track.
 
 A fade belongs to one piece and one track. It is a straight line to or from silence. Splitting a piece leaves each fade at its outer edge, and trimming a piece shorter than its fade shortens the fade until the piece grows again. Edits saved before fades existed still open.
+
+A moved piece keeps its fades, speed, zoom and entrance. It can be trimmed until it meets another piece in the recording. Bookmarks and layers stay with the recorded moment they were put on. A layer over several pieces covers everything between the first and the last of them.
 
 The player can only play one recorded track, so it runs muted while `listen.cpp` mixes the separate tracks in time with the picture. Playback always makes the Mix again, at the levels measured from the recorded one. Until those are measured, shortly after a clip opens, it assumes the usual ones. If the tracks cannot be read, playback returns to the recorded sound and the page says so.
 
@@ -84,6 +87,7 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 
 - Only 1080p H.264 recordings made by Vesper open.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
+- Playback shows about one frame too many at a cut before it jumps. The exported file does not.
 - Fades change sound only. The picture does not fade.
-- Not built yet: gain curves, solo, shifting a track in time, crossfades between pieces and changing the order of pieces. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
+- Not built yet: gain curves, solo, shifting a track in time, crossfades between pieces and using the same moment twice. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.

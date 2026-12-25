@@ -76,6 +76,10 @@ class Blend {
     ComPtr<IMFSourceReader> reader;
     std::vector<Track> tracks;
     int64_t next=-1;
+    // Where the piece being heard ends, and the finished sample after it.
+    int64_t stop=UNSET;
+    double due=0;
+    bool astray=false;
     float level[MOST]{}, limit=1;
 
     bool describe(Track& t) {
@@ -172,6 +176,7 @@ public:
     }
     void mix(const Plan& plan, int64_t from, int count, float* out) {
         std::fill(out,out+size_t(count)*2,0.f);
+        if (from!=next) { stop=UNSET; astray=false; }
         prepare(from,count);
         // Level changes take a few milliseconds, which avoids clicks.
         const float glide=1-std::exp(-1.f/(RATE*.006f)), recover=1-std::exp(-1.f/(RATE*.05f));
@@ -181,11 +186,18 @@ public:
             const int64_t at=from+i;
             while (piece!=plan.pieces.end() && at>=piece->to) ++piece;
             const bool kept=piece!=plan.pieces.end() && at>=piece->from;
+            // The next piece of the recording can be elsewhere in the edit. Then
+            // this position is only an overrun until the player has jumped.
+            if (kept) {
+                if (stop!=UNSET && piece->from>=stop) astray=std::abs(piece->out-due)>RATE*.01;
+                stop=piece->to;
+                due=piece->out+double(piece->to-piece->from)/piece->rate;
+            }
             float left=0, right=0;
             for (size_t k=0;k<tracks.size();++k) {
                 level[k]+=(plan.gain[k]-level[k])*glide;
                 const auto& t=tracks[k];
-                if (!kept || t.at==UNSET || at<t.at || at>=t.end()) continue;
+                if (!kept || astray || t.at==UNSET || at<t.at || at>=t.end()) continue;
                 float gain=level[k];
                 const int64_t in=at-piece->from, left_over=piece->to-at;
                 if (in<piece->rise[k]) gain*=float(in)/piece->rise[k];

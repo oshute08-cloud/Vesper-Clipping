@@ -524,10 +524,9 @@ pub fn main(order: &Order) -> Done {
         (1..=edit::MOST_PIECES).contains(&spans.len()) && frames > 0,
         "Nothing to export",
     )?;
-    let mut end = 0;
+    // They can be in any order.
     for [a, b] in spans {
-        require(end <= *a && a < b && *b <= frames, "Invalid cuts")?;
-        end = *b;
+        require(0 <= *a && a < b && *b <= frames, "Invalid cuts")?;
     }
     let key = stamp(source)?;
     require(key.size == order.bytes, "The clip has changed")?;

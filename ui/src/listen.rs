@@ -69,9 +69,10 @@ fn song(edit: &Edit, fps: u32) -> Option<Song> {
 fn sample(frame: i64, fps: u32) -> i64 {
     (frame as f64 * 48000. / f64::from(fps)).round() as i64
 }
+/// In the order of the recording. `out` tells their place in the edit.
 fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
     let pace = edit.pace(fps);
-    (0..edit.spans.len())
+    let mut all: Vec<_> = (0..edit.spans.len())
         .map(|i| {
             let [a, b] = edit.spans[i];
             let (from, to) = (sample(a, fps), sample(b, fps));
@@ -90,7 +91,9 @@ fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
             }
             piece
         })
-        .collect()
+        .collect();
+    all.sort_by_key(|p| p.from);
+    all
 }
 
 struct Handle(NonNull<c_void>);
@@ -205,7 +208,9 @@ mod tests {
         let tape = order["tape"].as_str().map(std::path::PathBuf::from);
         listener.sing(&edit, 120, tape.as_deref());
         let mut out = vec![];
-        for piece in pieces(&edit, 120) {
+        let mut all = pieces(&edit, 120);
+        all.sort_by(|a, b| a.out.total_cmp(&b.out));
+        for piece in all {
             let count = ((piece.to - piece.from) as f64 / piece.rate).round() as usize;
             let mut block = vec![0_f32; count * 2];
             let handle = listener.handle.0.as_ptr();

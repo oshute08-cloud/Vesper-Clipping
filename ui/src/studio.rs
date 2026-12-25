@@ -168,6 +168,18 @@ struct Grip {
     x: f32,
     from: i64,
 }
+/// A piece on its way to another place on the timeline.
+struct Carry {
+    piece: usize,
+    /// Where it would go now.
+    to: usize,
+    /// The first pointer place, and how far the piece is from its own.
+    x: f32,
+    by: f32,
+    lifted: bool,
+    /// It was playing before the press.
+    resume: bool,
+}
 /// A fade handle being dragged: piece, track, end, first pointer place and
 /// fade length.
 struct Pull {
@@ -208,6 +220,8 @@ pub struct Trial {
     /// Most removed frames played after a cut, and the frame it stopped on.
     over: i64,
     end: i64,
+    /// The pieces in the order they played.
+    path: Vec<usize>,
     report: String,
 }
 #[derive(Default)]
@@ -230,6 +244,11 @@ pub struct Studio {
     view: (f64, f64),
     scrub: Option<Scrub>,
     grip: Option<Grip>,
+    carry: Option<Carry>,
+    /// Pieces that still slide to their place: first frame and offset.
+    slides: Vec<(i64, f32)>,
+    /// The piece being played.
+    on: Option<usize>,
     pull: Option<Pull>,
     /// Plays the edit's own levels and fades. The player itself stays silent.
     sound: Option<listen::Listener>,
@@ -817,6 +836,7 @@ impl Studio {
         self.grip = None;
         self.pull = None;
         self.shift = None;
+        self.carry = None;
         if let (Some(old), Some(p)) = (self.before.take(), &mut self.project)
             && old != p.edit
         {
@@ -860,8 +880,10 @@ impl Studio {
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
             movie.show_frame(p.edit.source(at).1);
         }
+        self.on = None;
     }
     fn toggle(&mut self) {
+        self.on = None;
         let at = self.position() as i64;
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
             if movie.playing() {
@@ -896,14 +918,57 @@ impl Studio {
             && movie.rolling()
         {
             let head = movie.head() as i64;
-            if !p.edit.keeps(head) {
-                if let Some(next) = p.edit.spans.iter().find(|s| s[0] > head) {
-                    movie.show_frame(next[0]);
-                } else {
-                    movie.pause();
-                    movie.show_frame(p.edit.source(p.edit.len() - 1).1);
+            let spans = &p.edit.spans;
+            let here = p.edit.holder(head);
+            // Playing on from the end of a piece leads to the next one on the
+            // timeline, whatever the recording shows there.
+            let second = i64::from(p.clip.fps);
+            let over = (self.on).filter(|&i| here != Some(i)).filter(|&i| {
+                spans
+                    .get(i)
+                    .is_some_and(|s| (s[1]..s[1] + second).contains(&head))
+            });
+            let next = match (over, here) {
+                (Some(i), _) => Some(i + 1),
+                (None, Some(i)) => {
+                    self.on = Some(i);
+                    return;
                 }
+                (None, None) => (0..spans.len())
+                    .filter(|&i| spans[i][0] > head)
+                    .min_by_key(|&i| spans[i][0]),
+            };
+            if let Some(next) = next.filter(|&i| i < spans.len()) {
+                if here != Some(next) {
+                    movie.show_frame(spans[next][0]);
+                }
+                self.on = Some(next);
+            } else {
+                movie.pause();
+                movie.show_frame(p.edit.source(p.edit.len() - 1).1);
+                self.on = None;
             }
+        }
+    }
+    /// Give the piece under the playhead another place.
+    fn carry_by(&mut self, by: isize) {
+        let from = self.piece();
+        let Some(to) = from.checked_add_signed(by) else {
+            return;
+        };
+        self.rearrange(from, to);
+    }
+    /// The picture stays, so the playhead moves along with its piece.
+    fn rearrange(&mut self, from: usize, to: usize) {
+        self.finish();
+        let head = self.movie.as_ref().map(|m| m.head());
+        self.touch(|e| {
+            e.carry(from, to);
+        });
+        self.finish();
+        if let (Some(p), Some(head)) = (&self.project, head) {
+            let at = p.edit.place(head) as i64;
+            self.go(at);
         }
     }
     /// Runs before drawing, whichever page is open.
@@ -1039,6 +1104,13 @@ impl Studio {
             0 => {
                 self.change(|e| {
                     e.set_spans(vec![[130, 250], [610, 760]]);
+                    if std::env::var_os("VESPER_REVIEW_ORDER").is_some() {
+                        // The piece after the first in the recording comes last,
+                        // so an overrun would show it too early.
+                        e.set_spans(vec![[610, 760], [130, 190], [190, 250], [760, 800]]);
+                        e.carry(3, 1);
+                        e.carry(3, 2);
+                    }
                     if !e.sounds.is_empty() {
                         e.set_fade(0, 0, false, 40);
                         e.set_fade(1, 0, true, 60);
@@ -1059,8 +1131,18 @@ impl Studio {
             2 => {
                 let movie = self.movie.as_ref()?;
                 let head = movie.head() as i64;
-                if movie.rolling() && (250..610).contains(&head) {
-                    trial.over = trial.over.max(head - 249);
+                if movie.rolling() {
+                    // Frames shown past the end of the piece being played.
+                    let edit = &self.project.as_ref()?.edit;
+                    if let Some(i) = self.on {
+                        let joined = i + 1 < edit.spans.len() && edit.joins(i + 1);
+                        if !joined {
+                            trial.over = trial.over.max(head + 1 - edit.spans[i][1]);
+                        }
+                        if trial.path.last() != Some(&i) {
+                            trial.path.push(i);
+                        }
+                    }
                 }
                 if movie.resting().is_some() && since > Duration::from_millis(1500) {
                     trial.end = head;
@@ -1070,9 +1152,10 @@ impl Studio {
             }
             3 if !self.queue.busy() => {
                 trial.report = format!(
-                    "over={}\nend={}\nexport={}\n",
+                    "over={}\nend={}\npath={:?}\nexport={}\n",
                     trial.over,
                     trial.end,
+                    trial.path,
                     self.queue.status()
                 );
                 // Writes beside the review clip, so only when asked for.
@@ -1448,6 +1531,11 @@ impl Studio {
             }
         }
         let at = self.position() as i64;
+        for (key, by) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            if press(Modifiers::CTRL, key) {
+                self.carry_by(by);
+            }
+        }
         if press(plain, Key::S) {
             self.split(at);
         }
@@ -1799,12 +1887,56 @@ impl Studio {
             ));
             at += b - a;
         }
+        // A carried piece follows the pointer and the others make room for it.
+        let places = pieces.clone();
+        let mut goals = vec![0.; pieces.len()];
+        let carried = self.carry.as_ref().filter(|c| c.lifted);
+        if let Some(c) = carried {
+            let mut order: Vec<_> = (0..pieces.len()).filter(|i| *i != c.piece).collect();
+            order.insert(c.to, c.piece);
+            let mut at = 0;
+            for i in order {
+                let [a, b] = p.edit.spans[i];
+                goals[i] = x_of(at as f64) + 1. - places[i].left();
+                at += b - a;
+            }
+            goals[c.piece] = c.by;
+        }
+        let held = carried.map(|c| c.piece);
+        if held.is_some() || !self.slides.is_empty() {
+            let ease = 1. - (-18. * ui.input(|i| i.stable_dt).min(0.05)).exp();
+            let mut slides = vec![];
+            for (i, r) in pieces.iter_mut().enumerate() {
+                let key = p.edit.spans[i][0];
+                let was = (self.slides.iter())
+                    .find(|(k, _)| *k == key)
+                    .map_or(0., |s| s.1);
+                let now = if held == Some(i) {
+                    goals[i]
+                } else {
+                    was + (goals[i] - was) * ease
+                };
+                if now.abs() > 0.4 || held.is_some() {
+                    slides.push((key, now));
+                    *r = r.translate(vec2(now, 0.));
+                }
+            }
+            self.slides = slides;
+            ui.ctx().request_repaint();
+        }
         let wave = |i: usize| self.waves.get(i).map_or(&[][..], |w| w.as_slice());
-        for (i, r) in pieces.iter().enumerate() {
+        // The carried one is drawn last, above the others.
+        let mut order: Vec<_> = (0..pieces.len()).collect();
+        order.sort_by_key(|i| held == Some(*i));
+        for (i, r) in order.into_iter().map(|i| (i, &pieces[i])) {
             if r.right() < area.left() || r.left() > area.right() {
                 continue;
             }
-            let lit = i == current;
+            let lit = i == current || held == Some(i);
+            if held == Some(i) {
+                let whole = r.with_max_y(bottom.max(r.bottom()));
+                painter.rect_filled(whole.expand(1.), 9, Color32::from_gray(24));
+            }
             painter.rect(
                 *r,
                 9,
@@ -1992,6 +2124,9 @@ impl Studio {
         let scrubber = ui
             .interact(body, ui.id().with("lanes"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
+        let lefts: Vec<_> = (p.edit.spans.iter().zip(&places))
+            .map(|(s, r)| (s[0], r.left()))
+            .collect();
         let mut wanted = None;
         for (i, (frame, own, hint)) in signs.iter().enumerate() {
             let place = p.edit.place(*frame as f64);
@@ -2030,8 +2165,26 @@ impl Studio {
                 wanted = Some(place as i64);
             }
         }
+        let mut lifted = None;
+        for (i, r) in places.iter().enumerate().filter(|_| places.len() > 1) {
+            let zone = r.intersect(film);
+            if !zone.is_positive() {
+                continue;
+            }
+            let icon = if held.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            };
+            let hit = ui
+                .interact(zone, ui.id().with(("piece", i)), Sense::click_and_drag())
+                .on_hover_cursor(icon);
+            if hit.is_pointer_button_down_on() && !blocked {
+                lifted = Some(i);
+            }
+        }
         let mut grabbed = None;
-        for (i, r) in pieces.iter().enumerate() {
+        for (i, r) in places.iter().enumerate() {
             for end in [false, true] {
                 let x = if end { r.right() } else { r.left() };
                 if !area.x_range().expand(2.).contains(x) {
@@ -2198,6 +2351,43 @@ impl Studio {
                 }
             }
             ui.ctx().request_repaint();
+        } else if let (Some(piece), Some(x)) = (lifted, pointer) {
+            let first = self.carry.is_none();
+            let carry = self.carry.get_or_insert(Carry {
+                piece,
+                to: piece,
+                x,
+                by: 0.,
+                lifted: false,
+                resume: playing,
+            });
+            carry.by = x - carry.x;
+            carry.lifted |= carry.by.abs() > 6.;
+            // It goes behind every piece whose middle its own middle has passed.
+            let own = places[piece].center().x + carry.by;
+            carry.to = (places.iter().enumerate())
+                .filter(|(i, r)| {
+                    let reach = if *i < piece { r.right() } else { r.left() };
+                    let edge = if *i < piece {
+                        own - places[piece].width() * 0.5
+                    } else {
+                        own + places[piece].width() * 0.5
+                    };
+                    *i != piece
+                        && if *i < piece {
+                            edge > reach - r.width() * 0.5
+                        } else {
+                            edge > reach + r.width() * 0.5
+                        }
+                })
+                .count();
+            // A press alone still moves the playhead.
+            if first {
+                let at = start + f64::from(x - area.left()) * per;
+                self.pause();
+                self.go(at as i64);
+            }
+            ui.ctx().request_repaint();
         } else if let (Some((piece, track, end, from)), Some(x)) = (pulled, pointer) {
             let pull = self.pull.get_or_insert(Pull {
                 piece,
@@ -2267,6 +2457,29 @@ impl Studio {
                             song.at = at as f32;
                         }
                     });
+                }
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(carry) = self.carry.take() {
+            if !carry.lifted && carry.resume {
+                self.toggle();
+            } else if carry.lifted && carry.to != carry.piece {
+                self.rearrange(carry.piece, carry.to);
+                // Slide on from where each piece is now to its new place.
+                for (key, by) in &mut self.slides {
+                    let p = self.project.as_ref().unwrap();
+                    let mut at = 0;
+                    for &[a, b] in &p.edit.spans {
+                        if a == *key {
+                            *by -= x_of(at as f64) + 1.;
+                        }
+                        at += b - a;
+                    }
+                }
+                for (key, by) in &mut self.slides {
+                    if let Some((_, left)) = lefts.iter().find(|(k, _)| k == key) {
+                        *by += left;
+                    }
                 }
             }
             ui.ctx().request_repaint();
