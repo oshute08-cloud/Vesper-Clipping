@@ -11,7 +11,7 @@ unsafe extern "C" {
     fn vesper_listen_stop(p: *mut c_void);
     fn vesper_listen_plan(p: *mut c_void, gains: *const f32, pieces: *const Piece, count: i32);
     fn vesper_listen_songs(p: *mut c_void, tapes: *const *const u16, songs: *const Song, n: i32);
-    fn vesper_listen_follow(p: *mut c_void, position: f64, rolling: i32);
+    fn vesper_listen_follow(p: *mut c_void, position: f64, rolling: i32, still: f64);
     fn vesper_listen_state(p: *mut c_void, error: *mut f64) -> i32;
     #[cfg(test)]
     fn vesper_listen_render(p: *mut c_void, from: i64, out: *mut f32, count: i32) -> i32;
@@ -88,7 +88,7 @@ fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
                 to,
                 rise: [0; MOST],
                 fall: [0; MOST],
-                out: pace.start(i) * 48000.,
+                out: (pace.start(i) + edit.still(i)) * 48000.,
                 rate: edit.speed(i),
                 from_loud: [1.; MOST],
                 loud: [1.; MOST],
@@ -172,8 +172,11 @@ impl Listener {
         }
     }
     /// Report where the picture is, in source seconds.
-    pub fn follow(&self, position: f64, rolling: bool) {
-        unsafe { vesper_listen_follow(self.handle.0.as_ptr(), position, i32::from(rolling)) }
+    /// `still` is how long the picture will go on standing still, if it does.
+    /// Songs play on then.
+    pub fn follow(&self, position: f64, rolling: bool, still: f64) {
+        let p = self.handle.0.as_ptr();
+        unsafe { vesper_listen_follow(p, position, i32::from(rolling), still) }
     }
     fn state(&self) -> (i32, f64) {
         let mut error = 0.;

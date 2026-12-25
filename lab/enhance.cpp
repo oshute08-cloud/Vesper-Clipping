@@ -230,19 +230,20 @@ int main(int argc, char** argv) try {
     const long long frames = static_cast<long long>(number("frames", 1e12));
     const auto cuts = list("cuts");
     // Pieces with their own pace and view: frames, step, view, and whether the
-    // view glides over from the piece before. Then its kick, as in edit.rs.
-    struct Piece { double from, to, first, step; std::array<double, 4> view; bool glide; int kick; };
+    // view glides over from the piece before. Then its kick, as in edit.rs,
+    // and the output frames for which its first one stands still.
+    struct Piece { double from, to, first, step; std::array<double, 4> view; bool glide; int kick; double still; };
     std::vector<Piece> pieces;
     const double glide = number("glide", 1);
     bool views = false;
     if (const auto v = list("pieces"); !v.empty()) {
-        if (v.size()%8) return 2;
+        if (v.size()%9) return 2;
         double from = 0, first = 0;
-        for (size_t i = 0; i < v.size(); i += 8) {
-            Piece p{from, from+v[i], first, v[i+1], {v[i+2], v[i+3], v[i+4], v[i+5]}, v[i+6] != 0 && i > 0, int(v[i+7])};
+        for (size_t i = 0; i < v.size(); i += 9) {
+            Piece p{from, from+v[i], first, v[i+1], {v[i+2], v[i+3], v[i+4], v[i+5]}, v[i+6] != 0 && i > 0, int(v[i+7]), v[i+8]};
             if (!(v[i] >= 1) || !(p.step > 0.001 && p.step < 1000) || !(p.view[2] >= 16) || !(p.view[3] >= 16)) return 2;
             views = views || p.kick || (i > 0 && p.view != pieces.back().view);
-            from = p.to; first += v[i]/p.step;
+            from = p.to; first += p.still+v[i]/p.step;
             pieces.push_back(p);
         }
         for (int i = 0; i < 4; i++) crop[i] = pieces[0].view[i];
@@ -457,9 +458,9 @@ int main(int argc, char** argv) try {
             while (piece+1 < pieces.size() && double(made) >= pieces[piece+1].first-1e-6) piece++;
             const Piece& p = pieces[piece];
             const double since = std::max(0., made-p.first);
-            at = std::min(p.from+since*p.step, p.to-1);
+            at = std::min(p.from+std::max(0., since-p.still)*p.step, p.to-1);
             // `shutter` is a part of each output frame here.
-            blur = shutter*p.step;
+            blur = since < p.still ? 0 : shutter*p.step;
             if (views) {
                 double t = p.glide ? std::clamp(since/glide, 0., 1.) : 1;
                 t = t*t*(3-2*t);

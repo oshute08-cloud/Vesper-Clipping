@@ -62,6 +62,12 @@ pub struct Shot {
     pub punch: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shake: bool,
+    /// Tenths of a second for which its first frame stands still.
+    #[serde(skip_serializing_if = "zero")]
+    pub hold: u16,
+}
+fn zero(v: &u16) -> bool {
+    *v == 0
 }
 /// The most separate sound tracks a recording has.
 pub const TRACKS: usize = 4;
@@ -81,6 +87,7 @@ impl Default for Shot {
             loud: [100; TRACKS],
             punch: false,
             shake: false,
+            hold: 0,
         }
     }
 }
@@ -92,11 +99,19 @@ impl Shot {
     pub fn volume(&self, track: usize) -> f32 {
         f32::from(self.loud.get(track).copied().unwrap_or(100)) / 100.
     }
+    /// Seconds for which the first frame stands still.
+    pub fn still(&self) -> f64 {
+        f64::from(self.hold) / 10.
+    }
     pub fn kicks(&self) -> bool {
         self.punch || self.shake
     }
     pub fn plain(&self) -> bool {
-        self.speed == 100 && self.zoom == 100 && self.enter == Enter::Cut && !self.kicks()
+        self.speed == 100
+            && self.zoom == 100
+            && self.enter == Enter::Cut
+            && !self.kicks()
+            && self.hold == 0
     }
     pub fn fits(&self) -> bool {
         (10..=400).contains(&self.speed)
@@ -104,6 +119,7 @@ impl Shot {
             && (0.0..=100.).contains(&self.x)
             && (0.0..=100.).contains(&self.y)
             && self.loud.iter().all(|v| *v <= 200)
+            && self.hold <= 100
     }
 }
 /// A changed zoom glides for this many seconds where nothing was cut out.
@@ -153,45 +169,67 @@ fn window(zoom: f32, x: f32, y: f32, ratio: f32, whole: f32) -> [f32; 4] {
 }
 /// Which finished second each edit frame falls on.
 pub struct Pace {
-    /// First and last edit frame, first second, and frames a second.
-    pieces: Vec<[f64; 4]>,
+    pieces: Vec<Beat>,
+    /// Seconds that are still to pass on a frame that stands still.
+    late: f64,
+}
+struct Beat {
+    /// First and last edit frame.
+    from: f64,
+    to: f64,
+    /// When it begins, and for how long its first frame stands still.
+    start: f64,
+    still: f64,
+    /// Frames a second.
+    rate: f64,
 }
 impl Pace {
-    /// From the length and speed of each piece.
-    pub fn new(pieces: impl Iterator<Item = (i64, u32)>, all: u32, fps: f64) -> Self {
+    /// From the length, speed and still time of each piece.
+    pub fn new(pieces: impl Iterator<Item = (i64, u32, f64)>, all: u32, fps: f64) -> Self {
         let (mut at, mut time) = (0., 0.);
-        let pieces = pieces.map(|(length, speed)| {
+        let pieces = pieces.map(|(length, speed, still)| {
             let rate = fps * f64::from(speed) / 100. * f64::from(all) / 100.;
             let (from, start) = (at, time);
             at += length as f64;
-            time += length as f64 / rate;
-            [from, at, start, rate]
+            time += still + length as f64 / rate;
+            Beat {
+                from,
+                to: at,
+                start,
+                still,
+                rate,
+            }
         });
         Self {
             pieces: pieces.collect(),
+            late: 0.,
         }
     }
+    /// For playback, which waits this long on the frame it shows.
+    pub fn waiting(self, late: f64) -> Self {
+        Self { late, ..self }
+    }
     pub fn seconds(&self, frame: f64) -> f64 {
-        let piece = self.pieces.iter().find(|p| frame < p[1]);
-        let Some([from, _, start, rate]) = piece.or(self.pieces.last()) else {
+        let piece = self.pieces.iter().find(|p| frame < p.to);
+        let Some(p) = piece.or(self.pieces.last()) else {
             return 0.;
         };
-        start + (frame - from) / rate
+        p.start + p.still + (frame - p.from) / p.rate - self.late
     }
     pub fn frame(&self, seconds: f64) -> f64 {
-        let piece = self.pieces.iter().rev().find(|p| seconds >= p[2]);
-        let Some([from, _, start, rate]) = piece.or(self.pieces.first()) else {
+        let piece = self.pieces.iter().rev().find(|p| seconds >= p.start);
+        let Some(p) = piece.or(self.pieces.first()) else {
             return 0.;
         };
-        from + (seconds - start) * rate
+        p.from + (seconds - p.start - p.still).max(0.) * p.rate
     }
     pub fn length(&self) -> f64 {
         self.pieces
             .last()
-            .map_or(0., |p| p[2] + (p[1] - p[0]) / p[3])
+            .map_or(0., |p| p.start + p.still + (p.to - p.from) / p.rate)
     }
     pub fn start(&self, piece: usize) -> f64 {
-        self.pieces[piece][2]
+        self.pieces[piece].start
     }
 }
 /// The first and last edit frame that show a range of source frames.
@@ -668,6 +706,9 @@ impl Edit {
         self.fades.insert(i + 1, right);
         let shot = Shot {
             enter: Enter::Cut,
+            punch: false,
+            shake: false,
+            hold: 0,
             ..self.shots[i]
         };
         self.shots.insert(i + 1, shot);
@@ -728,10 +769,24 @@ impl Edit {
         let speeds = self.spans.iter().zip(&self.shots);
         let (all, share) = (self.look.speed, self.share);
         Pace::new(
-            speeds.map(|([a, b], s)| (b - a, if share { s.speed } else { 100 })),
+            speeds.map(|([a, b], s)| {
+                let (speed, still) = if share {
+                    (s.speed, s.still())
+                } else {
+                    (100, 0.)
+                };
+                (b - a, speed, still)
+            }),
             if share { all } else { 100 },
             f64::from(fps),
         )
+    }
+    /// Seconds for which a piece stands still before it plays.
+    pub fn still(&self, piece: usize) -> f64 {
+        self.shots
+            .get(piece)
+            .filter(|_| self.share)
+            .map_or(0., Shot::still)
     }
     /// How fast a piece plays in the result.
     pub fn speed(&self, piece: usize) -> f64 {
@@ -786,7 +841,9 @@ impl Edit {
     /// How much of the piece before still lies over a blended one.
     pub fn blend(&self, at: f64, pace: &Pace) -> f32 {
         let i = self.source(at as i64).0;
-        if i == 0 || self.shots[i].enter != Enter::Blend || self.joins(i) {
+        // Moving and standing still at once would not match the export.
+        let still = self.shots[i].hold > 0;
+        if i == 0 || still || self.shots[i].enter != Enter::Blend || self.joins(i) {
             return 0.;
         }
         let since = pace.seconds(at) - pace.start(i);
@@ -949,6 +1006,23 @@ mod tests {
         assert_eq!((look.songs[0].end(9.), look.songs[0].end(4.)), (5., 4.));
         look.songs = vec![look.songs[0].clone(); MOST_SONGS + 1];
         assert!(!look.fits());
+    }
+    #[test]
+    fn a_still_frame_takes_time_but_no_frames() {
+        let mut e = edit(&[[0, 100], [100, 300]]);
+        e.share = true;
+        e.shot_mut(1).hold = 15;
+        e.shot_mut(1).speed = 200;
+        let pace = e.pace(100);
+        assert_eq!((e.len(), pace.length()), (300, 1. + 1.5 + 1.));
+        assert_eq!((pace.start(1), pace.seconds(100.)), (1., 2.5));
+        assert_eq!((pace.frame(1.7), pace.frame(3.)), (100., 200.));
+        // While playback waits, time still goes on.
+        assert_eq!(e.pace(100).waiting(0.5).seconds(100.), 2.);
+        // Neither half of a split piece repeats what the first one began with.
+        assert!(e.split(200) && e.shots[2].hold == 0 && e.shots[2].speed == 200);
+        e.share = false;
+        assert_eq!(e.pace(100).length(), 3.);
     }
     #[test]
     fn a_kick_stays_inside_the_view_and_ends() {

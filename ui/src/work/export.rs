@@ -182,9 +182,15 @@ impl Job<'_> {
                         (pace.length() * RATE as f64).round() as i64
                     };
                     let length = (end - time(k)).max(1);
-                    let speed = (b - a) as f64 * RATE as f64 / fps as f64 / length as f64;
+                    // Silent while the picture stands still.
+                    let still = (part.shot.still() * RATE as f64).round() as i64;
+                    let playing = (length - still).max(1) as f64;
+                    let speed = (b - a) as f64 * RATE as f64 / fps as f64 / playing;
                     if (speed - 1.).abs() > 1e-4 {
                         shape += &format!(",{}", look::tempo(speed));
+                    }
+                    if still > 0 {
+                        shape += &format!(",adelay={still}S:all=1");
                     }
                     shape += &format!(",apad=whole_len={length},atrim=end_sample={length}");
                 }
@@ -320,7 +326,8 @@ fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, frames: i64) -> 
     for (i, pair) in spans.windows(2).enumerate() {
         let [_, end] = pair[0];
         let part = parts.iter().find(|p| p.span[0] == pair[1][0]);
-        let Some(part) = part.filter(|p| p.shot.enter == edit::Enter::Blend) else {
+        let Some(part) = part.filter(|p| p.shot.enter == edit::Enter::Blend && p.shot.hold == 0)
+        else {
             continue;
         };
         // Its finished length does not depend on the speed of the piece.
@@ -404,9 +411,9 @@ fn finished(
     let lengths = job
         .parts
         .iter()
-        .map(|p| (p.span[1] - p.span[0], p.shot.speed));
+        .map(|p| (p.span[1] - p.span[0], p.shot.speed, p.shot.still()));
     let pace = Pace::new(lengths, look.speed, fps as f64);
-    let own = job.parts.iter().any(|p| p.shot.speed != 100);
+    let own = (job.parts.iter()).any(|p| p.shot.speed != 100 || p.shot.hold > 0);
     let job = &Job {
         pace: own.then_some(&pace),
         ..*job

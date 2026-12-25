@@ -312,6 +312,8 @@ pub struct Studio {
     on: Option<usize>,
     /// The piece that playback jumped to with a picture kept for its blend.
     blending: Option<usize>,
+    /// The piece whose first frame stands still, and until when.
+    frozen: Option<(usize, Instant)>,
     pull: Option<Pull>,
     /// Plays the edit's own levels and fades. The player itself stays silent.
     sound: Option<listen::Listener>,
@@ -466,6 +468,9 @@ fn told(edit: &Edit, piece: usize, mut length: String) -> String {
         }
         if shot.zoom != 100 {
             length += &format!("  ·  {:.1}×", shot.zoom as f32 / 100.);
+        }
+        if shot.hold > 0 {
+            length = format!("Held {:.1} s  ·  {length}", shot.still());
         }
     }
     length
@@ -858,7 +863,12 @@ impl Studio {
                     .filter_map(|s| Some((s, &*tuned(&self.tunes, &s.file)?.tape)))
                     .collect();
                 sound.sing(&p.edit, p.clip.fps, &tapes);
-                sound.follow(movie.clock(), movie.rolling());
+                let still = (self.frozen).map_or(0., |(_, until)| {
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64()
+                });
+                sound.follow(movie.clock(), movie.rolling(), still);
             }
             _ => {
                 self.sound = None;
@@ -1001,11 +1011,48 @@ impl Studio {
         }
         self.on = None;
         self.blending = None;
+        self.frozen = None;
+    }
+    /// Playing, or waiting on a frame that stands still.
+    fn playing(&self) -> bool {
+        self.frozen.is_some() || self.movie.as_ref().is_some_and(|m| m.playing())
+    }
+    /// Seconds that playback still waits on the frame it shows.
+    fn waiting(&self) -> f64 {
+        self.frozen.map_or(0., |(_, until)| {
+            until
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+        })
+    }
+    /// Stand still on the first frame of a piece, as the edit says.
+    fn freeze(&mut self, piece: usize) {
+        if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
+            movie.pause();
+            movie.show_frame(p.edit.spans[piece][0]);
+            let still = Duration::from_secs_f64(p.edit.still(piece));
+            self.frozen = Some((piece, Instant::now() + still));
+            self.blending = None;
+            self.on = Some(piece);
+        }
     }
     fn toggle(&mut self) {
         self.on = None;
         self.blending = None;
+        if self.frozen.take().is_some() {
+            return;
+        }
         let at = self.position() as i64;
+        if let (Some(p), Some(movie)) = (&self.project, &self.movie)
+            && !movie.playing()
+        {
+            let at = if at >= p.edit.len() - 1 { 0 } else { at };
+            let (piece, frame) = p.edit.source(at);
+            if frame == p.edit.spans[piece][0] && p.edit.still(piece) > 0. {
+                self.freeze(piece);
+                return;
+            }
+        }
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
             if movie.playing() {
                 movie.pause();
@@ -1024,8 +1071,8 @@ impl Studio {
     /// Move the playhead by edit frames, across cuts.
     fn nudge(&mut self, by: i64, pause: bool) {
         let at = self.position() as i64;
-        if pause && let Some(movie) = &mut self.movie {
-            movie.pause();
+        if pause {
+            self.pause();
         }
         self.go(at + by);
     }
@@ -1034,6 +1081,29 @@ impl Studio {
         let piece = self.piece();
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie) {
             movie.pace(p.edit.speed(piece));
+        }
+        if let Some((piece, until)) = self.frozen {
+            let first = (self.project.as_ref()).and_then(|p| p.edit.spans.get(piece));
+            let first = first.map(|s| s[0]);
+            if Instant::now() >= until || first.is_none() {
+                self.frozen = None;
+                if let (Some(first), Some(movie)) = (first, &mut self.movie) {
+                    movie.play_from(first);
+                }
+            }
+            return;
+        }
+        // A piece that goes on from the last one can stand still too. Stop on
+        // the frame before it, which looks the same.
+        if let (Some(p), Some(movie), Some(on)) = (&self.project, &self.movie, self.on)
+            && movie.rolling()
+            && on + 1 < p.edit.spans.len()
+            && p.edit.joins(on + 1)
+            && p.edit.still(on + 1) > 0.
+            && movie.head() >= p.edit.spans[on][1] as f64 - 1.5
+        {
+            self.freeze(on + 1);
+            return;
         }
         if let (Some(p), Some(movie)) = (&self.project, &mut self.movie)
             && movie.rolling()
@@ -1060,6 +1130,10 @@ impl Studio {
                     .min_by_key(|&i| spans[i][0]),
             };
             if let Some(next) = next.filter(|&i| i < spans.len()) {
+                if here != Some(next) && p.edit.still(next) > 0. {
+                    self.freeze(next);
+                    return;
+                }
                 if here != Some(next) {
                     let first = spans[next][0];
                     let ready = |m: &player::Player| m.resting() == Some(first);
@@ -1306,6 +1380,13 @@ impl Studio {
                         e.look = Default::default();
                         e.shot_mut(1).enter = Enter::Blend;
                     }
+                    if std::env::var_os("VESPER_REVIEW_HOLD").is_some() {
+                        e.share = true;
+                        e.look = Default::default();
+                        for i in 1..e.spans.len() {
+                            e.shot_mut(i).hold = 10;
+                        }
+                    }
                 });
                 self.go(60);
                 self.quiet = true;
@@ -1337,7 +1418,8 @@ impl Studio {
                         trial.moved = Some(Instant::now());
                     }
                 }
-                if movie.resting().is_some() && since > Duration::from_millis(1500) {
+                let over = self.frozen.is_none() && movie.resting().is_some();
+                if over && since > Duration::from_millis(1500) {
                     trial.end = head;
                     self.export(folder);
                     next(3);
@@ -1385,6 +1467,7 @@ impl Studio {
         None
     }
     pub fn pause(&mut self) {
+        self.frozen = None;
         if let Some(movie) = &mut self.movie {
             movie.pause();
         }
@@ -1429,6 +1512,10 @@ impl Studio {
         if blocked {
             self.pause();
         }
+        let late = self.waiting();
+        if self.frozen.is_some() {
+            ui.ctx().request_repaint();
+        }
         if let Some(movie) = &mut self.movie {
             let id = viewer.id().with("studio-picture");
             // Drag the picture inside its new frame to choose what is kept.
@@ -1462,9 +1549,8 @@ impl Studio {
                 if let Some(p) = self.project.as_ref().filter(|p| p.edit.share) {
                     let last = (p.edit.len() - 1) as f64;
                     let at = p.edit.place(movie.head()).clamp(0., last);
-                    part = p
-                        .edit
-                        .framing(at, &p.edit.pace(p.clip.fps), ratio, plan.whole);
+                    let pace = p.edit.pace(p.clip.fps).waiting(late);
+                    part = p.edit.framing(at, &pace, ratio, plan.whole);
                     close = p.edit.shot(p.edit.source(at as i64).0).zoom > 100;
                 }
                 movie.veil = match &self.project {
@@ -1558,7 +1644,7 @@ impl Studio {
     fn cover(&mut self, ui: &Ui, out: Rect, blocked: bool) {
         let at = self.position();
         let p = self.project.as_ref().unwrap();
-        let pace = p.edit.pace(p.clip.fps);
+        let pace = p.edit.pace(p.clip.fps).waiting(self.waiting());
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
         if let Some((enter, part)) = p.edit.cover(at, &pace) {
             let shade = if enter == Enter::White { 255 } else { 0 };
@@ -1776,7 +1862,7 @@ impl Studio {
         if press(plain, Key::K) {
             self.pause();
         }
-        if press(plain, Key::L) && !self.movie.as_ref().is_some_and(|m| m.playing()) {
+        if press(plain, Key::L) && !self.playing() {
             self.toggle();
         }
         if press(plain, Key::J) {
@@ -1963,7 +2049,7 @@ impl Studio {
         let tight = ((1330. - area.width()) / 380.).clamp(0., 1.);
         let mix = |wide: f32, narrow: f32| wide + (narrow - wide) * tight;
         let at = self.position() as i64;
-        let playing = self.movie.as_ref().is_some_and(|m| m.playing());
+        let playing = self.playing();
         let morph = tween(ui, ui.id().with("studio-play"), playing);
         let circle =
             |x: f32, size: f32| Rect::from_center_size(pos2(left + x, y), Vec2::splat(size));
@@ -2092,7 +2178,7 @@ impl Studio {
     }
     fn lanes(&mut self, ui: &mut Ui, area: Rect, blocked: bool) {
         let head = self.position();
-        let playing = self.movie.as_ref().is_some_and(|m| m.playing());
+        let playing = self.playing();
         let (mut start, length) = self.window();
         if playing && self.scrub.is_none() && !(start..start + length).contains(&head) {
             start = head;
@@ -3224,14 +3310,41 @@ impl Studio {
         let piece = self.piece();
         let shot = *self.project.as_ref().unwrap().edit.shot(piece);
         let speeds = [
-            ("10%", 10),
             ("25%", 25),
             ("50%", 50),
             ("100%", 100),
             ("200%", 200),
             ("400%", 400),
         ];
-        if let Some(speed) = Self::choices(ui, (x, 254., w), Some(shot.speed), &speeds) {
+        // Another press holds it longer, and the last one lets go.
+        let label = match shot.hold {
+            0 => "Freeze".to_owned(),
+            _ => format!("Held {:.1} s", shot.still()),
+        };
+        let r = rect(x + w - 104., 254., 104., 34.);
+        if button(ui, r, label, shot.hold > 0) {
+            let at = self.position() as i64;
+            self.change(|e| {
+                e.share = true;
+                let (here, frame) = e.source(at);
+                let first = e.spans[here][0] == frame;
+                let on = e.shot(here).hold;
+                let piece = if on == 0 && !first && e.split(at) {
+                    here + 1
+                } else {
+                    here
+                };
+                e.shot_mut(piece).hold = match on {
+                    0 => 10,
+                    10 => 20,
+                    20 => 30,
+                    30 => 5,
+                    _ => 0,
+                };
+            });
+            return;
+        }
+        if let Some(speed) = Self::choices(ui, (x, 254., w - 110.), Some(shot.speed), &speeds) {
             self.change(|e| {
                 e.share = true;
                 e.shot_mut(piece).speed = speed;

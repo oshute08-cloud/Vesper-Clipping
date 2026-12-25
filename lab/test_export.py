@@ -383,6 +383,21 @@ class Export(unittest.TestCase):
             self.assertGreater(level(pcm[48000:], 440), .1)
             out.unlink()
 
+    def test_a_frame_stands_still(self):
+        plain = self.without_tool()
+        for vesper in (VESPER, plain):
+            out = self.pieces({}, dict(hold=5), dict(hold=10, speed=200), vesper=vesper)
+            wanted = [*range(0, 120, 2), *[120]*30, *range(120, 240, 2), *[240]*60, *range(240, 360, 4)]
+            made = numbers(out)
+            self.assertEqual(len(made), len(wanted))
+            self.assertLessEqual(max(abs(a-b) for a, b in zip(made, wanted)), 0 if vesper == VESPER else 4)
+            pcm = sound(out, 0)
+            self.assertAlmostEqual(len(pcm)/48000, 4, delta=.03)
+            part = lambda a, b: level(array('f', bytes(4*4800))+pcm[int(a*48000):int(b*48000)], 440)
+            for a, b, there in (.1, .9, True), (1.05, 1.45, False), (1.6, 2.4, True), (2.55, 3.45, False), (3.6, 3.9, True):
+                (self.assertGreater if there else self.assertLess)(part(a, b), .15 if there else .004, (a, b))
+            out.unlink()
+
     def test_a_piece_zooms_where_it_looks(self):
         # The last blocks are black and white. Zoomed there, half is white.
         shade = lambda path, at: run_bytes([FF, '-v', 'error', '-ss', str(at), '-i', path, '-frames:v', '1', '-vf',

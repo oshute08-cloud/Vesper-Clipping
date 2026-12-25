@@ -221,7 +221,12 @@ public:
             if (t.at!=UNSET) t.at+=used;
         }
     }
-    void settle(const Plan& plan) { std::copy(plan.gain,plan.gain+MOST,level); }
+    // Playback starts here. Nothing before it matters.
+    void settle(const Plan& plan) {
+        std::copy(plan.gain,plan.gain+MOST,level);
+        stop=UNSET;
+        astray=false;
+    }
 };
 
 // Plays the blend at each piece's speed without changing its pitch. Short
@@ -429,7 +434,7 @@ class Listener {
     std::mutex guard;
     std::condition_variable wake;
     Plan plan;
-    double position{}, stamp{};
+    double position{}, stamp{}, still{};
     bool rolling{}, stopped{};
 
     // The source time heard once `ahead` seconds of sound have played.
@@ -453,13 +458,15 @@ public:
         plan.songs.clear();
         for (int i=0;i<count;++i) plan.songs.push_back({tapes[i],songs[i]});
     }
-    void follow(double at, bool on) {
+    void follow(double at, bool on, double rest) {
         {
             const std::lock_guard lock(guard);
             position=at;
             stamp=now();
+            const bool was=still>0;
+            still=on ? 0 : rest;
             std::swap(rolling,on);
-            if (rolling==on) return;
+            if (rolling==on && was==(still>0)) return;
         }
         wake.notify_all();
     }
@@ -499,13 +506,13 @@ public:
         int64_t finished{};
         double drift{};
         float volume{};
-        bool active{};
+        bool active{}, waiting_still{};
         int silent{};
         for (;;) {
             {
                 std::unique_lock lock(guard);
                 // Without playback there is no open device and no polling.
-                if (!device.client) wake.wait(lock,[&] { return stopped || rolling; });
+                if (!device.client) wake.wait(lock,[&] { return stopped || rolling || still>0; });
                 if (stopped) break;
                 current=plan;
             }
@@ -526,6 +533,45 @@ public:
             if (count<=0) continue;
             const double ahead=waiting/double(RATE)+device.latency;
             double target{};
+            // The picture stands still. Only songs play on.
+            double rest{}, place{};
+            {
+                const std::lock_guard lock(guard);
+                const double age=now()-stamp;
+                if (!rolling && still>0 && age<1) {
+                    rest=std::max(1e-6,still-age-ahead);
+                    place=position*RATE;
+                }
+            }
+            if (rest>0) {
+                block.assign(size_t(count)*2,0.f);
+                if (!waiting_still) {
+                    waiting_still=true;
+                    active=false;
+                    volume=0;
+                    finished=std::llround(current.finished(place)-rest*RATE);
+                    // Ready for the moment it moves again.
+                    blend.prepare(std::llround(place),RATE/5);
+                }
+                band.mix(current,finished,count,block.data());
+                finished+=count;
+                for (int i=0;i<count;++i) {
+                    volume=std::min(1.f,volume+1/(RATE*.004f));
+                    block[size_t(i)*2]*=volume;
+                    block[size_t(i)*2+1]*=volume;
+                }
+                BYTE* out{};
+                if (FAILED(device.render->GetBuffer(UINT32(count),&out))) { device.close(); continue; }
+                std::memcpy(out,block.data(),block.size()*4);
+                device.render->ReleaseBuffer(UINT32(count),0);
+                if (!device.running) device.running=SUCCEEDED(device.client->Start());
+                silent=0;
+                continue;
+            }
+            if (waiting_still) {
+                waiting_still=false;
+                volume=0;
+            }
             bool on=wanted(ahead,target);
             if (on && !active) {
                 blend.prepare(std::llround(target),RATE/5);
@@ -583,8 +629,8 @@ void vesper_listen_plan(void* p, const float* gains, const void* pieces, int cou
 void vesper_listen_songs(void* p, const wchar_t* const* tapes, const void* songs, int count) {
     static_cast<Listener*>(p)->sing(tapes,static_cast<const Song*>(songs),count);
 }
-void vesper_listen_follow(void* p, double position, int rolling) {
-    static_cast<Listener*>(p)->follow(position,rolling!=0);
+void vesper_listen_follow(void* p, double position, int rolling, double still) {
+    static_cast<Listener*>(p)->follow(position,rolling!=0,still);
 }
 // 0 opening, 1 ready, -1 the tracks cannot be read.
 int vesper_listen_state(void* p, double* error) {

@@ -63,6 +63,8 @@ struct Piece {
     joined: bool,
     /// One for a punch and two for a shake.
     kick: u8,
+    /// Output frames for which the first one stands still.
+    still: f64,
 }
 /// None if the recorded frames already are what is wanted.
 pub fn plan(
@@ -92,7 +94,7 @@ pub fn plan(
     let mut pieces = vec![];
     if parts
         .iter()
-        .any(|p| (p.shot.speed, p.shot.zoom) != (100, 100) || p.shot.kicks())
+        .any(|p| (p.shot.speed, p.shot.zoom) != (100, 100) || p.shot.kicks() || p.shot.hold > 0)
     {
         let wide = f32::from(look.blurred && (ratio - whole).abs() > 0.01);
         let mut last = None;
@@ -104,6 +106,7 @@ pub fn plan(
                 view: [x * 1920., y * 1080., w * 1920., h * 1080.],
                 joined: last == Some(part.span[0]),
                 kick: u8::from(part.shot.punch) + 2 * u8::from(part.shot.shake),
+                still: part.shot.still() * rate as f64,
             });
             last = Some(part.span[1]);
         }
@@ -163,8 +166,8 @@ impl Plan {
                 let [x, y, w, h] = p.view;
                 let joined = i32::from(p.joined);
                 format!(
-                    "{},{},{x:.3},{y:.3},{w:.3},{h:.3},{joined},{}",
-                    p.frames, p.step, p.kick
+                    "{},{},{x:.3},{y:.3},{w:.3},{h:.3},{joined},{},{}",
+                    p.frames, p.step, p.kick, p.still
                 )
             });
             let all = pieces.collect::<Vec<_>>().join(",");
@@ -221,7 +224,8 @@ impl Plan {
     pub fn stand_ins(&self, fps: i64, rate: i64) -> Vec<String> {
         let (mut time, mut made) = (0., 0);
         let one = |p: &Piece| {
-            time += p.frames as f64 / p.step;
+            time += p.still + p.frames as f64 / p.step;
+            let still = p.still.round() as i64;
             let count = (time.round() as i64 - made).max(1);
             made += count;
             let mixed = ((self.shutter / self.step * p.step).round() as i64).clamp(1, 64);
@@ -230,7 +234,8 @@ impl Plan {
             let y = (p.view[1] as i64).clamp(0, 1080 - h);
             format!(
                 "tmix=frames={mixed},crop={w}:{h}:{x}:{y},scale={}:{}:flags=lanczos,\
-                 setpts=PTS/{},fps={rate},tpad=stop_mode=clone:stop=2,trim=end_frame={count}",
+                 setpts=PTS/{},fps={rate},tpad=start_mode=clone:start={still}:\
+                 stop_mode=clone:stop=2,trim=end_frame={count}",
                 self.size.0,
                 self.size.1,
                 p.step * rate as f64 / fps as f64,
