@@ -51,7 +51,7 @@ def judge(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--clip', type=Path)
-    parser.add_argument('--switches', type=int, default=100)
+    parser.add_argument('--switches', type=int, default=400)  # Memory settles after about 250.
     args = parser.parse_args()
     clip = args.clip or max((Path.home()/'Videos/Vesper').glob('*.mp4'), key=lambda p: p.stat().st_mtime)
     runs = ROOT/'runs'
