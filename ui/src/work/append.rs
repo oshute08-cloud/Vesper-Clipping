@@ -1,6 +1,7 @@
 //! Puts videos in a row as one new file that Studio can edit. They are only
-//! read. Pictures are copied when all were recorded alike, and encoded again
-//! when they were not. A single video from elsewhere is converted this way too.
+//! read. The pictures of Vesper recordings are copied. Only a video from
+//! elsewhere, or with another frame rate, is encoded, and that once: what is
+//! on the timeline already never is again.
 use super::{media::*, *};
 use std::{collections::HashMap, io::Write};
 
@@ -102,14 +103,43 @@ fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<String
     graph
 }
 
+/// Make the pictures of one video fit behind Vesper recordings.
+fn convert(source: &Source, fps: i64, output: &Path, folder: &Path, told: &dyn Fn(i64)) -> Done {
+    let frames = source.frames;
+    let mut args = words("-v error -xerror -nostdin -n");
+    if coder::nvenc() {
+        // The card reads it too. What it cannot read goes the usual way.
+        args.extend(words("-hwaccel cuda"));
+    }
+    args.extend(input(&source.path));
+    let graph = format!(
+        "[0:v:0]fps={fps}:start_time=0,\
+         scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
+         pad=1920:1080:-1:-1,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,\
+         trim=end_frame={frames},setpts=N/({fps}*TB)[v]"
+    );
+    args.extend(["-filter_complex".into(), graph.into()]);
+    // Edited and exported again later, so this step keeps more detail. A
+    // slower preset looks no better here and takes twice as long.
+    args.extend(words(&format!(
+        "-map [v] -an -c:v h264_nvenc -preset p3 -tune hq -profile:v high -rc vbr -cq 17 \
+         -b:v 0 -maxrate 60M -bufsize 120M -bf 0 -g {fps} -forced-idr 1 {COLOURS} \
+         -frames:v {frames} -video_track_timescale {} -f mp4",
+        fps * 1000
+    )));
+    args.push(output.into());
+    let limit = 120 + frames / 10;
+    encode_told(args, (frames, fps), limit, Pictures::Files, folder, told)?;
+    check_frames(output, fps, frames, &[0])
+}
+
 pub fn main(wish: &Wish) -> Done {
     require(wish.next.len() < MOST, "Too many videos")?;
-    let layout_of = |s: &Source| s.layout.as_ref().map(|l| (l.fps, l.decoder.clone()));
     let mut first = open(&wish.first, None)?;
-    let fps = match layout_of(&first) {
-        Some((fps, _)) => {
+    let fps = match &first.layout {
+        Some(layout) => {
             require(!wish.next.is_empty(), "Nothing to add")?;
-            fps
+            layout.fps
         }
         None => {
             // From elsewhere. Phones and downloads rarely go beyond 60.
@@ -125,8 +155,7 @@ pub fn main(wish: &Wish) -> Done {
     for path in &wish.next {
         sources.push(open(path, Some(fps))?);
     }
-    let alike = layout_of(&sources[0]).is_some()
-        && (sources.iter()).all(|s| layout_of(s) == layout_of(&sources[0]));
+    let ready = |s: &Source| s.layout.as_ref().is_some_and(|l| l.fps == fps);
     let mut starts = vec![];
     let mut total = 0;
     for source in &sources {
@@ -142,81 +171,60 @@ pub fn main(wish: &Wish) -> Done {
     if wish.target.exists() {
         return Err(Fail::Exists);
     }
-    let size: u64 = sources.iter().map(|s| s.key.size).sum();
-    // Encoded pictures can need up to 60 Mbps.
-    let most = if alike {
-        size + size / 10
-    } else {
-        (total / fps) as u64 * 8_000_000
-    };
+    // Encoded pictures can need up to 60 Mbps, and are there twice for a while.
+    let most: u64 = (sources.iter())
+        .map(|s| match ready(s) {
+            true => s.key.size + s.key.size / 10,
+            false => (s.frames / fps + 1) as u64 * 16_000_000,
+        })
+        .sum();
     if free_space(folder)? < most + (256 << 20) {
         return Err(Fail::Space);
     }
     let names = names(&sources);
     let work = Scratch::new(folder, "append")?;
     let output = work.0.join("append.partial");
-    let mut args = words("-v error -xerror -nostdin -n");
-    let mut graph;
-    if alike {
-        let mut list = fs::File::create_new(work.0.join("list"))?;
-        list.write_all(b"ffconcat version 1.0\n")?;
-        for source in &sources {
-            let path = source.path.to_string_lossy().replace('\\', "/");
-            require(!path.contains(['\n', '\r']), "Unknown video")?;
-            let seconds = source.frames as f64 / fps as f64;
-            let path = path.replace('\'', "'\\''");
-            write!(list, "file 'file:{path}'\nduration {seconds:.9}\n")?;
+    let much: i64 = sources.iter().filter(|s| !ready(s)).map(|s| s.frames).sum();
+    let mut done = 0;
+    let mut list = fs::File::create_new(work.0.join("list"))?;
+    list.write_all(b"ffconcat version 1.0\n")?;
+    for (i, source) in sources.iter().enumerate() {
+        let mut file = source.path.clone();
+        if !ready(source) {
+            file = work.0.join(format!("{i}.partial"));
+            let told = |part: i64| {
+                let all = (done * 100 + part * source.frames) / much.max(1);
+                say(&format!("Adding {all}%"));
+            };
+            convert(source, fps, &file, &work.0, &told)?;
+            done += source.frames;
         }
-        args.extend(words(
-            "-protocol_whitelist file -f concat -safe 0 -auto_convert 0 -i",
-        ));
-        args.push(work.0.join("list").into());
-        graph = sounds(&sources, &names, fps, 1);
-    } else {
-        graph = sounds(&sources, &names, fps, 0);
-        let mut row = String::new();
-        for (i, source) in sources.iter().enumerate() {
-            graph.push(format!(
-                "[{i}:v:0]fps={fps}:start_time=0,\
-                 scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
-                 pad=1920:1080:-1:-1,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,\
-                 trim=end_frame={},setpts=N/({fps}*TB)[v{i}]",
-                source.frames
-            ));
-            row += &format!("[v{i}]");
-        }
-        graph.push(format!(
-            "{row}concat=n={}:v=1:a=0,setpts=N/({fps}*TB),fps={fps}[v]",
-            sources.len()
-        ));
+        let path = file.to_string_lossy().replace('\\', "/");
+        require(!path.contains(['\n', '\r']), "Unknown video")?;
+        let seconds = source.frames as f64 / fps as f64;
+        let path = path.replace('\'', "'\\''");
+        write!(list, "file 'file:{path}'\nduration {seconds:.9}\n")?;
     }
+    drop(list);
+    say("Putting it on the timeline");
+    // Each clip keeps its own headers before every keyframe, so it does not
+    // matter whether they were encoded alike.
+    let mut args = words(
+        "-v error -xerror -nostdin -n -protocol_whitelist file -f concat -safe 0 \
+         -auto_convert 1 -i",
+    );
+    args.push(work.0.join("list").into());
     for source in &sources {
         args.extend(input(&source.path));
     }
+    let graph = sounds(&sources, &names, fps, 1);
     if !graph.is_empty() {
         args.extend(["-filter_complex".into(), graph.join(";").into()]);
     }
-    if alike {
-        let step = format!("N/({fps}*TB)");
-        args.extend(words(&format!(
-            "-map 0:v:0 -c:v copy -bsf:v setts=pts={step}:dts={step}:duration=1/({fps}*TB)"
-        )));
-    } else {
-        let keys: Vec<_> = (starts.iter().skip(1))
-            .map(|at| format!("{:.6}", (*at as f64 - 0.5) / fps as f64))
-            .collect();
-        let keys = if keys.is_empty() {
-            String::new()
-        } else {
-            format!("-force_key_frames {}", keys.join(","))
-        };
-        // Edited and exported again later, so this step keeps more detail.
-        args.extend(words(&format!(
-            "-map [v] -c:v h264_nvenc -preset p5 -tune hq -profile:v high -rc vbr -cq 17 \
-             -b:v 0 -maxrate 60M -bufsize 120M -bf 0 -g {fps} \
-             -forced-idr 1 {keys} {COLOURS}"
-        )));
-    }
+    let step = format!("N/({fps}*TB)");
+    args.extend(words(&format!(
+        "-map 0:v:0 -c:v copy -bsf:v setts=pts={step}:dts={step}:duration=1/({fps}*TB)"
+    )));
     for i in 0..names.len() {
         args.extend(words(&format!("-map [a{i}]")));
     }
@@ -229,14 +237,8 @@ pub fn main(wish: &Wish) -> Done {
         fps * 1000
     )));
     args.push(output.clone().into());
-    encode(
-        args,
-        (total, fps),
-        120 + total / 10,
-        Pictures::Files,
-        &work.0,
-    )?;
-    say("Checking the video");
+    let limit = 120 + total / 10;
+    encode_told(args, (total, fps), limit, Pictures::Files, &work.0, &|_| {})?;
     let made = layout(&output, total)?;
     require(made.fps == fps && made.names == names, "Unexpected result")?;
     check_frames(&output, fps, total, &starts)?;

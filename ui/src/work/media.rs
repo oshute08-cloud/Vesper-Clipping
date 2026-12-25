@@ -156,12 +156,18 @@ pub enum Pictures<'a> {
     Feed(&'a mut (dyn FnMut(&mut ChildStdin) -> Done + Send)),
 }
 /// Run FFmpeg and print its progress. The last argument is the output.
-pub fn encode(
+pub fn encode(args: Args, size: (i64, i64), seconds: i64, source: Pictures, folder: &Path) -> Done {
+    let told = |done| say(&format!("Exporting {done}%"));
+    encode_told(args, size, seconds, source, folder, &told)
+}
+/// The same, with another way to tell the percentage.
+pub fn encode_told(
     mut args: Args,
     (frames, fps): (i64, i64),
     seconds: i64,
     source: Pictures,
     folder: &Path,
+    told: &dyn Fn(i64),
 ) -> Done {
     checkpoint()?;
     let output = args.pop().ok_or(Fail::Bad("No output"))?;
@@ -200,7 +206,7 @@ pub fn encode(
                     let done = (time * fps / (frames.max(1) * 10000)).clamp(0, 99);
                     if done > shown {
                         shown = done;
-                        say(&format!("Exporting {done}%"));
+                        told(done);
                     }
                 }
             }

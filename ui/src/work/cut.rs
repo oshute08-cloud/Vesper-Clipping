@@ -292,7 +292,8 @@ impl Cutter {
         Ok(())
     }
 }
-/// Swap the length before each unit for a start code. Keep only pictures.
+/// Swap the length before each unit for a start code. Keep only pictures, and
+/// the headers inside a row of clips that were encoded differently.
 fn convert(mut data: &[u8]) -> Done<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
     while let Some((size, rest)) = data.split_first_chunk::<4>() {
@@ -301,7 +302,7 @@ fn convert(mut data: &[u8]) -> Done<Vec<u8>> {
             .split_at_checked(size)
             .filter(|(unit, _)| !unit.is_empty())
             .ok_or(Fail::Bad("Invalid picture data"))?;
-        if matches!(kind(unit), 1 | 5) {
+        if matches!(kind(unit), 1 | 5 | 7 | 8) {
             out.extend(START);
             out.extend(unit);
         }
@@ -336,6 +337,11 @@ mod tests {
         assert_eq!(split(&stream), [&[0x67, 1][..], &[0x65, 2, 3], &[0x41]]);
         let data = [0, 0, 0, 2, 6, 9, 0, 0, 0, 3, 0x65, 7, 8];
         assert_eq!(convert(&data).unwrap(), [0, 0, 0, 1, 0x65, 7, 8]);
+        let own = [0, 0, 0, 2, 0x67, 9, 0, 0, 0, 1, 0x65];
+        assert_eq!(
+            convert(&own).unwrap(),
+            [0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x65]
+        );
         assert!(convert(&data[..12]).is_err() && convert(&[0, 0, 0, 0]).is_err());
     }
     #[test]

@@ -76,7 +76,7 @@ Ctrl+C copies how the piece under the playhead looks and sounds: speed, zoom, st
 
 Vesper writes one longer recording, `Studio-….mp4`, and moves the whole edit over to it: pieces, fades, layers and sounds. The originals stay as they are. Undo starts again from there.
 
-Two Vesper clips recorded with the same settings are copied without any loss. Two 60-second clips took 3 s. Anything else is fitted to 1080p at the open clip's frame rate and encoded again, which took 27 s for 66 seconds. Sound tracks keep their names. Where one video lacks a track, it is silent.
+Vesper recordings with the same frame rate are copied without any loss, also when their other settings differ. A video from elsewhere, or with another frame rate, is fitted to 1080p at the open clip's frame rate and encoded once, with the graphics card reading and writing it. What is on the timeline already is never encoded again. Adding a 52-second clip from another recorder to a two-minute timeline took 16 s (67 s before), and two Vesper clips 4 s. Sound tracks keep their names. Where one video lacks a track, it is silent.
 
 `lab/append_check.py first.mp4 second.mp4` tests both ways. Pictures from both sides of the seam matched their originals (SSIM 1.0 copied, 0.996 encoded).
 
