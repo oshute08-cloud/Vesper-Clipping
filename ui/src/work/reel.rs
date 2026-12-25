@@ -172,7 +172,9 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
     for part in &parts {
         require(stamp(&part.path)? == part.key, "A clip has changed")?;
     }
-    finish(&output, &target)
+    finish(&output, &target)?;
+    credit(&target);
+    Ok(())
 }
 
 #[cfg(test)]

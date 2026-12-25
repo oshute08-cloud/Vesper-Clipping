@@ -148,7 +148,9 @@ pub fn main(folder: &Path, request: Vec<(String, u64)>) -> Done {
     for (path, _, _, key) in &parts {
         require(stamp(path)? == *key, "A part has changed")?;
     }
-    finish(&output, &target)
+    finish(&output, &target)?;
+    credit(&target);
+    Ok(())
 }
 
 /// What the name of an interrupted save says: stem, frames, rate and sounds.

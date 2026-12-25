@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #[cfg(windows)]
 mod air;
+mod bloom;
 mod chrome;
 #[cfg(windows)]
 mod cinema;
@@ -1568,6 +1569,9 @@ impl App {
         if let Some(lib) = &self.shelf {
             let blocked = self.confirm_stop || self.recorder.controls;
             self.desk.owner = lib.owner;
+            if let Some(movie) = &self.desk.movie {
+                self.desk.game = lib.game_of(&movie.path);
+            }
             if self.desk.show(ui, &lib.root, blocked) {
                 self.go(1);
             }

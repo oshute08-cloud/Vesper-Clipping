@@ -109,7 +109,8 @@ pub struct Extras {
     keys: Vec<(&'static str, u32)>,
     short_seconds: i64,
     chime: bool,
-    game: Mutex<String>,
+    /// Each game with the time it came into focus. Empty for the desktop.
+    games: Mutex<VecDeque<(i64, String)>>,
     notes: Option<PathBuf>,
     marks: Mutex<VecDeque<i64>>,
     pub muted: Arc<AtomicBool>,
@@ -135,7 +136,7 @@ impl Extras {
                 _ => 15,
             },
             chime: read("VESPER_CHIME") == "1",
-            game: Mutex::new(tidy(&read("VESPER_GAME"))),
+            games: Mutex::new([(i64::MIN, tidy(&read("VESPER_GAME")))].into()),
             notes: std::env::var_os("VESPER_NOTES").map(PathBuf::from),
             marks: Mutex::default(),
             muted: Arc::default(),
@@ -145,7 +146,37 @@ impl Extras {
         }
     }
     pub fn play_game(&self, name: String) {
-        *self.game.lock().unwrap() = name;
+        self.play_game_at(ticks(), name);
+    }
+    fn play_game_at(&self, at: i64, name: String) {
+        let mut games = self.games.lock().unwrap();
+        if games.back().is_some_and(|(_, last)| *last == name) {
+            return;
+        }
+        if games.len() >= 512 {
+            games.pop_front();
+        }
+        games.push_back((at, name));
+    }
+    /// The game that was in focus longest between two times. The desktop only
+    /// counts when no game was.
+    fn game_between(&self, from: i64, to: i64) -> String {
+        let games = self.games.lock().unwrap();
+        let mut best: Vec<(&str, i64)> = vec![];
+        for (i, (start, name)) in games.iter().enumerate() {
+            let end = games.get(i + 1).map_or(i64::MAX, |g| g.0);
+            let time = end.min(to).saturating_sub((*start).max(from));
+            if name.is_empty() || time <= 0 {
+                continue;
+            }
+            match best.iter_mut().find(|(n, _)| n == name) {
+                Some((_, sum)) => *sum += time,
+                None => best.push((name, time)),
+            }
+        }
+        best.into_iter()
+            .max_by_key(|(_, time)| *time)
+            .map_or(String::new(), |(name, _)| name.into())
     }
 
     /// Registers the shortcuts and acts on them until `close`. Returns at once
@@ -292,28 +323,34 @@ impl Extras {
             .filter(|slot| (first..=last).contains(slot))
             .map(|slot| ((slot - first) as f64 / fps as f64 * 1000.).round() / 1000.)
             .collect();
-        let game = self.game.lock().unwrap().clone();
-        if game.is_empty() && marks.is_empty() {
-            return;
-        }
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_secs());
-        let mut line = serde_json::json!({"file": file, "at": at});
-        if !game.is_empty() {
-            line["game"] = game.into();
-        }
-        if !marks.is_empty() {
-            line["marks"] = marks.into();
-        }
-        if fs::metadata(path).is_ok_and(|m| m.len() > NOTES_LIMIT) {
-            return;
-        }
-        // Notes are a convenience. The clip is already safe.
-        let _ = path.parent().map(fs::create_dir_all);
-        if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = out.write_all(format!("{line}\n").as_bytes());
-        }
+        let when =
+            |slot: i64| origin + (i128::from(slot) * i128::from(clock) / i128::from(fps)) as i64;
+        let game = self.game_between(when(first), when(last + 1));
+        write_note(path, file, &game, &marks);
+    }
+}
+/// Add one line about a saved file. Notes are a convenience: the file is
+/// already safe, so a failure here is not reported.
+pub fn write_note(path: &Path, file: &str, game: &str, marks: &[f64]) {
+    if game.is_empty() && marks.is_empty() {
+        return;
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs());
+    let mut line = serde_json::json!({"file": file, "at": at});
+    if !game.is_empty() {
+        line["game"] = game.into();
+    }
+    if !marks.is_empty() {
+        line["marks"] = marks.into();
+    }
+    if fs::metadata(path).is_ok_and(|m| m.len() > NOTES_LIMIT) {
+        return;
+    }
+    let _ = path.parent().map(fs::create_dir_all);
+    if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = out.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -343,13 +380,17 @@ mod tests {
         extras.notes = Some(path.clone());
         extras.note("a.mp4", 0, 119, 0, 1000, 120);
         assert!(!path.exists());
-        extras.play_game(tidy(" Été   Game "));
+        extras.play_game_at(-50, tidy(" Été   Game "));
+        extras.play_game_at(400, String::new());
+        extras.play_game_at(950, "Other".into());
         extras.marks.lock().unwrap().extend([500, 5000]);
         extras.note("b.mp4", 0, 119, 0, 1000, 120);
         let line: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(line["game"], "Été Game");
         assert_eq!(line["marks"], serde_json::json!([0.5]));
+        assert_eq!(extras.game_between(500, 900), "");
+        assert_eq!(extras.game_between(300, 2000), "Other");
     }
     #[test]
     fn sounds_are_valid_and_quiet() {

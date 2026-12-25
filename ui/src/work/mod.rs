@@ -233,6 +233,13 @@ pub fn unique() -> String {
 
 /// The one line of JSON that a job gets. The window keeps the pipe open, so
 /// its end means that the job was cancelled or the window is gone.
+/// Note which game a finished file shows, when the app asked for that.
+pub fn credit(target: &Path) {
+    let game = std::env::var("VESPER_GAME").unwrap_or_default();
+    if let (Some(notes), Some(name)) = (std::env::var_os("VESPER_NOTES"), target.file_name()) {
+        shortcuts::write_note(Path::new(&notes), &name.to_string_lossy(), &game, &[]);
+    }
+}
 fn request<T: serde::de::DeserializeOwned>() -> Done<T> {
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;

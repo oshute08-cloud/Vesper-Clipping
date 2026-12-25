@@ -602,6 +602,7 @@ pub fn main(order: &Order) -> Done {
     }
     require(stamp(source)? == key, "The clip has changed")?;
     finish(&output, &target)?;
+    credit(&target);
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     say(&format!("Saved {name}"));
     Ok(())

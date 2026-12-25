@@ -93,8 +93,9 @@ impl Job {
             state.control = None;
         }
     }
-    pub fn start(ctx: &Context, dir: PathBuf, parts: Parts) -> Self {
-        Self::launch(
+    pub fn start(ctx: &Context, dir: PathBuf, parts: Parts, game: &str) -> Self {
+        Self::launch_for(
+            game,
             ctx,
             "join",
             vec![dir.into()],
@@ -117,6 +118,18 @@ impl Job {
         ctx: &Context,
         work: &'static str,
         args: Vec<OsString>,
+        input: Vec<u8>,
+        message: String,
+        outcome: fn(i32) -> &'static str,
+    ) -> Self {
+        Self::launch_for("", ctx, work, args, input, message, outcome)
+    }
+    /// The same for a new video of `game`, which gets its tag.
+    pub fn launch_for(
+        game: &str,
+        ctx: &Context,
+        work: &'static str,
+        args: Vec<OsString>,
         mut input: Vec<u8>,
         message: String,
         outcome: fn(i32) -> &'static str,
@@ -130,6 +143,7 @@ impl Job {
         })));
         let state = job.clone();
         let ctx = ctx.clone();
+        let game = game.to_owned();
         std::thread::spawn(move || {
             let run = || -> io::Result<i32> {
                 input.push(b'\n');
@@ -141,6 +155,8 @@ impl Job {
                     .current_dir(recorder::root())
                     .args(["--work", work])
                     .args(args)
+                    .env("VESPER_GAME", game)
+                    .env("VESPER_NOTES", details::notes_file())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())

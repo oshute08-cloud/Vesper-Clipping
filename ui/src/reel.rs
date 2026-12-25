@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 24] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 25] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -13,6 +13,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 24] = [
     ("Capture-picker", false, Some(pos2(708., 538.))),
     ("Capture-desktop", false, None),
     ("Library", false, Some(pos2(330., 380.))),
+    ("Library-games", false, Some(pos2(1255., 206.))),
     ("Settings", false, None),
     ("Live-stream", false, None),
     ("Live-air", false, None),
@@ -69,7 +70,7 @@ impl Reel {
         // Click the speed control twice, then hold the timeline and creep.
         let mut pos = target.unwrap_or(pos2(-50., -50.));
         let press = match *name {
-            "Player-speed" => (0.2..0.3).contains(&elapsed),
+            "Player-speed" | "Library-games" => (0.2..0.3).contains(&elapsed),
             "Player-rate" => {
                 pos = pos2(646., 717.);
                 (0.2..0.3).contains(&elapsed)
@@ -117,6 +118,20 @@ impl App {
         let (Some(reel), Some(dir)) = (&mut self.reel, &self.review) else {
             return;
         };
+        // `VESPER_REVIEW_ONLY=Library,Settings` skips every other render.
+        if let Ok(only) = std::env::var("VESPER_REVIEW_ONLY") {
+            while SHOTS
+                .get(reel.step)
+                .is_some_and(|s| !only.split(',').any(|o| o == s.0))
+            {
+                reel.step += 1;
+            }
+            if reel.step >= SHOTS.len() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.quit = true;
+                return;
+            }
+        }
         let since = *reel.since.get_or_insert_with(Instant::now);
         let shot = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -201,12 +216,15 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if let Some(s) = shot.filter(|s| s.0 == "Library" || s.0 == "Settings") {
+        if let Some(s) = shot.filter(|s| s.0.starts_with("Library") || s.0 == "Settings") {
             self.recorder.open = false;
             if s.0 == "Library" && self.tab != 1 {
                 self.go(1);
             }
             self.settings = s.0 == "Settings";
+            if let Some(lib) = &mut self.shelf {
+                lib.player = None;
+            }
             self.draw(ctx);
             ctx.request_repaint();
             return;

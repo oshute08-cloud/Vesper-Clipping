@@ -203,6 +203,8 @@ pub struct Trial {
 }
 #[derive(Default)]
 pub struct Studio {
+    /// The game the open clip shows.
+    pub game: String,
     /// Where edits are saved. Empty in tests, which never write.
     home: PathBuf,
     /// The clip on the page, or about to be.
@@ -2319,6 +2321,7 @@ impl Studio {
             parts: p.edit.parts(copy.then_some(&p.clip.keys)),
             copy,
             look: p.edit.share.then(|| p.edit.look.clone()),
+            game: self.game.clone(),
         });
     }
     /// One row of choices. Returns the one just picked.

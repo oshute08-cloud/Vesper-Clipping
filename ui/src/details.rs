@@ -15,14 +15,14 @@ use std::{
     time::SystemTime,
 };
 
-/// Matches VERSION in lab/titles.py. A higher one studies clips again.
+/// A higher number studies clips again.
 const VERSION: u32 = 1;
 /// How long the PC must be free of games and capture first.
 const QUIET: Duration = Duration::from_secs(60);
 const MOST_STUDIES: usize = 4000;
 const GAMES: Duration = Duration::from_secs(5);
 
-/// Written by lab/extras.py when a clip is saved.
+/// Written by `work::shortcuts` when a clip is saved.
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Note {
@@ -52,6 +52,8 @@ pub struct Details {
     titles: HashMap<String, String>,
     studies: HashMap<String, Study>,
     notes: HashMap<String, Note>,
+    /// Games set by hand. An empty name means no game.
+    games: HashMap<String, String>,
     notes_time: Option<SystemTime>,
     pub smart: bool,
     waiting: VecDeque<(String, PathBuf)>,
@@ -120,6 +122,7 @@ impl Details {
         details.titles = library::read(&home.join("titles.json")).unwrap_or_default();
         details.studies = library::read(&home.join("studies.json")).unwrap_or_default();
         details.smart = library::read(&home.join("smart-titles.json")).unwrap_or_default();
+        details.games = library::read(&home.join("clip-games.json")).unwrap_or_default();
         details.home = home;
         details.read_notes(&notes_file());
         details
@@ -152,6 +155,9 @@ impl Details {
         self.titles.get(id).map(String::as_str)
     }
     pub fn game(&self, id: &str, path: &Path) -> &str {
+        if let Some(name) = self.games.get(id) {
+            return name;
+        }
         let noted = path
             .file_name()
             .and_then(|n| self.notes.get(n.to_str()?))
@@ -240,6 +246,12 @@ impl Details {
             };
         }
         saved
+    }
+    /// Say which game a clip shows. This wins over what Vesper noticed.
+    pub fn set_game(&mut self, id: &str, name: &str) -> bool {
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.games.insert(id.into(), name);
+        self.store("clip-games.json", &self.games)
     }
     pub fn accept(&mut self, id: &str) -> bool {
         let Some(title) = self.suggestion(id).map(str::to_owned) else {
@@ -531,6 +543,10 @@ mod tests {
         let path = Path::new(r"C:\clips\Vesper-1-2.mp4");
         assert_eq!(d.game("a", path), "Siege");
         assert_eq!(d.game("a", Path::new("other.mp4")), "Rocket League");
+        assert!(d.set_game("a", "  Rust "));
+        assert_eq!(d.game("a", path), "Rust");
+        assert!(d.set_game("a", ""));
+        assert_eq!(d.game("a", path), "");
         // The loud part beside the goal says nothing new.
         let signs: Vec<_> = d.signs("a", path).iter().map(|s| (s.at, s.own)).collect();
         assert_eq!(signs, [(4.5, true), (12., true), (40., false)]);

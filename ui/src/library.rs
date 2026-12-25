@@ -90,13 +90,14 @@ enum Sort {
     Title,
 }
 impl Sort {
-    fn next(self) -> (Self, &'static str) {
-        match self {
-            Self::Newest => (Self::Oldest, "Newest first"),
-            Self::Oldest => (Self::Largest, "Oldest first"),
-            Self::Largest => (Self::Title, "Largest first"),
-            Self::Title => (Self::Newest, "By title"),
-        }
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::Newest, "Newest first"),
+        (Self::Oldest, "Oldest first"),
+        (Self::Largest, "Largest first"),
+        (Self::Title, "By title"),
+    ];
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(s, _)| *s == self).unwrap().1
     }
 }
 /// Old clips to give up so the folder fits its limit. Only clips Vesper saved
@@ -278,7 +279,10 @@ pub struct Library {
     sure: Option<Instant>,
     done: Option<(Instant, &'static str)>,
     sort: Sort,
-    game: String,
+    /// Show one game. An empty name shows clips without one.
+    game: Option<String>,
+    /// The game being typed for a clip.
+    naming: Option<(String, String)>,
     /// Gigabytes the clip folder may use. None never removes anything.
     pub limit: Option<u32>,
     cleaning: Option<Receiver<usize>>,
@@ -334,6 +338,21 @@ impl Library {
         }
         self.player.is_some()
     }
+    /// The game shown in the clip at `path`.
+    pub fn game_of(&self, path: &Path) -> String {
+        self.clips
+            .iter()
+            .find(|c| c.path == path)
+            .map_or(String::new(), |c| self.details.game(&c.id, path).into())
+    }
+    /// Every game in the open folder with its number of clips, by name.
+    fn games(&self) -> Vec<(String, usize)> {
+        let mut found = std::collections::BTreeMap::<&str, usize>::new();
+        for c in &self.clips {
+            *found.entry(self.details.game(&c.id, &c.path)).or_default() += 1;
+        }
+        found.into_iter().map(|(g, n)| (g.into(), n)).collect()
+    }
     pub fn count(&self) -> usize {
         self.clips.len()
     }
@@ -375,7 +394,8 @@ impl Library {
             sure: None,
             done: None,
             sort: Sort::default(),
-            game: String::new(),
+            game: None,
+            naming: None,
             limit: read(&config.join("storage-limit.json")).flatten(),
             cleaning: None,
             files: worker::Worker::default(),
@@ -633,6 +653,10 @@ impl Library {
                 ..Default::default()
             },
         );
+        let games = ["Rocket League", "VALORANT", "Rainbow Six Siege"];
+        for (i, c) in self.clips.iter().enumerate().filter(|(i, _)| i % 5 != 4) {
+            self.details.set_game(&c.id, games[i % 5 % 3]);
+        }
     }
     /// Loaded thumbnails, for checks.
     pub fn images(&self) -> usize {
@@ -721,15 +745,11 @@ impl Library {
             }
             self.typing = None;
         }
-        let game = self.details.game(&id, &path);
+        self.game_row(ui, rect(x, 252., w, 38.), &id, &path, blocked);
         let day = when.split(' ').next().unwrap_or_default();
-        let facts = [game, &format!("{:.1} MB", bytes as f64 / 1e6), day]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        text(ui, x + 2., 262., recorder::short(&facts, 47), 14., MUTED);
-        let mut y = 300.;
+        let facts = [&format!("{:.1} MB", bytes as f64 / 1e6), day].join("  ·  ");
+        text(ui, x + 2., 312., recorder::short(&facts, 47), 14., MUTED);
+        let mut y = 348.;
         if let Some(offer) = self.details.suggestion(&id).map(str::to_owned) {
             text(ui, x, y, "Suggested title", 17., MUTED);
             let card = rect(x, y + 14., w, 44.);
@@ -884,6 +904,67 @@ impl Library {
             }
         }
     }
+    /// The game of one clip, which can be corrected by hand.
+    fn game_row(&mut self, ui: &mut Ui, r: Rect, id: &str, path: &Path, blocked: bool) {
+        if self.naming.as_ref().is_some_and(|(of, _)| of != id) {
+            self.naming = None;
+        }
+        let field = Id::new("clip-game");
+        let mut chosen = None;
+        if let Some((_, draft)) = &mut self.naming {
+            surface(ui, r, 19, Surface::Well);
+            let entry = ui.put(
+                r,
+                TextEdit::singleline(draft)
+                    .id(field)
+                    .frame(false)
+                    .char_limit(60)
+                    .margin(Margin::symmetric(16, 8))
+                    .hint_text(RichText::new("Name of the game").color(MUTED))
+                    .font(FontId::proportional(17.)),
+            );
+            if entry.lost_focus() {
+                let typed = draft.trim().to_owned();
+                if !typed.is_empty() && !ui.input(|i| i.key_pressed(Key::Escape)) {
+                    chosen = Some(typed);
+                }
+                self.naming = None;
+            }
+        } else {
+            let now = self.details.game(id, path).to_owned();
+            let games: Vec<_> = self
+                .games()
+                .into_iter()
+                .map(|(g, _)| g)
+                .filter(|g| !g.is_empty())
+                .collect();
+            let mut choices = vec![
+                bloom::Choice::new("Type a name…", "", false),
+                bloom::Choice::new("No game", "", now.is_empty()),
+            ];
+            choices.extend(games.iter().map(|g| bloom::Choice::new(g, "", *g == now)));
+            let label = if now.is_empty() { "Set game" } else { &now };
+            let picked = ui
+                .add_enabled_ui(!blocked, |ui| {
+                    bloom::picker(ui, r, label, false, r.width(), &choices)
+                })
+                .inner;
+            match picked {
+                Some(0) => {
+                    self.naming = Some((id.into(), String::new()));
+                    ui.memory_mut(|m| m.request_focus(field));
+                }
+                Some(1) => chosen = Some(String::new()),
+                Some(i) => chosen = Some(games[i - 2].clone()),
+                None => {}
+            }
+        }
+        if let Some(name) = chosen
+            && !self.details.set_game(id, &name)
+        {
+            self.error = "Could not save this game.".into();
+        }
+    }
     fn star(&mut self, id: &str) {
         let mut changed = self.favorites.clone();
         if !changed.remove(id) {
@@ -943,12 +1024,17 @@ impl Library {
                     format!("Join {n} parts"),
                     false,
                 ) {
+                    let game = self
+                        .player
+                        .as_ref()
+                        .map_or(String::new(), |m| self.game_of(&m.path));
                     self.player = None;
                     self.error.clear();
                     self.joining = Some(join::Job::start(
                         ui.ctx(),
                         self.root.clone(),
                         std::mem::take(&mut self.parts),
+                        &game,
                     ));
                     self.scroll = 0.;
                     ui.ctx().request_repaint();
@@ -1031,6 +1117,33 @@ impl Library {
             WHITE,
             Stroke::NONE,
         ));
+        let game = self.details.game(&id, &clip.path).to_owned();
+        if !game.is_empty() {
+            let label = recorder::short(&game, ((r.width() * 0.6) / 8.) as usize);
+            let words = ui
+                .painter()
+                .layout_no_wrap(label, FontId::proportional(15.), WHITE);
+            let tag = rect(r.left() + 12., r.top() + 12., words.size().x + 26., 28.);
+            let hit = (!compact).then(|| interaction(ui, tag, &format!("Show only {game}")));
+            let over = hit.as_ref().is_some_and(|h| h.hovered() || h.has_focus());
+            let p = ui.painter();
+            p.rect(
+                tag,
+                14,
+                Color32::from_black_alpha(if over { 215 } else { 165 }),
+                Stroke::new(1_f32, Color32::from_white_alpha(if over { 90 } else { 34 })),
+                StrokeKind::Inside,
+            );
+            p.galley(
+                tag.left_center() + vec2(13., -words.size().y * 0.5),
+                words,
+                WHITE,
+            );
+            if hit.is_some_and(|h| h.clicked()) {
+                self.game = Some(game);
+                self.scroll = 0.;
+            }
+        }
         if compact {
             let tag = rect(r.left() + 12., r.bottom() - 42., 116., 30.);
             ui.painter()
@@ -1064,18 +1177,11 @@ impl Library {
         );
         let facts = match self.details.suggestion(&id) {
             Some(offer) => format!("Suggested: {offer}"),
-            None => {
-                let game = self.details.game(&id, &clip.path);
-                [
-                    if game.is_empty() { "MP4" } else { game },
-                    &format!("{:.1} MB", clip.bytes as f64 / 1e6),
-                    &length,
-                ]
+            None => [format!("{:.1} MB", clip.bytes as f64 / 1e6), length]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
-                .join("   ·   ")
-            }
+                .join("   ·   "),
         };
         text(
             ui,
@@ -1106,7 +1212,10 @@ impl Library {
                 let c = &self.clips[i];
                 let name = c.path.file_name().unwrap_or_default().to_string_lossy();
                 (!favorites || self.favorites.contains(&c.id))
-                    && (self.game.is_empty() || self.details.game(&c.id, &c.path) == self.game)
+                    && self
+                        .game
+                        .as_deref()
+                        .is_none_or(|g| self.details.game(&c.id, &c.path) == g)
                     && (needle.is_empty()
                         || self.title(c).to_lowercase().contains(&needle)
                         || name.to_lowercase().contains(&needle)
@@ -1144,9 +1253,17 @@ impl Library {
             .iter()
             .map(|c| serde_json::json!({"path": c.path, "at": self.details.best(&c.id, &c.path)}))
             .collect();
+        let mut games: Vec<_> = clips
+            .iter()
+            .map(|c| self.details.game(&c.id, &c.path))
+            .collect();
+        games.dedup();
+        // A reel of several games belongs to none of them.
+        let game = if games.len() == 1 { games[0] } else { "" }.to_owned();
         let input = serde_json::json!({"clips": parts, "each": 6}).to_string();
         self.error.clear();
-        self.joining = Some(join::Job::launch(
+        self.joining = Some(join::Job::launch_for(
+            &game,
             ctx,
             "reel",
             vec![self.root.clone().into()],
@@ -1222,45 +1339,36 @@ impl Library {
             self.switch(true, ui.ctx());
             query.clear();
         }
-        let (next, order) = self.sort.next();
-        if button(ui, rect(1210. + dx, 154., 158., 38.), order, false) {
-            self.sort = next;
+        let orders: Vec<_> = Sort::ALL
+            .iter()
+            .map(|(sort, name)| bloom::Choice::new(*name, "", *sort == self.sort))
+            .collect();
+        let place = rect(1210. + dx, 154., 158., 38.);
+        if let Some(i) = bloom::picker(ui, place, self.sort.name(), false, 190., &orders) {
+            self.sort = Sort::ALL[i].0;
             self.scroll = 0.;
         }
-        let mut games: Vec<&str> = self
-            .clips
-            .iter()
-            .map(|c| self.details.game(&c.id, &c.path))
-            .filter(|g| !g.is_empty())
-            .collect();
-        games.sort_unstable();
-        games.dedup();
+        let games = self.games();
         let mut space = 780. + dx;
-        if !games.is_empty() {
+        // One group is no choice, unless it hides behind a filter.
+        if games.len() > 1 || self.game.is_some() {
             space -= 212.;
-            let label = if self.game.is_empty() {
-                "All games".to_owned()
-            } else {
-                recorder::short(&self.game, 20)
-            };
-            // Each press shows the next game, then all of them again.
-            let next = games
-                .iter()
-                .position(|g| *g == self.game)
-                .map_or(Some(0), |i| Some(i + 1))
-                .and_then(|i| games.get(i))
-                .map_or(String::new(), |g| (*g).to_owned());
-            if button(
-                ui,
-                rect(998. + dx, 154., 202., 38.),
-                label,
-                !self.game.is_empty(),
-            ) {
-                self.game = next;
+            let name = |g: &str| if g.is_empty() { "No game" } else { g }.to_owned();
+            let mut choices = vec![bloom::Choice::new(
+                "All games",
+                self.clips.len().to_string(),
+                self.game.is_none(),
+            )];
+            choices.extend(games.iter().map(|(g, n)| {
+                bloom::Choice::new(name(g), n.to_string(), self.game.as_ref() == Some(g))
+            }));
+            let label = self.game.as_deref().map_or("All games".into(), name);
+            let place = rect(998. + dx, 154., 202., 38.);
+            let lit = self.game.is_some();
+            if let Some(i) = bloom::picker(ui, place, &label, lit, 300., &choices) {
+                self.game = i.checked_sub(1).map(|i| games[i].0.clone());
                 self.scroll = 0.;
             }
-        } else {
-            self.game.clear();
         }
         let reel = self.joining.is_none() && self.recovery.is_none() && self.clips.len() > 1;
         if reel {
@@ -1298,8 +1406,8 @@ impl Library {
         if ids.is_empty() {
             let empty = if self.loading.is_some() {
                 "Looking for clips…"
-            } else if favorites || !query.is_empty() || !self.game.is_empty() {
-                "No matches. Clear search or favourites."
+            } else if favorites || !query.is_empty() || self.game.is_some() {
+                "No matches. Clear the search, game or favourites."
             } else {
                 "No clips here yet. Save a replay or choose a folder with MP4 files."
             };
@@ -1447,7 +1555,7 @@ mod tests {
         assert_eq!(lib.matches("rocket", false), [1]);
         lib.sort = Sort::Largest;
         assert_eq!(lib.matches("", false), [1, 0]);
-        lib.game = "Rocket League".into();
+        lib.game = Some("Rocket League".into());
         assert_eq!(lib.matches("", false), [1]);
         assert!(lib.matches("Vesper-2", false).is_empty());
     }

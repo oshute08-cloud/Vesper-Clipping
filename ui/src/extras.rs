@@ -93,8 +93,34 @@ pub fn game(exe: &str) -> String {
         ("minecraft", "Minecraft"),
         ("dota2", "Dota 2"),
         ("eldenring", "Elden Ring"),
+        ("cod", "Call of Duty"),
+        ("modernwarfare", "Call of Duty"),
+        ("blackops", "Call of Duty"),
+        ("pal", "Palworld"),
+        ("marvel", "Marvel Rivals"),
+        ("discovery", "THE FINALS"),
+        ("tslgame", "PUBG"),
+        ("escapefromtarkov", "Escape from Tarkov"),
+        ("rustclient", "Rust"),
+        ("deadbydaylight", "Dead by Daylight"),
+        ("helldivers2", "HELLDIVERS 2"),
+        ("sotgame", "Sea of Thieves"),
+        ("cyberpunk2077", "Cyberpunk 2077"),
+        ("witcher3", "The Witcher 3"),
+        ("rdr2", "Red Dead Redemption 2"),
+        ("destiny2", "Destiny 2"),
+        ("forzahorizon", "Forza Horizon"),
+        ("bf6", "Battlefield 6"),
+        ("bf2042", "Battlefield 2042"),
+        ("haloinfinite", "Halo Infinite"),
+        ("genshinimpact", "Genshin Impact"),
+        ("fivem", "FiveM"),
+        ("among us", "Among Us"),
+        ("aces", "War Thunder"),
     ] {
-        if low.starts_with(start) {
+        // Short names must match the whole word, so "Palia" is not Palworld.
+        let whole = |rest: &str| start.len() > 4 || !rest.starts_with(|c: char| c.is_alphabetic());
+        if low.strip_prefix(start).is_some_and(whole) {
             return name.into();
         }
     }
@@ -115,7 +141,11 @@ pub fn game(exe: &str) -> String {
         }
         last = c;
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut letters = out.chars();
+    letters.next().map_or(String::new(), |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 #[cfg(test)]
@@ -127,7 +157,11 @@ mod tests {
             ("RocketLeague.exe", "Rocket League"),
             ("RainbowSix_DX11.exe", "Rainbow Six Siege"),
             ("HollowKnight.exe", "Hollow Knight"),
-            ("Pal-Win64-Shipping.exe", "Pal"),
+            ("Pal-Win64-Shipping.exe", "Palworld"),
+            ("Palia.exe", "Palia"),
+            ("cod.exe", "Call of Duty"),
+            ("gta5_enhanced.exe", "Grand Theft Auto V"),
+            ("balatro.exe", "Balatro"),
             ("", ""),
         ] {
             assert_eq!(game(exe), name);

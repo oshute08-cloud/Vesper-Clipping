@@ -19,6 +19,9 @@ pub struct Order {
     /// Render a finished video instead of an editable clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<edit::Look>,
+    /// The game the source shows, for the tag of the new video.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub game: String,
 }
 #[derive(Default)]
 pub struct Queue {
@@ -97,7 +100,8 @@ impl Queue {
         {
             let input = serde_json::to_vec(order).expect("serialize export");
             self.note.clear();
-            self.job = Some(join::Job::launch(
+            self.job = Some(join::Job::launch_for(
+                &order.game,
                 ctx,
                 "export",
                 vec![],
@@ -140,6 +144,7 @@ mod tests {
             parts: vec![],
             copy: false,
             look: None,
+            game: String::new(),
         }
     }
     #[test]
