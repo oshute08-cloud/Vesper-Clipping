@@ -192,10 +192,15 @@ fn nonce() -> u128 {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Routes([bool; 3]);
+struct Routes(#[serde(deserialize_with = "per_track")] [bool; TRACKS.len()]);
+impl Routes {
+    fn file() -> PathBuf {
+        library::settings().join("sounds.json")
+    }
+}
 impl Default for Routes {
     fn default() -> Self {
-        Self([true, false, false])
+        Self([true, true, true, false])
     }
 }
 
@@ -307,7 +312,7 @@ pub(super) struct Recorder {
     #[serde(skip)]
     pub mixer: mixer::Editor,
     #[serde(skip)]
-    levels: [i16; 3],
+    levels: [i16; TRACKS.len()],
     pub hotkey: hotkey::Hotkey,
     #[serde(default)]
     pub extras: extras::Extras,
@@ -358,6 +363,9 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    pub fn load_sounds(&mut self) {
+        self.routes = library::read(&Routes::file()).unwrap_or_default();
+    }
     pub fn audio_label(&self) -> String {
         let names: Vec<_> = TRACKS
             .iter()
@@ -371,7 +379,8 @@ impl Recorder {
         }
     }
     pub fn audio_panel(&mut self, ui: &mut Ui, area: Rect) {
-        let width = (area.width() - 16.) / 3.;
+        let count = TRACKS.len() as f32;
+        let width = (area.width() - 8. * (count - 1.)) / count;
         for (i, name) in TRACKS.iter().enumerate() {
             let x = area.left() + (width + 8.) * i as f32;
             let enabled = self.routes.0[i];
@@ -422,6 +431,10 @@ impl Recorder {
                 enabled,
             ) {
                 self.routes.0[i] = !enabled;
+                if !cfg!(test) && library::store(&Routes::file(), &self.routes).is_err() {
+                    self.feedback =
+                        Some((Instant::now(), "Could not save audio preferences".into()));
+                }
             }
         }
     }
@@ -674,7 +687,7 @@ impl Recorder {
         }
         .into();
         self.active = true;
-        self.levels = [-2; 3];
+        self.levels = [-2; TRACKS.len()];
         self.armed = false;
         self.saved = 0;
         self.latest.clear();
@@ -962,7 +975,7 @@ impl Recorder {
                 }
                 "recovering" => {
                     self.armed = false;
-                    self.levels = [-2; 3];
+                    self.levels = [-2; TRACKS.len()];
                     self.status = "Reconnecting to game · Replay will refill".into();
                 }
                 "armed" => {
@@ -2305,7 +2318,7 @@ mod tests {
                 follow: true,
             },
             hotkey: hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap(),
-            routes: Routes([false; 3]),
+            routes: Routes([false; TRACKS.len()]),
             ..Default::default()
         };
         r.tick(&ctx, true, owner as usize);

@@ -77,7 +77,20 @@ const WHITE: Color32 = Color32::from_gray(242);
 const MUTED: Color32 = Color32::from_gray(181);
 const LINE: Color32 = Color32::from_gray(60);
 const TABS: [&str; 5] = ["Home", "Library", "Capture", "Studio", "Live"];
-const TRACKS: [&str; 3] = ["Game", "Mic", "Discord"];
+const TRACKS: [&str; 4] = ["Game", "Mic", "Discord", "Media"];
+/// Read a value for each track. Files from before a track existed are shorter.
+fn per_track<'de, D, T>(from: D) -> Result<[T; TRACKS.len()], D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default + Copy,
+{
+    let read = <Vec<T> as serde::Deserialize>::deserialize(from)?;
+    let mut values = [T::default(); TRACKS.len()];
+    for (to, from) in values.iter_mut().zip(read) {
+        *to = from;
+    }
+    Ok(values)
+}
 const RATES: [u16; 5] = [30, 60, 120, 144, 240];
 
 // egui 0.31 transforms painting and hit testing, but leaves AccessKit nodes in
@@ -361,7 +374,7 @@ struct App {
     notice: String,
     favorite_only: bool,
     query: String,
-    live_tracks: [bool; 3],
+    live_tracks: [bool; TRACKS.len()],
     fps: usize,
     recording: bool,
     #[serde(skip)]
@@ -477,7 +490,7 @@ impl App {
             notice: String::new(),
             favorite_only: false,
             query: String::new(),
-            live_tracks: [true; 3],
+            live_tracks: [true; TRACKS.len()],
             fps: 2,
             recording: false,
             playing: false,
@@ -1327,7 +1340,7 @@ impl App {
                 return;
             }
             for (i, name) in TRACKS.iter().enumerate() {
-                let track = 250. + dx / 3.;
+                let track = 180. + dx / 4.;
                 let x = 48. + i as f32 * (track + 29.);
                 let on = if output == Output::Capture {
                     &mut self.demo.tracks[i]
@@ -1346,7 +1359,7 @@ impl App {
                     ui.painter().rect_filled(
                         rect(x + track / 25. * k as f32, 731. + dy, track / 25. - 4., 15.),
                         2,
-                        if *on && k < [18, 8, 13][i] {
+                        if *on && k < [18, 8, 13, 5][i] {
                             MUTED
                         } else {
                             LINE
@@ -1625,7 +1638,7 @@ impl App {
             if row(
                 ui,
                 944. + dx,
-                236. + j as f32 * 57.,
+                236. + j as f32 * 51.,
                 name,
                 if c.tracks[j] { "On" } else { "Muted" },
             ) {
@@ -2832,6 +2845,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.recorder.profile = recorder::Profile::load();
                     app.recorder.priority = recorder::Priority::load();
                     app.recorder.automation = detect::Automation::load();
+                    app.recorder.load_sounds();
                     app.recorder.mix = mixer::Mix::load();
                     app.recorder.layouts = framing::Layouts::load();
                 }

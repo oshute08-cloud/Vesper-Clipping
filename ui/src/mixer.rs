@@ -10,8 +10,9 @@ struct Input {
 #[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Mix {
     input: Option<Input>,
-    // None preserves the automatic Game/Discord balance.
-    gains: [Option<u16>; 3],
+    // None preserves the automatic balance beside a game.
+    #[serde(deserialize_with = "per_track")]
+    gains: [Option<u16>; TRACKS.len()],
 }
 
 impl Mix {
@@ -148,9 +149,9 @@ impl Editor {
         };
         text(ui, x, y + 130., hint, 17., color);
         for (i, name) in TRACKS.iter().enumerate() {
-            let top = y + 157. + i as f32 * 52.;
+            let top = y + 153. + i as f32 * 46.;
             let gain = &mut mix.gains[i];
-            let value = gain.unwrap_or(if game && i == 2 { 50 } else { 100 });
+            let value = gain.unwrap_or(if game && i >= 2 { 50 } else { 100 });
             text(ui, x, top + 20., *name, 19., WHITE);
             let track = rect(x + 120., top + 5., end - x - 412., 30.);
             let response = ui
@@ -198,5 +199,17 @@ impl Editor {
             return library::store(&library::settings().join("mix.json"), mix).is_ok();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn levels_from_before_media_keep_the_microphone() {
+        let old = r#"{"input":{"id":"a","name":"Desk mic"},"gains":[80,null,40]}"#;
+        let mix: Mix = serde_json::from_str(old).unwrap();
+        assert_eq!(mix.gains, [Some(80), None, Some(40), None]);
+        assert_eq!(mix.input.unwrap().name, "Desk mic");
     }
 }

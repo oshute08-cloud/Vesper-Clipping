@@ -165,8 +165,8 @@ fn keyboard_only_save_edit_queue_and_cancel() {
         press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
     }
     press(&ctx, &mut app, Key::Space, Modifiers::NONE);
-    assert_eq!(app.demo.clips[0].tracks, [true, false, true]);
-    for _ in 0..2 {
+    assert_eq!(app.demo.clips[0].tracks, [true, false, true, true]);
+    for _ in 0..3 {
         press(&ctx, &mut app, Key::Tab, Modifiers::NONE);
     }
     press(&ctx, &mut app, Key::Space, Modifiers::NONE);

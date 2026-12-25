@@ -41,7 +41,7 @@ pub struct Clip {
     pub id: u64,
     pub title: String,
     pub seconds: f32,
-    pub tracks: [bool; 3],
+    pub tracks: [bool; 4],
     pub scene: Scene,
     pub favorite: bool,
     pub cursor: f32,
@@ -49,7 +49,7 @@ pub struct Clip {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Sample {
     pub clip: u64,
-    pub tracks: [bool; 3],
+    pub tracks: [bool; 4],
     pub seconds: f32,
     pub start: f32,
 }
@@ -61,7 +61,7 @@ pub struct Demo {
     pub enabled: bool,
     pub low_space: bool,
     pub camera_connected: bool,
-    pub tracks: [bool; 3],
+    pub tracks: [bool; 4],
     pub clips: Vec<Clip>,
     pub jobs: Vec<Sample>,
     scenes: [Scene; 2],
@@ -76,7 +76,7 @@ impl Default for Demo {
             enabled: true,
             low_space: false,
             camera_connected: true,
-            tracks: [true; 3],
+            tracks: [true; 4],
             clips: Vec::new(),
             jobs: Vec::new(),
             scenes: [Scene::default(); 2],

@@ -59,7 +59,12 @@ pub fn find(names: &[String], waves: &[Vec<u8>], most: usize) -> Vec<Moment> {
         tracks
             .iter()
             .map(|(name, s)| {
-                let weight = if *name == "Discord" { 0.7 } else { 1. };
+                let weight = match *name {
+                    "Discord" => 0.7,
+                    // A loud song is not a moment.
+                    "Media" => 0.,
+                    _ => 1.,
+                };
                 weight * s.get(i).copied().unwrap_or(0.)
             })
             .sum::<f32>()
@@ -78,7 +83,7 @@ pub fn find(names: &[String], waves: &[Vec<u8>], most: usize) -> Vec<Moment> {
         }
         let loud: Vec<&str> = tracks
             .iter()
-            .filter(|(_, s)| s.get(i).is_some_and(|v| *v >= 1.2))
+            .filter(|(name, s)| *name != "Media" && s.get(i).is_some_and(|v| *v >= 1.2))
             .map(|(name, _)| match *name {
                 "Mic" => "voice",
                 "Discord" => "friends",

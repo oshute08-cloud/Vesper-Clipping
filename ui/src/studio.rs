@@ -347,7 +347,13 @@ fn usual_weights(names: &[String]) -> Vec<f32> {
     let game = names.iter().any(|n| n == "Game");
     names
         .iter()
-        .map(|n| if game && n == "Discord" { 0.5 } else { 1. })
+        .map(|n| {
+            if game && (n == "Discord" || n == "Media") {
+                0.5
+            } else {
+                1.
+            }
+        })
         .collect()
 }
 /// Ask the exporter how loud each track is in the recorded Mix.

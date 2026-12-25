@@ -75,8 +75,8 @@ class AudioTests(unittest.TestCase):
             t.live = True
             audio = sound.Audio()
             audio.tracks.append(t)
-            self.assertEqual(audio.meters(),'100 -2 -2')
-            self.assertEqual(audio.meters(),'0 -2 -2')
+            self.assertEqual(audio.meters(),'100 -2 -2 -2')
+            self.assertEqual(audio.meters(),'0 -2 -2 -2')
 
     def test_disabled_routes_do_not_activate(self):
         from unittest.mock import patch
@@ -84,7 +84,7 @@ class AudioTests(unittest.TestCase):
             audio = sound.Audio()
             audio.start('irrelevant',0,0,0)
             popen.assert_not_called()
-            self.assertEqual(audio.meters(),'-2 -2 -2')
+            self.assertEqual(audio.meters(),'-2 -2 -2 -2')
 
     @unittest.skipUnless(os.name=='nt' and replay.FF.exists(), 'requires Windows FFmpeg')
     def test_isolated_mux(self):
@@ -94,7 +94,7 @@ class AudioTests(unittest.TestCase):
             '-c:v','libx264','-preset','ultrafast','-bf','0','-g','120','-f','h264','pipe:1'],
             timeout=15,creationflags=replay.HIDDEN)
         tracks={}
-        for name,freq in zip(sound.ROUTES,[440,880,1320]):
+        for name,freq in zip(sound.ROUTES,[440,880,1320,1760]):
             data = bytearray()
             for i in range(400*frames):
                 sample = int(4000*math.sin(2*math.pi*i*freq/48000))
@@ -103,18 +103,18 @@ class AudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'clip.mp4'
             result=replay.mux(io.BytesIO(raw),len(raw),path,frames,tracks=tracks)
-            self.assertEqual(result['tracks'],['Mix','Game','Mic','Discord'])
+            self.assertEqual(result['tracks'],['Mix','Game','Mic','Discord','Media'])
             self.assertEqual(result['grid_errors'],0)
-            for index in range(4):
+            for index in range(5):
                 data=sp.check_output([replay.FF,'-v','error','-i',path,'-map',f'0:a:{index}',
                     '-ac','1','-f','s16le','pipe:1'],timeout=10,creationflags=replay.HIDDEN)
                 samples=memoryview(data).cast('h')[4800:9600]
-                for j,hz in enumerate((440,880,1320),1):
+                for j,hz in enumerate((440,880,1320,1760),1):
                     level=abs(sum(s*math.sin(2*math.pi*i*hz/48000) for i,s in enumerate(samples)))/2400
                     self.assertEqual(level>1000,index in (0,j),(index,hz,level))
                     if index == 0 and j == 1:
                         game = level
-                    if index == 0 and j == 3:
+                    if index == 0 and j >= 3:
                         self.assertAlmostEqual(level/game, .5, delta=.06)
-                    if index == j == 3:
+                    if index == j >= 3:
                         self.assertGreater(level, 3300)

@@ -12,7 +12,7 @@ from replay import validate_clip, PROBE, HIDDEN
 from sound import ROUTES
 
 PARTIAL = re.compile(r'\.((?:Vesper|Recording-[0-9]{1,39})-[0-9]{1,39}-([0-9]{1,10}))-v1-([0-9]{1,5})-'
-                     r'(30|60|120|144|240)-([0-7])-[0-9a-f]{32}\.partial')
+                     r'(30|60|120|144|240)-([0-9]|1[0-5])-[0-9a-f]{32}\.partial')
 
 
 def publish(path, match):

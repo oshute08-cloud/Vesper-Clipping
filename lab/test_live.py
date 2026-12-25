@@ -159,6 +159,8 @@ class LiveTests(unittest.TestCase):
         at = clock()+RATE//10
         track.append(at*10000000//RATE, 0, 0, loud, 4096)
         self.assertTrue(any(track.recent(at, 480)))
+        # The silence between two sources is not missing sound.
+        self.assertEqual(track.cut(at-4000, 4480)[1], 0)
 
     def test_a_long_stream_survives_many_refusals(self):
         """Each drop is followed by refusals until the old connection ends."""

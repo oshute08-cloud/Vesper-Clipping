@@ -13,7 +13,6 @@ const SERVICES: [(&str, &str); 4] = [
     ("Custom", "custom"),
 ];
 const RATES: [(&str, u32); 3] = [("4.5 Mbps", 4500), ("6 Mbps", 6000), ("8 Mbps", 8000)];
-const SOUNDS: [&str; 3] = ["Game", "Mic", "Discord"];
 /// Time to change your mind after pressing Go live.
 const COUNTDOWN: Duration = Duration::from_secs(5);
 const MONITOR: [usize; 2] = [480, 270];
@@ -63,7 +62,8 @@ struct Setup {
     /// Servers for Kick and Custom, which differ for each account.
     servers: [String; 2],
     kilobits: u32,
-    sounds: [bool; 3],
+    #[serde(deserialize_with = "per_track")]
+    sounds: [bool; TRACKS.len()],
 }
 impl Default for Setup {
     fn default() -> Self {
@@ -71,8 +71,9 @@ impl Default for Setup {
             service: 0,
             servers: Default::default(),
             kilobits: 6000,
-            // Friends in a voice chat did not agree to be on a stream.
-            sounds: [true, true, false],
+            // Friends in a voice chat did not agree to be on a stream, and
+            // music can get one muted.
+            sounds: [true, true, false, false],
         }
     }
 }
@@ -327,11 +328,20 @@ impl Air {
             service: service.into(),
             server: self.setup.server().into(),
             kilobits: self.setup.kilobits,
-            routes: SOUNDS
+            routes: TRACKS
                 .iter()
                 .zip(self.setup.sounds)
                 .filter(|(_, on)| *on)
-                .map(|(name, _)| ((*name).into(), if *name == "Discord" { 60 } else { 100 }))
+                .map(|(name, _)| {
+                    (
+                        (*name).into(),
+                        if matches!(*name, "Discord" | "Media") {
+                            60
+                        } else {
+                            100
+                        },
+                    )
+                })
                 .collect(),
             scene,
             hide: false,
@@ -532,8 +542,8 @@ impl Air {
             }
         }
         text(u, x, 377., "Sound", 17., MUTED);
-        for (i, name) in SOUNDS.iter().enumerate() {
-            let r = rect(x + 92. + i as f32 * 104.5, 359., 99., 36.);
+        for (i, name) in TRACKS.iter().enumerate() {
+            let r = rect(x + 76. + i as f32 * 82., 359., 78., 36.);
             if button(u, r, *name, self.setup.sounds[i]) {
                 self.setup.sounds[i] = !self.setup.sounds[i];
             }

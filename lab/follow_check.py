@@ -138,7 +138,7 @@ def main():
         pump(2)
         signal(session, 'save')
         start = time.monotonic()
-        while not any(e.startswith('ready ') for e in events()):
+        while not events()[0].startswith('live 1 '):
             if time.monotonic()-start > 20:
                 raise RuntimeError(f'No clip: {events()}')
             pump(.05)
@@ -180,6 +180,9 @@ def main():
     long = [name for name, count in spans(frames) if count >= FPS//2]
     order = [n for i, n in enumerate(long) if not i or long[i-1] != n]
     # The PC is heard on the desktop at the start, never during the first game.
+    audio = report['clips'][0]['audio']['Game']
+    print(audio)
+    assert audio['padded'] < 4800, audio
     heard = [i for i, level in enumerate(sound) if level > 20]
     assert not report['reconnections'] and not native['switch_failures']
     assert order == ['desktop', 'game', 'desktop', 'game', 'desktop', 'game'], order

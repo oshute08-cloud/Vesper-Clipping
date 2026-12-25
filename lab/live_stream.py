@@ -18,12 +18,12 @@ import time
 import uuid
 
 from rtmp import Publisher
+from sound import ROUTES
 
 BIN = Path(__file__).resolve().parent.parent/'target'/'release'
 FFMPEG = Path(__file__).resolve().parent.parent/'.tools'/'ffmpeg.exe'
 HIDDEN = getattr(sp, 'CREATE_NO_WINDOW', 0)
 RATE = 48000
-ROUTES = ('Game', 'Mic', 'Discord')
 # 40 ms of 16-bit stereo.
 CHUNK = RATE//25
 SERVERS = {

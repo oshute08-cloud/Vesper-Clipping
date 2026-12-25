@@ -24,7 +24,7 @@ import smart_cut
 from join_parts import (ENCODE, FLAGS, LOCAL, cancelled, checkpoint, monitor, require, run, stamp,
                         streams, validate_grid)
 from replay import FF, PROBE
-from sound import RATE, ROUTES
+from sound import QUIETER, RATE, ROUTES
 
 MOST_SPANS = 64
 
@@ -39,7 +39,7 @@ def recorded_mix(path, names):
     The mixer levels used while recording are not stored in the clip. Without
     them a rebuilt Mix would change tracks that the edit left alone.
     """
-    weights = [.5 if name == 'Discord' and 'Game' in names else 1. for name in names]
+    weights = [.5 if name in QUIETER and 'Game' in names else 1. for name in names]
     tracks = []
     for i, name in enumerate(['Mix', *names]):
         # Average both sides explicitly. FFmpeg's own downmix changes the level.

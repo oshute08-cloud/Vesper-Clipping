@@ -93,6 +93,6 @@ fn approved_walkthrough_keeps_live_drafts_and_saved_audio_separate() {
     let sample = &app.demo.jobs[0];
     assert_eq!(sample.clip, app.demo.clips[0].id);
     assert_eq!(sample.seconds, 3.);
-    assert_eq!(sample.tracks, [true, false, true]);
-    assert_eq!(app.demo.clips[1].tracks, [true; 3]);
+    assert_eq!(sample.tracks, [true, false, true, true]);
+    assert_eq!(app.demo.clips[1].tracks, [true; TRACKS.len()]);
 }

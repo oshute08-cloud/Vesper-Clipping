@@ -24,3 +24,16 @@ Each active source has a WASAPI helper tied to both the capture worker and Pytho
 - Run `py -3.12 -B lab/playback_probe.py <vesper-ui-test-exe>` with the executable from `cargo test -p vesper-ui --no-run`. The probe uses the production audio muxer and process-only loopback to check each isolated tone and both initial and reselected Mix for Game/Mic, Game/Mic/Discord and Game/Discord.
 - The desktop counter test saved 185 video frames and 74,000 Game samples in session 1798036495993432700. The counter has no intended sound. The separate desktop playback test exercises seek, pause, fullscreen sizing and Esc on a silent Siege recording.
 - Live mic and Discord conversations were not recorded for testing. Long-run drift, endpoint recovery, real simultaneous route isolation, FilmCraft edits and gameplay cost still need validation. This implementation encodes AAC at save time. The new PCM3 helper fits device positions against QPC over up to 32 observations per route, falls back to timestamp error for zero-position loopback, limits correction to ±250 ppm and ramps in for 5 ms after a reset. The report includes correction counts, fitted ppm and reconnects. These settings are provisional. Verify injected drift, unplug, process restarts, saved mix levels, the FilmCraft workflow and 30-minute sync before accepting M3. Continuous AAC encoding remains open.
+
+## Media, and sound without a game · 25 December 2026
+
+There are four sources: **Game**, **Mic**, **Discord** and **Media**. A new installation starts with the first three on and Media off. The choice is kept in `%LOCALAPPDATA%/Vesper/sounds.json`.
+
+- **Media** holds music players, video players and browsers, all of those that are open at once. `lab/crowd.h` has the list. It is mixed at half level beside a game, like Discord, until you set a level.
+- **Game** holds the selected game. With no game open it holds every other program, but never Discord or anything on the Media list. A switch that is off keeps its sound out of the clip.
+- Discord in a browser counts as Media.
+- A program is found by its Windows sound session, checked twice a second. A program that opens a session and plays at once can lose its first half second. Windows' own notification sounds and Explorer are left out.
+- Windows can only capture a program together with everything it started. A program that started Discord or a player is therefore left out of the Game source.
+- Media is a separate track in the clip and is off for streams.
+
+`lab/crowd_check.py` plays four tones from programs named Spotify, chrome, Discord and SomeTool. On 25 December 2026 each source heard only its own, with the others at least 70 dB lower.

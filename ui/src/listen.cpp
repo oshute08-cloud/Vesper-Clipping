@@ -24,7 +24,7 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
-constexpr int RATE=48000, MOST=3;
+constexpr int RATE=48000, MOST=4;
 
 struct Piece { int64_t from, to, rise[MOST], fall[MOST]; };  // Source samples.
 struct Plan {

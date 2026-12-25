@@ -10,7 +10,9 @@ import time
 import uuid
 
 RATE = 48000
-ROUTES = ('Game', 'Mic', 'Discord')
+# New routes go last. Unfinished files name their routes by position.
+ROUTES = ('Game', 'Mic', 'Discord', 'Media')
+QUIETER = ('Discord', 'Media')
 # No console host process for each hidden helper.
 DETACHED = getattr(sp, 'DETACHED_PROCESS', 0)
 # A save can wait behind another one. Keep the older audio only while it may.
@@ -36,6 +38,7 @@ class Track:
         # The process that fills this track. Another one takes over once
         # it is connected, so changing the source leaves no real gap.
         self.child = self.next = None
+        self.handover = False
         # Sound of the whole PC, while no game is open. Never streamed.
         self.system = False
         self.private = 0
@@ -56,6 +59,7 @@ class Track:
                 ct.windll.kernel32.QueryPerformanceCounter(ct.byref(count))
                 ct.windll.kernel32.QueryPerformanceFrequency(ct.byref(rate))
                 self.private = count.value*RATE//rate.value
+            self.handover = self.child is not None
             self.child, self.system = child, system
 
     def append(self, stamp, position, flags, data, peak=None):
@@ -67,6 +71,14 @@ class Track:
         start = (stamp*RATE+5000000)//10000000
         count = len(data)//4
         with self.lock:
+            if self.handover:
+                # Nothing plays between two sources. That is not lost sound.
+                self.handover = False
+                gap = start-self.end
+                if self.packets and 0 < gap < 5*RATE:
+                    self.packets.append((self.end, 0, bytes(gap*4)))
+                    self.buffered += gap*4
+                    self.end = start
             if self.packets:
                 prev, pos, pcm = self.packets[-1]
                 # Some process loopbacks return a fixed zero device position.
@@ -379,9 +391,9 @@ def inputs(tracks):
             sources = ''.join(f'[{i}:a]' for i in range(1,len(names)+1))
             # Keep isolated tracks untouched. Leave room for game sounds when
             # voice chat is present in the default mix.
-            defaults = (100, 100, 50 if 'Game' in names else 100)
+            defaults = tuple(50 if 'Game' in names and n in QUIETER else 100 for n in ROUTES)
             values = os.environ.get('VESPER_MIX', '').split(',')
-            if len(values) == 3:
+            if len(values) == len(ROUTES):
                 defaults = tuple(int(v) if v.isascii() and v.isdigit() and len(v)<=3
                                  and int(v)<=200 else default
                                  for v, default in zip(values, defaults))
