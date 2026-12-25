@@ -817,6 +817,11 @@ mod tests {
     }
     #[test]
     fn a_cleaned_voice_keeps_its_place() {
+        // A fresh checkout has no FFmpeg yet.
+        if !ffmpeg().is_file() {
+            eprintln!("Skipped: FFmpeg is not in .tools");
+            return;
+        }
         use std::io::Write;
         let folder = Scratch::new(&std::env::temp_dir(), "voice").unwrap();
         // Quiet noise with a loud burst from 1.0 to 1.4 seconds.
