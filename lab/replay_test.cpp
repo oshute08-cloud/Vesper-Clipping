@@ -34,9 +34,9 @@ Bytes packet(Slot slot, unsigned gen) {
 }
 
 void exercise() {
-    static_assert(canCatchUp(4,120) && canCatchUp(30,120) && !canCatchUp(31,120));
-    static_assert(canCatchUp(7,30) && !canCatchUp(8,30));
-    static_assert(canCatchUp(60,240) && !canCatchUp(61,240));
+    static_assert(canCatchUp(4,120) && canCatchUp(240,120) && !canCatchUp(241,120));
+    static_assert(canCatchUp(60,30) && !canCatchUp(61,30));
+    static_assert(canCatchUp(480,240) && !canCatchUp(481,240) && !canCatchUp(-1,240));
     History h(32,1000000,32);
     std::mt19937 rng(124);
     struct Check { Clip pin; Bytes expected; };

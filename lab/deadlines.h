@@ -106,8 +106,7 @@ public:
         Tick current = ((t-origin+1)*rate-1)/frequency;
         // After brief scheduler delays submit the outstanding slots in order.
         // Each slot still uses its own eligibility cutoff. Never compress time.
-        if (!trace && current>next && (patient ? replay::canCatchUpSwitch(current-next,rate)
-                                               : replay::canCatchUp(current-next,rate))) {
+        if (!trace && current>next && replay::canCatchUp(current-next,rate)) {
             current=next;
         }
         if (repeat && current != next) throw std::runtime_error("Capture deadline missed");
@@ -137,7 +136,7 @@ public:
         // In selected-window mode retain the last GPU input for slower games.
         // A pending future candidate overwrites its texture, so never reuse it.
         if (repeat && best < 0 && previous >= 0 && !candidates[previous] &&
-            (patient || stampLimit(due)-lastStamp < (trace ? 5000000 : 10000000)) && encoder && (!trace || encoder->available())) {
+            (patient || stampLimit(due)-lastStamp < (trace ? 5000000 : replay::FROZEN)) && encoder && (!trace || encoder->available())) {
             (shown ? *shown : gpu).submit(static_cast<unsigned>(previous),encoder->index());
             ++submits;
             encoder->encode(current);

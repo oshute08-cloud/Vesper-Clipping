@@ -72,6 +72,11 @@ struct Progress {
     control: Option<std::process::ChildStdin>,
 }
 impl Job {
+    /// The latest message, and the worker's result once it is done.
+    pub fn report(&self) -> (String, Option<i32>) {
+        let progress = self.0.lock().unwrap();
+        (progress.message.clone(), progress.code)
+    }
     pub fn status(&self) -> (String, bool) {
         let state = self.0.lock().unwrap();
         (state.message.clone(), state.done)
@@ -127,10 +132,8 @@ impl Job {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let run = || -> io::Result<i32> {
-                let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                    .join(r"Python\pythoncore-3.12-64\python.exe");
                 input.push(b'\n');
-                let mut child = Command::new(python)
+                let mut child = Command::new(recorder::python())
                     .creation_flags(
                         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
                             | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,

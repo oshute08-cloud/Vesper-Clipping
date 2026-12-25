@@ -44,6 +44,11 @@ impl Session {
     }
 }
 
+/// Start with plain settings when a saved one causes trouble.
+pub fn safe_mode() -> bool {
+    std::env::args_os().any(|arg| arg == "--safe-mode")
+}
+
 fn measuring() -> bool {
     std::env::args_os().any(|arg| arg == "--measure-draws")
 }
@@ -76,6 +81,9 @@ pub fn run() -> io::Result<()> {
         .stdout(Stdio::piped());
     if measuring() {
         command.arg("--measure-draws");
+    }
+    if safe_mode() {
+        command.arg("--safe-mode");
     }
     let tray = Tray::register()?;
     loop {
@@ -239,7 +247,7 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     for (p, c) in d
         .szTip
         .iter_mut()
-        .zip("Vesper demo · Click to restore · Right-click for options".encode_utf16())
+        .zip("Vesper · Click to restore · Right-click for options".encode_utf16())
     {
         *p = c;
     }

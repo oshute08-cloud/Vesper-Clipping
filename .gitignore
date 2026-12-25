@@ -13,3 +13,4 @@
 *.key
 .vs/
 __pycache__/
+/dist/

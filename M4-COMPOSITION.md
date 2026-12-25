@@ -40,7 +40,7 @@ Each of three Live scenes holds a position, size, mirror choice, game switch, fr
 
 The Live viewer uses a second subscription scoped to the worker PID. It receives the whole selected game surface before the clip image is drawn. When a clip image is enabled, only fresh inputs can be shared with Live because a repeated input already contains the logo. Without a clip image the copy follows encoder submission. The UI samples the shared texture on its own D3D11 device, draws the optional mirrored webcam into a 1920 × 1080 preview at a target of 30 fps and keeps the game pixels on the GPU. Camera data is uploaded only on new frames. No Live scene pixels return to the encoder.
 
-This is an offline preview. It does not transmit, record camera video, open a microphone, or write into the clip pipeline. The reader prefers 640 × 480 at 30 fps and accepts native modes up to 1280 × 720. It requests RGB32 conversion and keeps one latest frame for a CPU upload to the UI. Unsupported formats, stalls and lost devices require a manual restart. This path has separate CPU and GPU costs when running. Direct GPU camera acquisition and stream output remain pending.
+The scene preview itself does not transmit (see [Live](M6-LIVE.md) for streaming). It does not record camera video, open a microphone, or write into the clip pipeline. The reader prefers 640 × 480 at 30 fps and accepts native modes up to 1280 × 720. It requests RGB32 conversion and keeps one latest frame for a CPU upload to the UI. Unsupported formats, stalls and lost devices require a manual restart. This path has separate CPU and GPU costs when running. Direct GPU camera acquisition and stream output remain pending.
 
 ## Segmented recording
 

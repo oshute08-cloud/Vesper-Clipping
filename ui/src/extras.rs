@@ -1,0 +1,156 @@
+//! Optional shortcuts and sounds around a capture session. All off until the
+//! user sets them. The capture supervisor in lab/extras.py does the work.
+use super::hotkey::Hotkey;
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+/// Names in the interface, for the supervisor, and a suggested key.
+pub const ACTIONS: [(&str, &str, Hotkey); 5] = [
+    ("Short clip", "short", Hotkey(0x175)),
+    ("Start or stop recording", "record", Hotkey(0x176)),
+    ("Bookmark this moment", "mark", Hotkey(0x177)),
+    ("Mute microphone", "mute", Hotkey(0x178)),
+    ("Screenshot", "shot", Hotkey(0x174)),
+];
+pub const LENGTHS: [u32; 4] = [10, 15, 20, 30];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extras {
+    pub keys: [Option<Hotkey>; 5],
+    pub short: u32,
+    pub chime: bool,
+}
+impl Default for Extras {
+    fn default() -> Self {
+        Self {
+            keys: [None; 5],
+            short: 15,
+            chime: false,
+        }
+    }
+}
+impl Extras {
+    fn file() -> std::path::PathBuf {
+        super::library::settings().join("extras.json")
+    }
+    pub fn load() -> Self {
+        let mut read: Self = super::library::read(&Self::file()).unwrap_or_default();
+        if !LENGTHS.contains(&read.short) {
+            read.short = 15;
+        }
+        read
+    }
+    pub fn save(&self) -> bool {
+        cfg!(test) || super::library::store(&Self::file(), self).is_ok()
+    }
+    /// Whether another action, or the clip shortcut, already has this key.
+    pub fn taken(&self, slot: usize, key: Hotkey) -> bool {
+        self.keys
+            .iter()
+            .enumerate()
+            .any(|(i, k)| i != slot && *k == Some(key))
+    }
+    /// The next length in the list.
+    pub fn longer(&mut self) {
+        let at = LENGTHS.iter().position(|s| *s == self.short).unwrap_or(0);
+        self.short = LENGTHS[(at + 1) % LENGTHS.len()];
+    }
+    pub fn configure(&self, command: &mut Command, clip: Hotkey, exe: &str) {
+        let keys: Vec<_> = ACTIONS
+            .iter()
+            .zip(self.keys)
+            .filter_map(|((_, name, _), key)| {
+                let key = key.filter(|k| *k != clip)?;
+                Some(format!("{name}={}", key.0))
+            })
+            .collect();
+        command
+            .env("VESPER_KEYS", keys.join(","))
+            .env("VESPER_SHORT", self.short.to_string())
+            .env("VESPER_CHIME", if self.chime { "1" } else { "0" })
+            .env("VESPER_GAME", game(exe))
+            .env("VESPER_NOTES", super::details::notes_file());
+    }
+}
+
+/// A readable game name from its program file.
+pub fn game(exe: &str) -> String {
+    let stem = exe.rsplit_once('.').map_or(exe, |(stem, _)| stem);
+    let low = stem.to_lowercase();
+    for (start, name) in [
+        ("rocketleague", "Rocket League"),
+        ("rainbowsix", "Rainbow Six Siege"),
+        ("valorant", "VALORANT"),
+        ("cs2", "Counter-Strike 2"),
+        ("fortniteclient", "Fortnite"),
+        ("r5apex", "Apex Legends"),
+        ("gta5", "Grand Theft Auto V"),
+        ("league of legends", "League of Legends"),
+        ("overwatch", "Overwatch"),
+        ("robloxplayer", "Roblox"),
+        ("javaw", "Minecraft"),
+        ("minecraft", "Minecraft"),
+        ("dota2", "Dota 2"),
+        ("eldenring", "Elden Ring"),
+    ] {
+        if low.starts_with(start) {
+            return name.into();
+        }
+    }
+    let mut stem = stem;
+    for end in ["-Win64-Shipping", "-WinGDK-Shipping", "_x64", "_Win64"] {
+        stem = stem.strip_suffix(end).unwrap_or(stem);
+    }
+    let mut out = String::new();
+    let mut last = ' ';
+    for c in stem.chars() {
+        if c == '_' || c == '-' {
+            out.push(' ');
+        } else {
+            if c.is_uppercase() && last.is_lowercase() {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+        last = c;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn games_get_readable_names() {
+        for (exe, name) in [
+            ("RocketLeague.exe", "Rocket League"),
+            ("RainbowSix_DX11.exe", "Rainbow Six Siege"),
+            ("HollowKnight.exe", "Hollow Knight"),
+            ("Pal-Win64-Shipping.exe", "Pal"),
+            ("", ""),
+        ] {
+            assert_eq!(game(exe), name);
+        }
+    }
+    #[test]
+    fn keys_reach_the_session_without_the_clip_key() {
+        let mut extras = Extras::default();
+        extras.keys[0] = Some(ACTIONS[0].2);
+        extras.keys[2] = Some(Hotkey(0x77));
+        assert!(extras.taken(1, ACTIONS[0].2) && !extras.taken(0, ACTIONS[0].2));
+        let mut command = Command::new("x");
+        extras.configure(&mut command, Hotkey(0x77), "RocketLeague.exe");
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| Some(v?.to_str()?.to_owned()))
+        };
+        assert_eq!(value("VESPER_KEYS").unwrap(), "short=373");
+        assert_eq!(value("VESPER_GAME").unwrap(), "Rocket League");
+        assert_eq!(value("VESPER_SHORT").unwrap(), "15");
+        extras.longer();
+        assert_eq!(extras.short, 20);
+    }
+}

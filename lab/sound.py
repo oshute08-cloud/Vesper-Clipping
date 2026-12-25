@@ -20,7 +20,8 @@ MARGIN = 4
 
 
 class Track:
-    def __init__(self, name, retention=100, longest=None):
+    def __init__(self, name, retention=100, longest=None, muted=None):
+        self.muted = muted
         self.retention = retention
         self.name = name
         self.packets = deque(maxlen=(longest or retention)*200)
@@ -109,12 +110,34 @@ class Track:
                     pcm = source.read(frames*4)
                     if len(pcm) != frames*4:
                         break
+                    if self.muted and self.muted.is_set():
+                        peak = [0]
                     # The mixer dithers a muted stream by one step (-90 dB).
                     if peak and peak[0] <= 1:
                         pcm = self.quiet(len(pcm))
                     self.append(stamp, position, flags, pcm, *peak)
             finally:
                 self.live = self.retrying = False
+
+    def recent(self, start, count):
+        """Like `cut` for the last moments, without looking at older packets."""
+        found = []
+        with self.lock:
+            for stamp, _, data in reversed(self.packets):
+                if stamp+len(data)//4 <= start:
+                    break
+                if stamp < start+count:
+                    found.append((stamp, data))
+        result = bytearray(count*4)
+        cursor = 0
+        for stamp, data in reversed(found):
+            offset = stamp-start
+            begin = max(cursor, offset)
+            end = min(count, offset+len(data)//4)
+            if end > begin:
+                result[begin*4:end*4] = data[(begin-offset)*4:(end-offset)*4]
+                cursor = end
+        return result
 
     def cut(self, start, count):
         with self.lock:
@@ -147,7 +170,9 @@ def pin_microphone(binary):
 
 
 class Audio:
-    def __init__(self, history=60):
+    def __init__(self, history=60, muted=None):
+        # Set while the microphone is muted by its shortcut.
+        self.muted = muted
         self.steady = history+MARGIN
         self.longest = history+SAVE_DELAY
         self.tracks = []
@@ -180,7 +205,7 @@ class Audio:
         for name in ROUTES:
             if name not in os.environ.get('VESPER_AUDIO', '').split(','):
                 continue
-            track = Track(name, self.steady, self.longest)
+            track = Track(name, self.steady, self.longest, self.muted if name == 'Mic' else None)
             self.tracks.append(track)
             if name == 'Mic' and not os.environ.get('VESPER_MIC_ID'):
                 continue

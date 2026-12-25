@@ -20,6 +20,12 @@ try {
     if ($LASTEXITCODE) {throw "Silent render clock build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\audio.cpp /Fo:target\release\audio.obj /Fe:target\release\audio.exe ole32.lib mmdevapi.lib"
     if ($LASTEXITCODE) {throw "Audio capture build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\read_text.cpp /Fo:target\release\read_text.obj /Fe:target\release\read_text.exe windowsapp.lib"
+    if ($LASTEXITCODE) {throw "Text reader build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\stream.cpp /Fo:target\release\stream.obj /Fe:target\release\stream.exe d3d11.lib dxgi.lib d2d1.lib dwrite.lib windowscodecs.lib ole32.lib mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib user32.lib"
+    if ($LASTEXITCODE) {throw "Live program build failed ($LASTEXITCODE)"}
+    & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\enhance.cpp /Fo:target\release\enhance.obj /Fe:target\release\enhance.exe d3d11.lib dxgi.lib windowsapp.lib d3dcompiler.lib"
+    if ($LASTEXITCODE) {throw "Picture tool build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\chart.cpp /Fo:target\release\chart.obj /Fe:target\release\chart.exe d3d11.lib windowsapp.lib d3dcompiler.lib"
     if ($LASTEXITCODE) {throw "Chart build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\replay_test.cpp /Fo:target\release\replay_test.obj /Fe:target\release\replay_test.exe"

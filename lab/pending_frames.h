@@ -6,13 +6,13 @@
 
 namespace replay {
 // Bound continuous catch-up by elapsed time across every supported frame rate.
+// Starting over throws the whole replay away, so a PC that stood still for a
+// moment (a loading game, a driver, a scan) gets repeated pictures instead.
 constexpr bool canCatchUp(int64_t lag, int64_t hz) {
-    return lag >= 0 && lag*4 <= hz;
+    return lag >= 0 && lag <= 2*hz;
 }
-// Opening another source can take longer than an ordinary scheduler delay.
-constexpr bool canCatchUpSwitch(int64_t lag, int64_t hz) {
-    return lag >= 0 && lag <= hz;
-}
+// A game that shows nothing new for this long, in 100 ns, is treated as gone.
+constexpr int64_t FROZEN = 100000000;
 struct Pending {
     int64_t stamp, acquired;
     size_t sample;

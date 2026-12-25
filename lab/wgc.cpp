@@ -173,7 +173,8 @@ int wmain(int argc, wchar_t** argv) try {
     wchar_t enabled[2]{};
     if (continuous && GetEnvironmentVariableW(L"VESPER_CLIP_IMAGE",enabled,2)==1 && enabled[0]==L'1')
         logo=dir/L"overlay.rgba";
-    PreviewSender preview, liveView;
+    PreviewSender preview, liveView, airView;
+    Shutter shutter;
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
     const Tick f = freq.QuadPart;
@@ -181,7 +182,7 @@ int wmain(int argc, wchar_t** argv) try {
     if (!signal->event) winrt::throw_last_error();
     std::shared_ptr<Conversion> conversion;
     std::unique_ptr<SourceSwitch> sources;
-    bool previewReady=false, liveReady=false;
+    bool previewReady=false, liveReady=false, airReady=false, shutterReady=false;
     if (switching) {
         sources = std::make_unique<SourceSwitch>(window,pid,f,interval,hz,gameFirst,
             inspectable.as<dx::Direct3D11::IDirect3DDevice>(),signal,
@@ -191,6 +192,8 @@ int wmain(int argc, wchar_t** argv) try {
                     desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true);
                 if (previewReady) made->subscribe(preview);
                 if (liveReady) made->subscribeLive(liveView);
+                if (airReady) made->subscribeAir(airView);
+                if (shutterReady) made->attach(shutter);
                 return made;
             });
         conversion = sources->first();
@@ -229,6 +232,11 @@ int wmain(int argc, wchar_t** argv) try {
         if (previewReady) conversion->subscribe(preview);
         liveReady=liveView.init(prefix+L"-live",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height});
         if (liveReady) conversion->subscribeLive(liveView);
+        // The stream has its own copy, so opening the preview never disturbs it.
+        airReady=airView.init(prefix+L"-air",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height});
+        if (airReady) conversion->subscribeAir(airView);
+        shutterReady=shutter.init(prefix);
+        if (shutterReady) conversion->attach(shutter);
         // The desktop framing differs from the game layout used above.
         if (switching) conversion->present(sources->desktop());
     }

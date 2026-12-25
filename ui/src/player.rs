@@ -195,10 +195,29 @@ pub struct Player {
     pub fullscreen: bool,
     restore_full: bool,
     last_move: Instant,
+    pub signs: Vec<Sign>,
     /// The frame and track to return to once a reopened clip has loaded.
     restore: Option<(i64, usize)>,
     #[cfg(test)]
     placed: Rect,
+}
+
+/// A place on the timeline worth jumping to.
+pub struct Sign {
+    /// Seconds from the start.
+    pub at: f64,
+    pub label: String,
+    /// Seen or marked, not only guessed from loud sound.
+    pub own: bool,
+}
+impl Sign {
+    pub fn new(at: f64, label: &str, own: bool) -> Self {
+        Self {
+            at,
+            label: label.into(),
+            own,
+        }
+    }
 }
 
 /// Everything needed to reopen a clip where it was, without its decoder.
@@ -282,6 +301,7 @@ impl Player {
             sent: None,
             resume: false,
             speeds: false,
+            signs: vec![],
             error: false,
             fullscreen: false,
             restore_full: false,
@@ -526,7 +546,7 @@ impl Player {
                 let bounds = Rect::from_min_size(Pos2::ZERO, size);
                 let mut canvas = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(bounds));
                 canvas.set_clip_rect(bounds);
-                self.show(&mut canvas, "", false);
+                self.show(&mut canvas, "", 0., false);
             });
     }
     /// Draw the frame inside `area`, keeping its shape. Returns its place on
@@ -562,6 +582,61 @@ impl Player {
     /// Draw the picture and keep the page awake while it changes.
     pub fn stage(&mut self, ui: &Ui, area: Rect) -> Rect {
         let video = self.paint(ui, area);
+        self.pace(ui);
+        video
+    }
+    /// Draw the frame as a finished video will show it: its crop, blurred
+    /// edges and caption. `out` has the video's shape, and `whole` is one when
+    /// the full width stays between blurred edges.
+    pub fn rehearse(&mut self, ui: &Ui, out: Rect, look: &edit::Look, whole: f32) {
+        self.pace(ui);
+        let Some(picture) = self.picture else {
+            return;
+        };
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
+        let put = |r: Rect, radius: u8, id: TextureId, from: Rect, tint: Color32| {
+            p.add(epaint::RectShape::filled(r, radius, tint).with_texture(id, from));
+        };
+        let ratio = out.aspect_ratio();
+        let [x, y, w, h] = look.framed(ratio, whole);
+        // The kept part over the full width. Shorter than the frame when it
+        // holds more than the crop would.
+        let height = out.width() * (h * 9.) / (w * 16.);
+        if height < out.height() - 0.75 {
+            let part = (ratio * 9. / 16.).min(1.);
+            let back = Rect::from_center_size(pos2(x + w * 0.5, y + h * 0.5), vec2(part * h, h));
+            put(out, 12, picture.soft, back, Color32::from_gray(210));
+            let inner = Rect::from_center_size(out.center(), vec2(out.width(), height));
+            put(inner, 0, picture.sharp, rect(x, y, w, h), Color32::WHITE);
+        } else {
+            put(out, 12, picture.sharp, rect(x, y, w, h), Color32::WHITE);
+        }
+        let caption = look.caption.trim();
+        if !caption.is_empty() {
+            let size = out.width().min(out.height()) * 0.052;
+            let font = FontId::proportional(size);
+            let ink = |color| {
+                let mut job = text::LayoutJob::simple(
+                    caption.into(),
+                    font.clone(),
+                    color,
+                    out.width() * 0.86,
+                );
+                job.halign = Align::Center;
+                p.layout_job(job)
+            };
+            let black = ink(Color32::from_black_alpha(190));
+            let top = (out.height() - black.size().y) * look.place as f32 / 100.;
+            let at = pos2(out.center().x, out.top() + top);
+            let edge = (size * 0.07).max(1.);
+            for i in 0..8 {
+                let turn = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
+                p.galley(at + turn * edge, black.clone(), WHITE);
+            }
+            p.galley(at, ink(Color32::WHITE), WHITE);
+        }
+    }
+    fn pace(&self, ui: &Ui) {
         // Follow the display while frames move. An idle clip needs no redraws.
         if self.state == 2 && ui.input(|i| i.focused) {
             ui.ctx().request_repaint();
@@ -573,11 +648,13 @@ impl Player {
         if self.sent.is_some() || self.aim.is_some() {
             ui.ctx().request_repaint();
         }
-        video
     }
-    pub fn show(&mut self, ui: &mut Ui, title: &str, blocked: bool) -> bool {
+    /// `side` is the width kept free at the right, for details about the clip.
+    pub fn show(&mut self, ui: &mut Ui, title: &str, side: f32, blocked: bool) -> bool {
         let full = self.fullscreen;
         let (dx, dy) = extra(ui);
+        let dx = dx - side;
+        let typing = ui.ctx().wants_keyboard_input();
         if ui.input(|i| {
             i.pointer.delta() != Vec2::ZERO || i.pointer.any_down() || !i.keys_down.is_empty()
         }) {
@@ -602,6 +679,7 @@ impl Player {
         let hidden = full && hide && reveal <= 0.;
         let key = |k| {
             !blocked
+                && !typing
                 && ui.input(|i| {
                     i.events.iter().any(|e| {
                         matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. }
@@ -675,6 +753,10 @@ impl Player {
             self.controls(ui, rect(26., 690. + dy, 1348. + dx, 98.), playing, blocked);
         }
         false
+    }
+    /// Go to a place, starting a little earlier to show how it happened.
+    pub fn visit(&mut self, at: f64) {
+        self.seek((at - 2.).max(0.));
     }
     fn keys(&mut self, ui: &mut Ui, blocked: bool) {
         if blocked || ui.ctx().wants_keyboard_input() {
@@ -863,6 +945,44 @@ impl Player {
         );
         p.rect_filled(line(track.left(), at), 4, WHITE);
         p.circle_filled(pos2(at, y), 6. + 2.5 * grow, WHITE);
+        let mut wanted = None;
+        for (i, sign) in self.signs.iter().enumerate() {
+            let c = pos2(place(sign.at * self.fps), y - 14.);
+            let hit = ui
+                .interact(
+                    Rect::from_center_size(c, vec2(14., 14.)),
+                    ui.id().with(("sign", i)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(format!("{} at {}", sign.label, clock(sign.at as f32)));
+            let size = if hit.hovered() { 5.5 } else { 4. };
+            let shape = [
+                vec2(0., -size),
+                vec2(size, 0.),
+                vec2(0., size),
+                vec2(-size, 0.),
+            ]
+            .map(|v| c + v)
+            .to_vec();
+            let fill = if sign.own {
+                WHITE
+            } else {
+                Color32::from_gray(40)
+            };
+            ui.painter().add(Shape::convex_polygon(
+                shape,
+                fill,
+                Stroke::new(1.3_f32, WHITE),
+            ));
+            if hit.clicked() && !blocked {
+                wanted = Some(sign.at);
+            }
+        }
+        if let Some(at) = wanted {
+            self.visit(at);
+        }
+        let p = ui.painter();
         let seconds = (frame / self.fps.max(1.)) as f32;
         let small = FontId::proportional(16.);
         for (x, align, value) in [

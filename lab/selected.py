@@ -10,6 +10,8 @@ import re
 import subprocess as sp
 import threading
 import time
+from extras import Extras
+from live_stream import Air
 from sound import Audio, pin_microphone
 
 from replay import ROOT, BIN, HIDDEN, receive, receive_live, measure_saves
@@ -94,10 +96,13 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
     reason = ''
     phase = ''
     recording = 'part-off'
+    mic = extra_keys = ''
     replay = 'replay-off' if owner and os.environ.get('VESPER_START') == 'record' else 'replay-on'
 
     def event(message):
-        nonlocal latest, saved, reason, phase, recording, replay, view, window
+        nonlocal latest, saved, reason, phase, recording, replay, view, window, mic, extra_keys
+        if extras:
+            extras.hear(message)
         with lock:
             if not owner:
                 with (folder / 'events').open('a', encoding='ascii') as out:
@@ -131,12 +136,21 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 view = message
             if message.startswith('window '):
                 window = message
+            if message in ('mic-muted', 'mic-on'):
+                mic = message
+            if message.startswith('extra-keys '):
+                extra_keys = message
             if message in ('armed', 'stopping', 'recovering'):
                 phase = message
             # Replace a bounded snapshot so a long session never accumulates
             # an event log which the UI must re-read on every refresh.
-            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n{view}\n{window}\n'
+            state = f'live {saved} {latest}\n{phase}\n{reason}\n{message}\n{recording}\n{replay}\npreview {preview_pid}\n{view}\n{window}\n{mic}\n{extra_keys}\n'
             status.flush(state)
+
+    # Shortcuts stay registered while the capture worker reconnects.
+    extras = Extras(folder.name, event) if owner else None
+    # A stream survives reconnections of the capture worker too.
+    air = Air(folder) if owner else None
 
     def listen(child):
         nonlocal interruption, hwnd
@@ -152,6 +166,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                 hwnd = int(msg[7:])
                 command[1] = str(hwnd)
                 event(f'window {hwnd}')
+            elif msg in ('SHOT', 'SHOT_FAILED'):
+                event(msg.lower().replace('_', '-'))
             elif msg == 'ARMED':
                 event('armed')
             elif msg == 'STOPPING':
@@ -232,10 +248,11 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
             try:
                 if owner:
                     audio.start(BIN / 'audio.exe', pid, born, child.pid)
+                    air.attach(child.pid, audio)
                     destination = os.environ.get('VESPER_CLIP_DIR')
                     report = receive_live(child.stdout, Path(destination) if destination else folder,
                                           event, session=session, audio=audio,
-                                          fps=fps, history=history)
+                                          fps=fps, history=history, extras=extras)
                     report.update(fps=fps, mbps=mbps, history=history)
                 else:
                     report = receive(child.stdout, folder, None, 262144, lambda file: event('ready '+file))
@@ -243,6 +260,8 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     raise RuntimeError('Capture failed')
             finally:
                 done.set()
+                if air:
+                    air.attach(0, None)
                 audio.close()
                 child.stdout.close()
                 try:
@@ -255,42 +274,50 @@ def record(folder, hwnd, pid, born, seconds=120, owner=None):
                     thread.join()
         return report
 
-    while True:
-        done = threading.Event()
-        audio = Audio(history)
-        interruption = None
-        started = time.monotonic()
-        # Slot numbers reset after reconnection. Use a fresh numeric file ID.
-        session = folder.name[7:] if not attempts else str(time.time_ns())
-        try:
-            report = run_once()
-            report['reconnections'] = attempts
-            break
-        except (ValueError, RuntimeError, EOFError, OSError):
-            if not owner or not interruption or phase == 'stopping':
-                raise
-            if replay == 'replay-off':
-                # The recording has ended and there is no replay to refill.
-                event('ended')
-                return
-            # Reconnect for replay only. Never restart a recording by itself.
-            os.environ.pop('VESPER_START', None)
-            attempts += 1
-            consecutive = 1 if time.monotonic()-started > 15 else min(5,consecutive+1)
+    if extras:
+        extras.start()
+        air.start()
+    try:
+        while True:
+            done = threading.Event()
+            audio = Audio(history, extras and extras.muted)
+            interruption = None
+            started = time.monotonic()
+            # Slot numbers reset after reconnection. Use a fresh numeric file ID.
+            session = folder.name[7:] if not attempts else str(time.time_ns())
             try:
-                (folder/'recovery.json').write_text(json.dumps(dict(
-                    count=attempts, last=interruption, saved=saved, at=time.time())))
-            except OSError:
-                pass
-            event('recovering')
-            try:
-                resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1), switching)
-            except RuntimeError:
-                event('source')
-                raise
-            if not resume or (folder/'stop').exists():
-                event('ended')
-                return
+                report = run_once()
+                report['reconnections'] = attempts
+                break
+            except (ValueError, RuntimeError, EOFError, OSError):
+                if not owner or not interruption or phase == 'stopping':
+                    raise
+                if replay == 'replay-off':
+                    # The recording has ended and there is no replay to refill.
+                    event('ended')
+                    return
+                # Reconnect for replay only. Never restart a recording by itself.
+                os.environ.pop('VESPER_START', None)
+                attempts += 1
+                consecutive = 1 if time.monotonic()-started > 15 else min(5,consecutive+1)
+                try:
+                    (folder/'recovery.json').write_text(json.dumps(dict(
+                        count=attempts, last=interruption, saved=saved, at=time.time())))
+                except OSError:
+                    pass
+                event('recovering')
+                try:
+                    resume = wait_for_window(folder, owner, hwnd, pid, .4*2**(consecutive-1), switching)
+                except RuntimeError:
+                    event('source')
+                    raise
+                if not resume or (folder/'stop').exists():
+                    event('ended')
+                    return
+    finally:
+        if extras:
+            extras.close()
+            air.close()
     if not owner:
         with (folder / 'encode.csv').open() as trace:
             measure_saves(report['native'], report['clips'], csv.DictReader(trace))

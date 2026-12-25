@@ -110,15 +110,29 @@ impl Hotkey {
 pub struct Editor {
     pub open: bool,
     message: String,
+    /// Zero for the clip shortcut, then the optional ones.
+    slot: usize,
 }
 
 impl Editor {
     pub fn begin(&mut self) {
+        self.begin_for(0);
+    }
+    pub fn begin_for(&mut self, slot: usize) {
+        self.slot = slot;
         self.open = true;
         self.message.clear();
     }
-    pub fn show(&mut self, ctx: &Context, current: &mut Hotkey) {
+    #[cfg(windows)]
+    pub fn show(&mut self, ctx: &Context, clip: &mut Hotkey, extras: &mut extras::Extras) {
         let mut next = None;
+        let mut clear = false;
+        let slot = self.slot;
+        let extra = slot.checked_sub(1);
+        let (heading, now, usual) = match extra {
+            None => ("Press a new clip shortcut", Some(*clip), Hotkey::default()),
+            Some(i) => (extras::ACTIONS[i].0, extras.keys[i], extras::ACTIONS[i].2),
+        };
         let modal = Modal::new(Id::new("clip-key"))
             .frame(
                 Frame::popup(&ctx.style())
@@ -128,19 +142,28 @@ impl Editor {
             )
             .show(ctx, |ui| {
                 ui.set_width(394.);
-                ui.heading("Press a new clip shortcut");
+                ui.heading(heading);
                 ui.add_space(12.);
                 ui.label("Use F1–F10, or hold Ctrl or Alt with a letter or number.");
                 ui.label("You can also add Shift. Press Esc to cancel.");
                 ui.add_space(12.);
-                ui.label(format!("Current shortcut    {}", current.label()));
+                let now = now.map_or("None".into(), Hotkey::label);
+                ui.label(format!("Current shortcut    {now}"));
                 if !self.message.is_empty() {
                     ui.colored_label(Color32::LIGHT_RED, &self.message);
                 }
                 ui.add_space(16.);
                 ui.horizontal(|ui| {
-                    if ui.button("Reset to F8").clicked() {
-                        next = Some(Hotkey::default());
+                    let label = if slot == 0 {
+                        "Reset to F8".into()
+                    } else {
+                        format!("Use {}", usual.label())
+                    };
+                    if ui.button(label).clicked() {
+                        next = Some(usual);
+                    }
+                    if slot > 0 && ui.button("Turn off").clicked() {
+                        clear = true;
                     }
                     if ui.button("Cancel").clicked() {
                         self.open = false;
@@ -174,14 +197,32 @@ impl Editor {
                 self.message = "Unsupported or reserved shortcut. Try another.".into()
             }
         }
+        if let (true, Some(i)) = (clear, extra) {
+            extras.keys[i] = None;
+            extras.save();
+            self.open = false;
+            return;
+        }
         if let Some(k) = next {
             #[cfg(windows)]
             if !k.available() {
                 self.message = format!("{} is unavailable. Try another shortcut.", k.label());
                 return;
             }
-            if Hotkey::path().and_then(|p| k.write(&p)).is_ok() {
-                *current = k;
+            if extras.taken(extra.unwrap_or(usize::MAX), k) || (slot > 0 && k == *clip) {
+                self.message = format!("{} already does something else.", k.label());
+                return;
+            }
+            let saved = if let Some(i) = extra {
+                extras.keys[i] = Some(k);
+                extras.save()
+            } else {
+                Hotkey::path().and_then(|p| k.write(&p)).is_ok()
+            };
+            if saved {
+                if slot == 0 {
+                    *clip = k;
+                }
                 self.open = false;
             } else {
                 self.message = "Could not save this shortcut on this PC.".into()

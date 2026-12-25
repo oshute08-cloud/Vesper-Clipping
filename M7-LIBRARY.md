@@ -1,0 +1,31 @@
+# M7 · Library and smart titles
+
+## Smart Titles
+
+Off until you turn it on in Settings. While no capture runs, Vesper reads text on a few frames with the text recognition in Windows, on this PC, and suggests a title such as a goal or a round result. A suggestion waits for **Accept**. A name you typed is never replaced. Each suggestion lists what was seen and when, so you can jump there.
+
+Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. The rules were written from a small number of clips, so expect misses. Accuracy on a large set has not been measured.
+
+## Moments and bookmarks
+
+The player marks loud moments, evidence from Smart Titles and your own bookmarks. Set a **Bookmark this moment** shortcut in Settings to mark a play while you play. The marks open in Studio with the clip.
+
+## Highlight reel
+
+**Library → Highlight reel** joins the best six seconds of up to eight clips from the current page into one 1080p60 video with short blends. Filter by game, search or show Favourites first to choose the clips. Each part uses a bookmark, else what Smart Titles saw, else the loudest moment. Clips are only read. On this PC a 46-second reel from eight clips took 14 seconds.
+
+## Stepping aside for games
+
+Smart Titles and exports wait while capture is on. They also wait while a game is the window in front, even without capture, and go on by themselves afterwards. The same rules find games here as in automatic capture.
+
+## Screenshots
+
+Set a **Screenshot** shortcut in Settings. While replay or a recording runs, it saves a PNG at the full size of the game window to **Screenshots** in the clip folder. The picture is what Vesper captures, so it shows the desktop if the capture does. `lab/extras_check.py` takes one during a real capture.
+
+## Storage limit
+
+Off by default. When a limit is set, the oldest replays go to the Recycle Bin. Starred, renamed, exported and other files are kept, and so are the three newest. A limit that would move clips at once asks first.
+
+## Checks
+
+`test_titles`, `test_reel` and the `details`, `moments` and `library` tests in `cargo test`.

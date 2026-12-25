@@ -80,6 +80,47 @@ fn date(time: SystemTime) -> String {
         )
     }
 }
+/// The order of clips in Library.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Sort {
+    #[default]
+    Newest,
+    Oldest,
+    Largest,
+    Title,
+}
+impl Sort {
+    fn next(self) -> (Self, &'static str) {
+        match self {
+            Self::Newest => (Self::Oldest, "Newest first"),
+            Self::Oldest => (Self::Largest, "Oldest first"),
+            Self::Largest => (Self::Title, "Largest first"),
+            Self::Title => (Self::Newest, "By title"),
+        }
+    }
+}
+/// Old clips to give up so the folder fits its limit. Only clips Vesper saved
+/// itself count as old, never a starred or named one.
+fn surplus(clips: &[Clip], limit: u64, kept: impl Fn(&Clip) -> bool) -> Vec<usize> {
+    let mut total: u64 = clips.iter().map(|c| c.bytes).sum();
+    let mut order: Vec<usize> = (0..clips.len()).collect();
+    order.sort_by_key(|&i| clips[i].modified);
+    let newest = order.len().saturating_sub(3);
+    order[..newest]
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let name = clips[i].path.file_name().unwrap_or_default();
+            let old = recorder::valid_clip(&name.to_string_lossy()) && !kept(&clips[i]);
+            let go = old && total > limit;
+            if go {
+                total -= clips[i].bytes;
+            }
+            go
+        })
+        .collect()
+}
+
 struct Clip {
     path: PathBuf,
     title: String,
@@ -107,6 +148,12 @@ impl Clip {
             format!("Recording   {}", date(modified))
         } else if name.starts_with("Edit-") {
             format!("Edit   {}", date(modified))
+        } else if name.starts_with("Reel-") {
+            format!("Highlight reel   {}", date(modified))
+        } else if name.starts_with("Share-") {
+            format!("Shared video   {}", date(modified))
+        } else if name.starts_with("Vertical-") {
+            format!("Vertical video   {}", date(modified))
         } else if recorder::valid_clip(&name) {
             format!("Replay   {}", date(modified))
         } else {
@@ -222,6 +269,19 @@ pub struct Library {
     pub latest: Option<PathBuf>,
     /// A clip to open in Studio, with its title.
     pub edit: Option<(PathBuf, String)>,
+    pub details: details::Details,
+    /// Whether the player shows what is known about its clip.
+    aside: bool,
+    /// The title being typed, with the clip it belongs to.
+    typing: Option<(String, String)>,
+    /// When Delete was pressed once.
+    sure: Option<Instant>,
+    done: Option<(Instant, &'static str)>,
+    sort: Sort,
+    game: String,
+    /// Gigabytes the clip folder may use. None never removes anything.
+    pub limit: Option<u32>,
+    cleaning: Option<Receiver<usize>>,
     files: worker::Worker,
     pictures: worker::Worker,
 }
@@ -309,6 +369,15 @@ impl Library {
             last: None,
             latest: None,
             edit: None,
+            details: details::Details::load(),
+            aside: true,
+            typing: None,
+            sure: None,
+            done: None,
+            sort: Sort::default(),
+            game: String::new(),
+            limit: read(&config.join("storage-limit.json")).flatten(),
+            cleaning: None,
             files: worker::Worker::default(),
             pictures: worker::Worker::default(),
         }
@@ -316,10 +385,7 @@ impl Library {
     fn refresh(&mut self, ctx: &Context) {
         let earlier = self.earlier;
         let path = if earlier {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .join("runs")
+            recorder::root().join("runs")
         } else {
             self.root.clone()
         };
@@ -362,9 +428,7 @@ impl Library {
         let ctx = ctx.clone();
         let root = self.root.clone();
         std::thread::spawn(move || {
-            let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                .join(r"Python\pythoncore-3.12-64\python.exe");
-            let result = std::process::Command::new(python)
+            let result = std::process::Command::new(recorder::python())
                 .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
                 .current_dir(recorder::root())
                 .args(["-B", "lab/recover.py"])
@@ -412,6 +476,8 @@ impl Library {
                         self.error.clear();
                     }
                     self.clips = clips;
+                    self.details.refresh();
+                    self.clean(ctx);
                     if self.first && self.clips.is_empty() {
                         self.switch(true, ctx)
                     }
@@ -447,6 +513,65 @@ impl Library {
         }
         ctx.request_repaint_after(Duration::from_secs(6));
     }
+    /// Study new clips while the PC is quiet. Works while minimised too.
+    pub fn study(&mut self, ctx: &Context, capturing: bool) {
+        let clips = self.clips.iter().map(|c| (c.id.as_str(), c.path.as_path()));
+        let clips = clips.take(if self.earlier { 0 } else { usize::MAX });
+        self.details.tick(ctx, capturing, clips);
+    }
+    pub fn set_limit(&mut self, ctx: &Context, limit: Option<u32>) {
+        self.limit = limit;
+        if store(&settings().join("storage-limit.json"), &limit).is_err() {
+            self.error = "The storage limit applies to this session only.".into();
+        }
+        self.clean(ctx);
+    }
+    /// Gigabytes used by the clips in this folder.
+    pub fn used(&self) -> f64 {
+        self.clips.iter().map(|c| c.bytes).sum::<u64>() as f64 / 1e9
+    }
+    /// Keep the clip folder within its limit through the Recycle Bin.
+    fn clean(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.cleaning {
+            match rx.try_recv() {
+                Ok(0) => {
+                    // Never try again and again when Windows refuses.
+                    self.limit = None;
+                    self.error = "Old clips could not be moved to the Recycle Bin.".into();
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.limit = None,
+            }
+            self.cleaning = None;
+        }
+        let Some(limit) = self.limit else {
+            return;
+        };
+        if cfg!(test) || self.earlier || self.player.is_some() || self.parked.is_some() {
+            return;
+        }
+        let old: Vec<_> = surplus(&self.clips, u64::from(limit) * 1_000_000_000, |c| {
+            self.favorites.contains(&c.id) || self.details.title(&c.id).is_some()
+        })
+        .into_iter()
+        .map(|i| self.clips[i].path.clone())
+        .collect();
+        if old.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cleaning = Some(rx);
+        let ctx = ctx.clone();
+        self.files.run(move || {
+            let moved = old.iter().take_while(|p| details::recycle(p)).count();
+            let _ = tx.send(moved);
+            ctx.request_repaint();
+        });
+    }
+    fn title<'a>(&'a self, clip: &'a Clip) -> &'a str {
+        self.details.title(&clip.id).unwrap_or(&clip.title)
+    }
     pub fn close(&mut self) {
         self.player = None;
         self.parked = None;
@@ -474,6 +599,38 @@ impl Library {
                 self.error = UNPLAYABLE.into();
             }
         }
+    }
+    /// Show an example of Smart Titles in review images.
+    pub fn pose(&mut self) {
+        let Some(movie) = &self.player else {
+            return;
+        };
+        let Some(clip) = self.clips.iter().find(|c| c.path == movie.path) else {
+            return;
+        };
+        if self.details.suggestion(&clip.id).is_some() {
+            return;
+        }
+        let evidence = [
+            (5.5, "Goal"),
+            (21., "Epic save"),
+            (38., "Aerial goal"),
+            (40.5, "Hat trick"),
+        ];
+        self.details = details::Details::with(
+            &clip.id,
+            details::Study {
+                game: "Rocket League".into(),
+                title: "Hat trick and aerial goal".into(),
+                evidence: evidence.map(|(at, s)| (at, s.into())).into(),
+                moments: vec![moments::Moment {
+                    at: 30.,
+                    score: 4.,
+                    reason: "Loud voice".into(),
+                }],
+                ..Default::default()
+            },
+        );
     }
     /// Loaded thumbnails, for checks.
     pub fn images(&self) -> usize {
@@ -519,16 +676,243 @@ impl Library {
             Err(()) => self.error = "Could not open the folder picker.".into(),
         }
     }
-    pub fn watch(&mut self, ui: &mut Ui, blocked: bool, capturing: bool) {
-        if let Some(movie) = &mut self.player {
-            let title = self
-                .clips
-                .iter()
-                .find(|c| c.path == movie.path)
-                .map(|c| c.title.clone())
-                .unwrap_or_else(|| "Saved replay".into());
-            if movie.show(ui, &title, blocked) {
+    /// Everything known about the open clip, beside the picture.
+    fn aside(&mut self, ui: &mut Ui, blocked: bool) {
+        let (dx, dy) = extra(ui);
+        let Some(movie) = &self.player else {
+            return;
+        };
+        let path = movie.path.clone();
+        let Some(clip) = self.clips.iter().find(|c| c.path == path) else {
+            return;
+        };
+        let (id, bytes, when) = (clip.id.clone(), clip.bytes, date(clip.modified));
+        let current = self.title(clip).to_owned();
+        let area = rect(1022. + dx, 155., 352., 633. + dy);
+        panel(ui, area);
+        let (x, w) = (area.left() + 22., area.width() - 44.);
+        if self.typing.as_ref().is_none_or(|(of, _)| *of != id) {
+            self.typing = Some((id.clone(), current.clone()));
+        }
+        text(ui, x, 184., "Title", 17., MUTED);
+        let field = rect(x, 200., w, 40.);
+        surface(ui, field, 20, Surface::Well);
+        let draft = &mut self.typing.as_mut().unwrap().1;
+        let entry = ui
+            .add_enabled_ui(!blocked, |ui| {
+                ui.put(
+                    field,
+                    TextEdit::singleline(draft)
+                        .id_salt("clip-title")
+                        .frame(false)
+                        .char_limit(120)
+                        .margin(Margin::symmetric(16, 9))
+                        .font(FontId::proportional(17.)),
+                )
+            })
+            .inner;
+        if entry.lost_focus() {
+            let typed = draft.trim().to_owned();
+            if ui.input(|i| i.key_pressed(Key::Escape)) || typed == current {
+            } else if !self.details.rename(&id, &typed) {
+                self.error = "Could not save this title.".into();
+            }
+            self.typing = None;
+        }
+        let game = self.details.game(&id, &path);
+        let day = when.split(' ').next().unwrap_or_default();
+        let facts = [game, &format!("{:.1} MB", bytes as f64 / 1e6), day]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        text(ui, x + 2., 262., recorder::short(&facts, 47), 14., MUTED);
+        let mut y = 300.;
+        if let Some(offer) = self.details.suggestion(&id).map(str::to_owned) {
+            text(ui, x, y, "Suggested title", 17., MUTED);
+            let card = rect(x, y + 14., w, 44.);
+            surface(ui, card, 16, Surface::Bar);
+            text(
+                ui,
+                x + 16.,
+                card.center().y,
+                recorder::short(&offer, 34),
+                17.,
+                WHITE,
+            );
+            if button(ui, rect(x, y + 68., 100., 38.), "Accept", true) {
+                if !self.details.accept(&id) {
+                    self.error = "Could not save this title.".into();
+                }
+                self.typing = None;
+            }
+            if button(ui, rect(x + 108., y + 68., 86., 38.), "Edit", false) {
+                self.typing = Some((id.clone(), offer));
+                ui.memory_mut(|m| m.request_focus(entry.id));
+            }
+            if button(ui, rect(x + 202., y + 68., 106., 38.), "Dismiss", false) {
+                self.details.dismiss(&id);
+            }
+            y += 136.;
+        }
+        let bottom = area.bottom() - 124.;
+        let signs = self.details.signs(&id, &path);
+        text(ui, x, y, "Moments", 17., MUTED);
+        let mut wanted = None;
+        let room = (((bottom - y - 36.) / 38.) as usize).max(1);
+        for (i, sign) in signs.iter().take(room).enumerate() {
+            let r = rect(x - 8., y + 16. + i as f32 * 38., w + 16., 36.);
+            let hit = interaction(ui, r, &format!("Jump to {}", sign.label));
+            if hit.hovered() || hit.has_focus() {
+                ui.painter()
+                    .rect_filled(r, 10, Color32::from_white_alpha(12));
+            }
+            let ink = if sign.own { WHITE } else { MUTED };
+            text(
+                ui,
+                x,
+                r.center().y,
+                recorder::short(&sign.label, 28),
+                16.,
+                ink,
+            );
+            right(ui, x + w, r.center().y, clock(sign.at as f32), 16., ink);
+            ui.painter().line_segment(
+                [
+                    r.left_bottom() + vec2(8., 1.),
+                    r.right_bottom() + vec2(-8., 1.),
+                ],
+                Stroke::new(1_f32, Color32::from_white_alpha(18)),
+            );
+            if hit.clicked() && !blocked {
+                wanted = Some(sign.at);
+            }
+        }
+        if signs.is_empty() {
+            let (hint, offer) = if !self.details.smart {
+                ("Find plays and loud parts on this PC.", true)
+            } else if self.details.known(&id) {
+                ("Nothing stood out in this clip.", false)
+            } else {
+                ("Not checked yet.", false)
+            };
+            text(ui, x, y + 34., hint, 16., MUTED);
+            if offer
+                && button(
+                    ui,
+                    rect(x, y + 54., 214., 38.),
+                    "Turn on Smart Titles",
+                    false,
+                )
+                && !self.details.set_smart(true)
+            {
+                self.error = "Smart Titles stays on for this session only.".into();
+            }
+        }
+        if self.details.smart && !self.details.known(&id) {
+            text(ui, x, bottom - 6., self.details.status(), 14., MUTED);
+        }
+        if let Some(at) = wanted
+            && let Some(movie) = &mut self.player
+        {
+            movie.visit(at);
+        }
+        let half = (w - 10.) * 0.5;
+        let copied = self
+            .done
+            .is_some_and(|(at, what)| what == "Copied" && at.elapsed() < Duration::from_secs(2));
+        if button(
+            ui,
+            rect(x, bottom + 14., half, 42.),
+            if copied { "Copied" } else { "Copy file" },
+            copied,
+        ) && !blocked
+        {
+            if details::copy_file(&path) {
+                self.done = Some((Instant::now(), "Copied"));
+                ui.ctx().request_repaint_after(Duration::from_secs(2));
+            } else {
+                self.error = "Another program is using the clipboard.".into();
+            }
+        }
+        if button(
+            ui,
+            rect(x + half + 10., bottom + 14., half, 42.),
+            "Show in folder",
+            false,
+        ) && !blocked
+            && !details::show_in_folder(&path)
+        {
+            self.error = "Could not open File Explorer.".into();
+        }
+        let favorite = self.favorites.contains(&id);
+        if button(
+            ui,
+            rect(x, bottom + 64., half, 42.),
+            if favorite { "Starred" } else { "Star" },
+            favorite,
+        ) && !blocked
+        {
+            self.star(&id);
+        }
+        // A second press within a few seconds, so one slip loses nothing.
+        let sure = self
+            .sure
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        if button(
+            ui,
+            rect(x + half + 10., bottom + 64., half, 42.),
+            if sure { "Recycle this clip?" } else { "Delete" },
+            sure,
+        ) && !blocked
+        {
+            if sure {
+                self.sure = None;
+                // The decoder holds the file open.
                 self.player = None;
+                if details::recycle(&path) {
+                    self.clips.retain(|c| c.path != path);
+                } else {
+                    self.error = "Windows did not move this clip to the Recycle Bin.".into();
+                }
+                self.refresh(ui.ctx());
+            } else {
+                self.sure = Some(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_secs(4));
+            }
+        }
+    }
+    fn star(&mut self, id: &str) {
+        let mut changed = self.favorites.clone();
+        if !changed.remove(id) {
+            changed.insert(id.into());
+        }
+        if store(&settings().join("favorites.json"), &changed).is_ok() {
+            self.favorites = changed;
+        } else {
+            self.error = "Could not update favourites.".into();
+        }
+    }
+    pub fn watch(&mut self, ui: &mut Ui, blocked: bool, capturing: bool) {
+        self.tick(ui.ctx());
+        let known = self
+            .player
+            .as_ref()
+            .is_some_and(|m| self.clips.iter().any(|c| c.path == m.path));
+        let side = if self.aside && known { 366. } else { 0. };
+        if let Some(movie) = &mut self.player {
+            let clip = self.clips.iter().find(|c| c.path == movie.path);
+            let title = clip.map_or("Saved replay", |c| {
+                self.details.title(&c.id).unwrap_or(&c.title)
+            });
+            let title = title.to_owned();
+            if let Some(clip) = clip {
+                movie.signs = self.details.signs(&clip.id, &clip.path);
+            }
+            if movie.show(ui, &title, side, blocked) {
+                self.player = None;
+                self.typing = None;
+                self.sure = None;
             } else if !blocked
                 && !movie.fullscreen
                 && button(
@@ -569,11 +953,23 @@ impl Library {
                 }
             }
         }
+        let open = self.player.as_ref().is_some_and(|m| !m.fullscreen);
+        if open && known && !blocked {
+            let (dx, _) = extra(ui);
+            let at = if self.parts.is_empty() { 1072. } else { 808. };
+            if button(ui, rect(at + dx, 96., 112., 43.), "Details", self.aside) {
+                self.aside = !self.aside;
+            }
+        }
+        if open && side > 0. {
+            self.aside(ui, blocked);
+        }
     }
     fn tile(&mut self, ui: &mut Ui, index: usize, r: Rect, compact: bool) {
         let clip = &self.clips[index];
         let id = clip.id.clone();
-        let response = interaction(ui, r, &format!("Play {}", clip.title))
+        let title = self.title(clip).to_owned();
+        let response = interaction(ui, r, &format!("Play {title}"))
             .on_hover_text(clip.path.display().to_string());
         let hover = tween(
             ui,
@@ -660,19 +1056,30 @@ impl Library {
             ui,
             r.left() + 3.,
             r.bottom() + 18.,
-            recorder::short(&clip.title, ((r.width() - 106.) / 10.) as usize),
+            recorder::short(&title, ((r.width() - 106.) / 10.) as usize),
             18.,
             WHITE,
         );
+        let facts = match self.details.suggestion(&id) {
+            Some(offer) => format!("Suggested: {offer}"),
+            None => {
+                let game = self.details.game(&id, &clip.path);
+                [
+                    if game.is_empty() { "MP4" } else { game },
+                    &format!("{:.1} MB", clip.bytes as f64 / 1e6),
+                    &length,
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("   ·   ")
+            }
+        };
         text(
             ui,
             r.left() + 3.,
             r.bottom() + 41.,
-            format!(
-                "MP4    ·    {:.1} MB    {}",
-                clip.bytes as f64 / 1e6,
-                length
-            ),
+            recorder::short(&facts, ((r.width() - 106.) / 7.6) as usize),
             15.,
             MUTED,
         );
@@ -683,19 +1090,75 @@ impl Library {
             if favorite { "Starred" } else { "Star" },
             favorite,
         ) {
-            let mut changed = self.favorites.clone();
-            if !changed.remove(&id) {
-                changed.insert(id);
-            }
-            if store(&settings().join("favorites.json"), &changed).is_ok() {
-                self.favorites = changed;
-            } else {
-                self.error = "Could not update favourites.".into();
-            }
+            self.star(&id);
         }
         if response.clicked() {
-            self.open(clip.path.clone());
+            self.open(self.clips[index].path.clone());
         }
+    }
+    /// Clips that match the search, game and favourites, in the chosen order.
+    fn matches(&self, query: &str, favorites: bool) -> Vec<usize> {
+        let needle = query.trim().to_lowercase();
+        let mut ids: Vec<usize> = (0..self.clips.len())
+            .filter(|&i| {
+                let c = &self.clips[i];
+                let name = c.path.file_name().unwrap_or_default().to_string_lossy();
+                (!favorites || self.favorites.contains(&c.id))
+                    && (self.game.is_empty() || self.details.game(&c.id, &c.path) == self.game)
+                    && (needle.is_empty()
+                        || self.title(c).to_lowercase().contains(&needle)
+                        || name.to_lowercase().contains(&needle)
+                        || self.details.mentions(&c.id, &c.path, &needle))
+            })
+            .collect();
+        match self.sort {
+            Sort::Newest => {}
+            Sort::Oldest => ids.sort_by_key(|&i| self.clips[i].modified),
+            Sort::Largest => ids.sort_by_key(|&i| std::cmp::Reverse(self.clips[i].bytes)),
+            Sort::Title => ids.sort_by_cached_key(|&i| self.title(&self.clips[i]).to_lowercase()),
+        }
+        ids
+    }
+    /// The best seconds of the clips on this page, in the order they happened.
+    fn reel(&mut self, ctx: &Context, ids: &[usize]) {
+        let mut clips: Vec<&Clip> = ids
+            .iter()
+            .map(|&i| &self.clips[i])
+            // A reel of reels and exports would repeat the same moments.
+            .filter(|c| {
+                let name = c.path.file_name().unwrap_or_default().to_string_lossy();
+                !["Reel-", "Share-", "Vertical-", "Edit-", "Vesper rehearsal"]
+                    .iter()
+                    .any(|start| name.starts_with(start))
+            })
+            .take(8)
+            .collect();
+        if clips.len() < 2 {
+            self.error = "A reel needs two clips. Star some, or clear the search.".into();
+            return;
+        }
+        clips.sort_by_key(|c| c.modified);
+        let parts: Vec<_> = clips
+            .iter()
+            .map(|c| serde_json::json!({"path": c.path, "at": self.details.best(&c.id, &c.path)}))
+            .collect();
+        let input = serde_json::json!({"clips": parts, "each": 6}).to_string();
+        self.error.clear();
+        self.joining = Some(join::Job::launch(
+            ctx,
+            "lab/reel.py",
+            vec![self.root.clone().into()],
+            input.into_bytes(),
+            "Making a highlight reel…".into(),
+            |code| match code {
+                0 => "Highlight reel ready",
+                2 => "This highlight reel already exists",
+                3 => "Not enough free space for a reel",
+                4 => "Could not read or write clip files",
+                6 => "Highlight reel cancelled",
+                _ => "The reel could not be made from these clips",
+            },
+        ));
     }
     pub fn grid(
         &mut self,
@@ -715,7 +1178,7 @@ impl Library {
             self.choose(ui.ctx(), rec)
         }
         if let Some(job) = &self.joining {
-            if button(ui, rect(1124., 96., 244., 43.), "Cancel join", false) {
+            if button(ui, rect(1124., 96., 244., 43.), "Cancel", false) {
                 job.cancel();
             }
         } else if !self.earlier
@@ -757,41 +1220,83 @@ impl Library {
             self.switch(true, ui.ctx());
             query.clear();
         }
+        let (next, order) = self.sort.next();
+        if button(ui, rect(1210. + dx, 154., 158., 38.), order, false) {
+            self.sort = next;
+            self.scroll = 0.;
+        }
+        let mut games: Vec<&str> = self
+            .clips
+            .iter()
+            .map(|c| self.details.game(&c.id, &c.path))
+            .filter(|g| !g.is_empty())
+            .collect();
+        games.sort_unstable();
+        games.dedup();
+        let mut space = 780. + dx;
+        if !games.is_empty() {
+            space -= 212.;
+            let label = if self.game.is_empty() {
+                "All games".to_owned()
+            } else {
+                recorder::short(&self.game, 20)
+            };
+            // Each press shows the next game, then all of them again.
+            let next = games
+                .iter()
+                .position(|g| *g == self.game)
+                .map_or(Some(0), |i| Some(i + 1))
+                .and_then(|i| games.get(i))
+                .map_or(String::new(), |g| (*g).to_owned());
+            if button(
+                ui,
+                rect(998. + dx, 154., 202., 38.),
+                label,
+                !self.game.is_empty(),
+            ) {
+                self.game = next;
+                self.scroll = 0.;
+            }
+        } else {
+            self.game.clear();
+        }
+        let reel = self.joining.is_none() && self.recovery.is_none() && self.clips.len() > 1;
+        if reel {
+            space -= 168.;
+        }
         let dir = self.root.display().to_string();
         let message = if !self.recovery_status.is_empty() && self.error.is_empty() {
             self.recovery_status.clone()
         } else if self.error.is_empty() {
             format!(
                 "Save folder    {}",
-                recorder::short(&dir, ((840. + dx) / 9.) as usize)
+                recorder::short(&dir, ((space - 120.) / 9.) as usize)
             )
         } else {
             self.error.clone()
         };
         text(ui, 420., 173., message, 17., MUTED);
+        let ids = self.matches(query, favorites);
+        if reel
+            && button(
+                ui,
+                rect(420. + space, 154., 158., 38.),
+                "Highlight reel",
+                false,
+            )
+        {
+            if rec.active {
+                self.error = "Stop recording before making a reel.".into();
+            } else {
+                self.reel(ui.ctx(), &ids);
+            }
+        }
         let ui = grid;
-        let needle = query.to_lowercase();
-        let ids: Vec<_> = self
-            .clips
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                (!favorites || self.favorites.contains(&c.id))
-                    && (c.title.to_lowercase().contains(&needle)
-                        || c.path
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&needle))
-            })
-            .map(|(i, _)| i)
-            .collect();
         let cols = (((1368. + dx) / 410.) as usize).clamp(1, 6);
         if ids.is_empty() {
             let empty = if self.loading.is_some() {
                 "Looking for clips…"
-            } else if favorites || !query.is_empty() {
+            } else if favorites || !query.is_empty() || !self.game.is_empty() {
                 "No matches. Clear search or favourites."
             } else {
                 "No clips here yet. Save a replay or choose a folder with MP4 files."
@@ -894,6 +1399,55 @@ mod tests {
         app.shelf.as_mut().unwrap().clips.truncate(1);
         draw(&mut app, 0.);
         assert_eq!(app.shelf.as_ref().unwrap().scroll, 0.);
+    }
+    fn clip(name: &str, bytes: u64, age: u64) -> Clip {
+        Clip {
+            path: PathBuf::from(name),
+            title: name.into(),
+            id: name.into(),
+            bytes,
+            modified: SystemTime::now() - Duration::from_secs(age),
+        }
+    }
+    #[test]
+    fn storage_limit_spares_what_matters() {
+        let clips = [
+            clip("Vesper-9-1.mp4", 10, 1),
+            clip("Vesper-8-1.mp4", 10, 2),
+            clip("Vesper-7-1.mp4", 10, 3),
+            clip("Vesper-6-1.mp4", 10, 4),
+            clip("Vesper-5-1.mp4", 10, 5),
+            clip("Vesper-4-1.mp4", 10, 6),
+            clip("holiday.mp4", 10, 9),
+        ];
+        let starred = |c: &Clip| c.id.starts_with("Vesper-5");
+        assert!(surplus(&clips, 70, starred).is_empty());
+        // The oldest goes first. Imported and starred files stay.
+        assert_eq!(surplus(&clips, 60, starred), [5]);
+        // Even a tiny limit leaves the three newest clips.
+        assert_eq!(surplus(&clips, 1, starred), [5, 3]);
+    }
+    #[test]
+    fn search_sort_and_games() {
+        let mut lib = Library::load();
+        lib.clips = vec![clip("Vesper-2-1.mp4", 5, 1), clip("Vesper-1-1.mp4", 9, 2)];
+        lib.details = details::Details::with(
+            "Vesper-1-1.mp4",
+            details::Study {
+                game: "Rocket League".into(),
+                title: "Hat trick".into(),
+                evidence: vec![(3., "Aerial goal".into())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(lib.matches("", false), [0, 1]);
+        assert_eq!(lib.matches("aerial", false), [1]);
+        assert_eq!(lib.matches("rocket", false), [1]);
+        lib.sort = Sort::Largest;
+        assert_eq!(lib.matches("", false), [1, 0]);
+        lib.game = "Rocket League".into();
+        assert_eq!(lib.matches("", false), [1]);
+        assert!(lib.matches("Vesper-2", false).is_empty());
     }
     #[test]
     fn folders_bookmarks_and_incomplete_saves() {

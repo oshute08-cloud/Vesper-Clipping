@@ -16,6 +16,9 @@ pub struct Order {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<edit::Part>,
     pub copy: bool,
+    /// Render a finished video instead of an editable clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<edit::Look>,
 }
 #[derive(Default)]
 pub struct Queue {
@@ -35,8 +38,22 @@ fn outcome(code: i32) -> &'static str {
         4 => "Could not read or write the clip",
         5 => "Export failed · The clip was not changed",
         6 => "Export cancelled",
+        7 => "Too long for this file size",
         _ => "Export unavailable · Check the media tools",
     }
+}
+/// What the worker reads. It gets the finished colour table, so the preview's
+/// arithmetic exists only once.
+fn request(order: &Order) -> Vec<u8> {
+    let mut value = serde_json::to_value(order).expect("serialize export");
+    if let (Some(look), Some(fields)) = (
+        &order.look,
+        value.get_mut("look").and_then(|l| l.as_object_mut()),
+    ) {
+        fields.remove("grade");
+        fields.insert("lut".into(), look.grade.hex().into());
+    }
+    serde_json::to_vec(&value).expect("serialize export")
 }
 impl Queue {
     pub fn load(file: PathBuf) -> Self {
@@ -91,7 +108,7 @@ impl Queue {
             && !capturing
             && let Some(order) = self.waiting.first()
         {
-            let input = serde_json::to_vec(order).expect("serialize export");
+            let input = request(order);
             self.note.clear();
             self.job = Some(join::Job::launch(
                 ctx,
@@ -112,9 +129,9 @@ impl Queue {
             n => format!("   ·   {} waiting", n - 1),
         };
         match &self.job {
-            Some(_) if self.held => format!("Paused while capture is on{more}"),
+            Some(_) if self.held => format!("Paused while you play{more}"),
             Some(job) => job.status().0 + &more,
-            None if self.busy() => format!("Paused while capture is on{more}"),
+            None if self.busy() => format!("Paused while you play{more}"),
             None => self.note.clone(),
         }
     }
@@ -135,6 +152,7 @@ mod tests {
             sounds: vec![],
             parts: vec![],
             copy: false,
+            look: None,
         }
     }
     #[test]

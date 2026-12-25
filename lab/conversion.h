@@ -2,6 +2,7 @@
 #include <d3d11_1.h>
 #include <array>
 #include "transform.h"
+#include "shutter.h"
 #include "preview_sender.h"
 #include "clip_image.h"
 
@@ -22,7 +23,8 @@ class Conversion {
     std::unique_ptr<GpuTimes> timings;
     bool rgbOutput = false;
     PreviewSender* preview{};
-    PreviewSender* live{};
+    Shutter* shutter=nullptr;
+    PreviewSender* live{}; PreviewSender* air{};
     std::unique_ptr<ClipImage> image;
     RECT crop{};
 public:
@@ -31,9 +33,12 @@ public:
         const LONG w=box.right, h=box.bottom;
         if (preview) preview->reshape(w,h,crop,desktop);
         if (live) live->reshape(w,h,{0,0,w,h},desktop);
+        if (air) air->reshape(w,h,{0,0,w,h},desktop);
     }
     void subscribeLive(PreviewSender& sender) { live=&sender; }
+    void subscribeAir(PreviewSender& sender) { air=&sender; }
     void subscribe(PreviewSender& sender) { preview=&sender; }
+    void attach(Shutter& camera) { shutter=&camera; }
     bool rgbInputToEncoder() const { return rgbOutput; }
     void report() const { if (timings) timings->report(context.get()); }
     ID3D11Texture2D* convertedTexture(unsigned slot = 0) const { return output.at(slot).get(); }
@@ -155,6 +160,7 @@ public:
             // The clip logo mutates this retained input. Never send a repeat
             // to the independent Live scene once the logo has been drawn.
             if (live && image->pristine(index)) live->send(context.get(),input[index].get());
+            if (air && image->pristine(index)) air->send(context.get(),input[index].get());
             image->draw(context.get(),index);
         }
         if (scale) scale->run(context.get(),index,slot);
@@ -170,7 +176,9 @@ public:
 
     void publishPreview(unsigned index) noexcept {
         if (live && !image) live->send(context.get(),input[index].get());
+        if (air && !image) air->send(context.get(),input[index].get());
         if (preview) preview->send(context.get(),input[index].get());
+        if (shutter) shutter->poll(context.get(),input[index].get());
     }
 
     unsigned finish() {

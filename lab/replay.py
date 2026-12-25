@@ -210,7 +210,65 @@ class Payload:
             self.read(262144)
 
 
-def receive_live(source, folder, event, batch=262144, session=None, audio=None, fps=120, history=60):
+class Trimmed:
+    """The last whole seconds of a snapshot. Earlier groups are skipped.
+
+    Every group starts with a sequence header, so nothing is decoded.
+    """
+    def __init__(self, source, size, skip, batch=1 << 20):
+        self.source = source
+        self.held = b''
+        left = size
+        found = 0
+        tail = b''
+        while True:
+            data = source.read(min(batch, left))
+            if not data:
+                raise ValueError('The snapshot has fewer keyframes than expected')
+            left -= len(data)
+            block = tail+data
+            at = 0
+            while True:
+                at = block.find(b'\x00\x00\x01', at)
+                if at < 0 or at+3 >= len(block):
+                    break
+                if block[at+3] & 31 == 7:
+                    found += 1
+                    if found == skip+1:
+                        break
+                at += 3
+            if found == skip+1:
+                start = at
+                # A start code can have one more zero, and a delimiter before it.
+                while start and block[start-1] == 0:
+                    start -= 1
+                mark = block.rfind(b'\x00\x00\x01\x09', max(0, start-8), start)
+                if mark >= 0:
+                    start = mark
+                    while start and block[start-1] == 0:
+                        start -= 1
+                self.held = block[start:]
+                self.remaining = len(self.held)+left
+                return
+            # A header or its delimiter can continue in the next block.
+            tail = block[-16:]
+            # Do not count the same header again.
+            if at < 0:
+                last = tail.rfind(b'\x00\x00\x01')
+                if last >= 0 and last+3 < len(tail) and tail[last+3] & 31 == 7:
+                    found -= 1
+
+    def read(self, size):
+        if self.held:
+            data, self.held = self.held[:size], self.held[size:]
+        else:
+            data = self.source.read(min(size, self.remaining))
+        self.remaining -= len(data)
+        return data
+
+
+def receive_live(source, folder, event, batch=262144, session=None, audio=None, fps=120, history=60,
+                 extras=None):
     recent = deque(maxlen=128)
     saved = failed = 0
     previous = part_end = -1
@@ -239,13 +297,17 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
             raise ValueError('Invalid live replay timing or extent')
         if part and audio:
             audio.hold()
-        payload = Payload(source, size)
+        snapshot = payload = Payload(source, size)
+        kept = extras.shorten(first, last, fps) if extras and not part else first
         # Keep UI events ASCII-only. The destination folder can contain Unicode.
         filename = (f'Vesper-{session}-{last}.mp4' if session else f'replay-{last}.mp4')
         if part:
             filename = f'Recording-{session}-{first}-{last}.mp4'
         path = folder / filename
         try:
+            if kept > first:
+                payload = Trimmed(snapshot, size, (kept-first)//fps)
+                first, size = kept, payload.remaining
             # Budget every AAC stream, including Mix, for the actual save length.
             routes = len(audio.tracks) if audio else 0
             seconds = (last-first+fps)//fps
@@ -261,20 +323,22 @@ def receive_live(source, folder, event, batch=262144, session=None, audio=None, 
                 clip = mux(payload, size, path, last-first+1, batch, fps=fps)
         except (OSError, sp.SubprocessError, ValueError, RuntimeError, KeyError) as error:
             # Keep the reader aligned without retaining a second copy of the clip.
-            payload.drain()
+            snapshot.drain()
             failed += 1
             if part:
                 event('part-failed')
             else:
                 event('low-space' if getattr(error, 'errno', None) == 28 else 'save-failed')
             continue
-        if payload.remaining:
+        if payload.remaining or snapshot.remaining:
             raise ValueError('Writer returned without consuming the snapshot')
         clip.update(first=first, last=last, bytes=size)
         measure_saves(dict(frequency=freq, hotkeys=[dict(status='accepted', slot=last, qpc=mark)]), [clip],
                       [dict(slot=last, ready_qpc=ready)])
         saved += 1
         recent.append(clip)
+        if extras:
+            extras.note(path.name, first, last, origin, freq, fps)
         event('ready '+path.name)
         # Keep failures visible even if a disconnected source recovered by save time.
         gaps = [name for name, info in clip.get('audio', {}).items()

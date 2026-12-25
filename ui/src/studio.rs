@@ -16,13 +16,14 @@ use std::{
 };
 
 /// Waveform peaks per second, and the sample rate they are taken from.
-const PEAKS: usize = 200;
+const PEAKS: usize = moments::PEAKS;
 const COARSE: usize = 8000;
 const LANE: f32 = 44.;
 /// The timeline never zooms in further than this many frames.
 const CLOSEST: f64 = 60.;
 
 /// What an edit needs to know about its recording.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clip {
     fps: u32,
     frames: i64,
@@ -31,6 +32,101 @@ struct Clip {
     /// The audio streams of the separate tracks.
     streams: Vec<listen::Source>,
 }
+/// Everything read from a recording, kept so it opens at once next time.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Kept {
+    id: String,
+    clip: Clip,
+    weights: Vec<f32>,
+    /// Bytes of each waveform after this line.
+    waves: Vec<usize>,
+}
+/// Clips with a kept waveform. Each needs about 40 kilobytes a minute.
+const MOST_KEPT: usize = 300;
+fn keep(dir: &Path, kept: &Kept, waves: &[Vec<u8>]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut data = serde_json::to_vec(kept)?;
+    data.push(b'\n');
+    waves.iter().for_each(|w| data.extend(w));
+    let file = dir.join(file_name(&kept.id)).with_extension("wave");
+    let part = file.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&part, data)?;
+    std::fs::rename(part, file)?;
+    let mut old: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "wave"))
+        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+        .collect();
+    if old.len() > MOST_KEPT {
+        old.sort_unstable();
+        for (_, path) in &old[..old.len() - MOST_KEPT] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+fn kept(dir: &Path, id: &str) -> Option<(Kept, Vec<Vec<u8>>)> {
+    let data = std::fs::read(dir.join(file_name(id)).with_extension("wave")).ok()?;
+    let line = data.iter().position(|b| *b == b'\n')?;
+    let kept: Kept = serde_json::from_slice(&data[..line]).ok()?;
+    let mut rest = &data[line + 1..];
+    let mut waves = vec![];
+    for &length in &kept.waves {
+        let (wave, more) = rest.split_at_checked(length)?;
+        waves.push(wave.to_vec());
+        rest = more;
+    }
+    let whole = rest.is_empty()
+        && kept.id == id
+        && waves.len() == kept.clip.names.len()
+        && kept.clip.streams.len() == kept.clip.names.len()
+        && kept.weights.len() == kept.clip.names.len();
+    whole.then_some((kept, waves))
+}
+/// Loud moments in a clip, for the Library. Returns nothing for other files.
+pub(super) fn suggest(path: &Path, stop: &AtomicBool) -> Option<Vec<moments::Moment>> {
+    let (id, _) = identity(path)?;
+    let home = library::settings().join("edits");
+    let (names, waves) = match kept(&home, &id) {
+        Some((kept, waves)) => (kept.clip.names, waves),
+        None => {
+            let clip = inspect(path)?;
+            let waves = clip
+                .streams
+                .iter()
+                .map(|s| waveform(path, s.stream, stop))
+                .collect::<Option<Vec<_>>>()?;
+            (clip.names, waves)
+        }
+    };
+    Some(moments::find(&names, &waves, MOST_MOMENTS))
+}
+const MOST_MOMENTS: usize = 6;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    #[default]
+    Edit,
+    Share,
+    Picture,
+    Color,
+}
+impl Page {
+    const ALL: [(&'static str, Self); 4] = [
+        ("Edit", Self::Edit),
+        ("Format", Self::Share),
+        ("Motion", Self::Picture),
+        ("Colour", Self::Color),
+    ];
+    /// What to show beside this page when there is room for two.
+    fn companion(self) -> (&'static str, Self) {
+        Self::ALL[match self {
+            Self::Edit | Self::Picture => 1,
+            _ => 2,
+        }]
+    }
+}
+
 enum Loaded {
     Clip(Option<Clip>),
     Wave(usize, Vec<u8>),
@@ -110,7 +206,24 @@ pub struct Studio {
     /// The edit before a drag, which becomes one undo step.
     before: Option<Edit>,
     note: String,
+    page: Page,
+    /// Suggested places, in time order.
+    moments: Vec<moments::Moment>,
+    /// The kept area while it is dragged.
+    panning: bool,
+    flow: flow::Flow,
+    /// The grade in the preview.
+    pub shown: grade::Shown,
+    /// The original colours show while Compare is held.
+    comparing: bool,
+    /// Styles, light or wheels, when there is no room for all of them.
+    part: usize,
+    still: Option<Receiver<Result<(PathBuf, ColorImage), ()>>>,
     pub queue: export::Queue,
+    /// Seconds into the chosen clip, noted during capture.
+    pub bookmarks: Vec<f64>,
+    /// The window that owns file pickers.
+    pub owner: usize,
 }
 
 fn tool(name: &str) -> Command {
@@ -240,9 +353,7 @@ fn usual_weights(names: &[String]) -> Vec<f32> {
 /// Ask the exporter how loud each track is in the recorded Mix.
 fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>> {
     use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
-    let python = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join(r"Python\pythoncore-3.12-64\python.exe");
-    let mut child = Command::new(python)
+    let mut child = Command::new(recorder::python())
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .current_dir(recorder::root())
         .args(["-B", "lab/export_edit.py", "--weights"])
@@ -309,6 +420,7 @@ impl Studio {
         self.parked = None;
         self.view = (0., 0.);
         self.heard = 0;
+        self.moments.clear();
         self.note.clear();
         self.chosen = Some((path, title));
         if !self.home.as_os_str().is_empty() {
@@ -353,42 +465,71 @@ impl Studio {
         let Some((path, _)) = self.chosen.clone() else {
             return;
         };
-        let known = self.project.as_ref().map(|p| {
-            let names = if p.weights.1 {
-                vec![]
-            } else {
-                p.clip.names.clone()
-            };
-            (p.clip.streams.clone(), names)
-        });
+        let known = self
+            .project
+            .as_ref()
+            .map(|p| (p.clip.clone(), p.weights.clone()));
+        let home = self.home.clone();
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
         self.stop = Arc::default();
         let stop = self.stop.clone();
         let ctx = ctx.clone();
         self.worker.run(move || {
-            let (streams, names) = known.unwrap_or_else(|| {
-                let clip = inspect(&path);
-                let found = clip
-                    .as_ref()
-                    .map_or_else(Default::default, |c| (c.streams.clone(), c.names.clone()));
-                let _ = tx.send(Loaded::Clip(clip));
+            let send = |message| {
+                let _ = tx.send(message);
                 ctx.request_repaint();
-                found
-            });
-            for (i, source) in streams.into_iter().enumerate() {
+            };
+            let id = identity(&path).map(|(id, _)| id);
+            let fresh = known.is_none();
+            if let Some((found, waves)) = id.as_ref().and_then(|id| kept(&home, id)) {
+                if fresh {
+                    send(Loaded::Clip(Some(found.clip)));
+                }
+                for (i, wave) in waves.into_iter().enumerate() {
+                    send(Loaded::Wave(i, wave));
+                }
+                send(Loaded::Weights(found.weights));
+                return;
+            }
+            let (clip, measured) = match known {
+                Some((clip, (levels, measured))) => (clip, measured.then_some(levels)),
+                None => {
+                    let clip = inspect(&path);
+                    send(Loaded::Clip(clip.clone()));
+                    let Some(clip) = clip else {
+                        return;
+                    };
+                    (clip, None)
+                }
+            };
+            let mut waves = vec![];
+            for (i, source) in clip.streams.iter().enumerate() {
                 let Some(wave) = waveform(&path, source.stream, &stop) else {
                     return;
                 };
-                let _ = tx.send(Loaded::Wave(i, wave));
-                ctx.request_repaint();
+                waves.push(wave.clone());
+                send(Loaded::Wave(i, wave));
             }
-            // A single track has no Mix.
-            if names.len() > 1
-                && let Some(found) = weights(&path, &names, &stop)
-            {
-                let _ = tx.send(Loaded::Weights(found));
-                ctx.request_repaint();
+            let levels = match measured {
+                Some(levels) => Some(levels),
+                // A single track has no Mix.
+                None if clip.names.len() < 2 => Some(usual_weights(&clip.names)),
+                None => weights(&path, &clip.names, &stop),
+            };
+            let (Some(id), Some(levels)) = (id, levels) else {
+                return;
+            };
+            send(Loaded::Weights(levels.clone()));
+            if !home.as_os_str().is_empty() {
+                let found = Kept {
+                    id,
+                    clip,
+                    weights: levels,
+                    waves: waves.iter().map(Vec::len).collect(),
+                };
+                // Only saves time later.
+                let _ = keep(&home, &found, &waves);
             }
         });
     }
@@ -398,6 +539,12 @@ impl Studio {
                 Loaded::Wave(i, wave) => {
                     self.waves.resize(self.waves.len().max(i + 1), vec![]);
                     self.waves[i] = wave;
+                    if let Some(p) = &self.project
+                        && self.waves.len() == p.clip.names.len()
+                    {
+                        self.moments = moments::find(&p.clip.names, &self.waves, MOST_MOMENTS);
+                        self.moments.sort_by(|a, b| a.at.total_cmp(&b.at));
+                    }
                 }
                 Loaded::Weights(found) => {
                     if let Some(p) = &mut self.project {
@@ -422,7 +569,16 @@ impl Studio {
         let edit = library::read::<Saved>(&self.home.join(file_name(&id)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
             .map_or_else(
-                || Edit::new(clip.frames, &clip.names),
+                || {
+                    // A new edit starts with the bookmarks made while playing.
+                    let mut edit = Edit::new(clip.frames, &clip.names);
+                    let frame = |at: &f64| (at * f64::from(clip.fps)).round() as i64;
+                    edit.markers = (self.bookmarks.iter().map(frame))
+                        .filter(|f| (0..clip.frames).contains(f))
+                        .collect();
+                    edit.markers.dedup();
+                    edit
+                },
                 |s| s.edit.upgraded(),
             );
         if let Some(movie) = &mut self.movie {
@@ -608,6 +764,18 @@ impl Studio {
             }
             return;
         }
+        if let Some(rx) = &self.still
+            && let Ok(result) = rx.try_recv()
+        {
+            self.still = None;
+            self.note = match result {
+                Ok((_, picture)) => {
+                    ctx.copy_image(picture);
+                    "Frame saved and copied".into()
+                }
+                Err(()) => "Could not save this frame".into(),
+            };
+        }
         self.wake(ctx);
         self.receive();
         self.follow();
@@ -635,6 +803,38 @@ impl Studio {
         }
         ready
     }
+    /// Show one of the pages for review renders.
+    pub fn pose(&mut self, name: &str) {
+        let page = match name {
+            "Studio-format" | "Studio-vertical" => Page::Share,
+            "Studio-look" => Page::Picture,
+            "Studio-colour" => Page::Color,
+            _ => return,
+        };
+        if page == self.page && name != "Studio-vertical" {
+            return;
+        }
+        self.page = page;
+        self.touch(|e| {
+            e.share = true;
+            e.look.shape = match name {
+                "Studio-look" => "square",
+                "Studio-colour" => "wide",
+                _ => "tall",
+            }
+            .into();
+            if name == "Studio-colour" {
+                e.look.grade = grade::style("Cinema");
+            }
+            e.look.blurred = name == "Studio-vertical";
+            e.look.megabytes = 10;
+            e.look.caption = if name == "Studio-format" {
+                String::new()
+            } else {
+                "Wait for the last one".into()
+            };
+        });
+    }
     /// The decoder gave up on the clip.
     pub fn fail(&mut self) {
         self.close();
@@ -660,6 +860,7 @@ impl Studio {
                         e.set_fade(1, 0, true, 60);
                     }
                     e.copy = false;
+                    e.share = false;
                 });
                 self.go(60);
                 self.quiet = true;
@@ -703,43 +904,128 @@ impl Studio {
     /// Draw the page. Returns true to open Library.
     pub fn show(&mut self, ui: &mut Ui, folder: &Path, blocked: bool) -> bool {
         let (dx, dy) = extra(ui);
+        let look = self
+            .project
+            .as_ref()
+            .filter(|p| p.edit.share)
+            .map(|p| p.edit.look.clone());
+        let (ratio, whole) = look
+            .as_ref()
+            .map_or((16. / 9., 0.), |l| (l.ratio(), f32::from(l.blurred)));
+        let grading = self.page == Page::Color && self.project.is_some();
+        let free = widgets::arrange(ui.ctx(), None);
+        let animate = free && ui.style().animation_time > 0. && !optics::Frame::get(ui.ctx()).light;
+        let goal = if free {
+            flow::Plan::new(dx, dy, ratio, whole, grading)
+        } else {
+            flow::Plan::fixed(dx, dy, whole)
+        };
+        let dt = ui.input(|i| i.unstable_dt);
+        let (plan, moving) = self.flow.step((dx, dy), goal, animate, dt);
+        if free {
+            widgets::arrange(ui.ctx(), Some([plan.viewer, plan.timeline, plan.tools]));
+        }
+        if moving {
+            ui.ctx().request_repaint();
+        }
         let mut viewer = widgets::section(ui, 0);
         let mut timeline = widgets::section(ui, 1);
         let mut tools = widgets::section(ui, 2);
-        let screen = rect(24., 86., 872. + dx, 400. + dy);
+        let screen = plan.viewer;
         media_slot(&viewer, screen);
-        panel(&timeline, rect(24., 502. + dy, 1352. + dx, 284.));
-        panel(&tools, rect(916. + dx, 86., 460., 400. + dy));
+        panel(&timeline, plan.timeline);
+        panel(&tools, plan.tools);
+        for (ui, r) in [(&mut timeline, plan.timeline), (&mut tools, plan.tools)] {
+            ui.set_clip_rect(ui.clip_rect().intersect(r.expand(3.)));
+        }
         if blocked {
             self.pause();
         }
         if let Some(movie) = &mut self.movie {
-            movie.stage(&viewer, screen.shrink(5.));
-            let hit = viewer.interact(screen, viewer.id().with("studio-picture"), Sense::click());
+            let id = viewer.id().with("studio-picture");
+            // Drag the picture inside its new frame to choose what is kept.
+            let window = look.as_ref().map(|l| l.window());
+            let loose = window.is_some_and(|w| w[2] < 0.999 || w[3] < 0.999);
+            let hit = if loose {
+                viewer
+                    .interact(screen, id, Sense::click_and_drag())
+                    .on_hover_cursor(CursorIcon::Grab)
+            } else {
+                viewer.interact(screen, id, Sense::click())
+            };
+            let slot = screen.shrink(flow::EDGE);
+            // The panel has the video's shape, unless the user arranged it.
+            let out = if free {
+                slot
+            } else {
+                let width = slot.width().min(slot.height() * ratio);
+                Rect::from_center_size(slot.center(), vec2(width, width / ratio))
+            };
+            if look.is_some() || moving {
+                let usual = edit::Look::default();
+                let look = look.as_ref().unwrap_or(&usual);
+                movie.rehearse(&viewer, out, look, plan.whole);
+                if hit.dragged() && !blocked {
+                    let map = viewer
+                        .ctx()
+                        .layer_transform_to_global(viewer.layer_id())
+                        .unwrap_or_default();
+                    let by = hit.drag_delta() / map.scaling;
+                    let [_, _, w, _] = look.window();
+                    // Both directions show the same scale of the recording.
+                    let across = out.width() / w;
+                    let down = across * 9. / 16.;
+                    self.panning = true;
+                    self.touch(|e| e.look.slide(-by.x / across, -by.y / down));
+                }
+            } else {
+                movie.stage(&viewer, out);
+            }
+            if std::mem::replace(&mut self.panning, hit.dragged()) && !hit.dragged() {
+                self.finish();
+            }
             if hit.clicked() && self.project.is_some() && !blocked {
                 self.toggle();
             }
         }
         if self.project.is_none() {
-            return self.empty(&mut viewer, &mut tools, screen);
+            return self.empty(&mut viewer, &mut tools, screen, plan.tools);
         }
         self.keys(ui, blocked);
-        self.transport(&mut timeline, 530. + dy);
+        self.transport(&mut timeline, plan.timeline);
+        let line = plan.timeline;
         self.lanes(
             &mut timeline,
-            rect(130., 556. + dy, 1226. + dx, 222.),
+            rect(
+                line.left() + 106.,
+                line.top() + 54.,
+                line.width() - 126.,
+                222.,
+            ),
             blocked,
         );
-        let library = self.tools(&mut tools, folder);
+        self.comparing = false;
+        let library = self.tools(&mut tools, plan.tools, folder, blocked);
+        // The next frame of the preview uses these colours.
+        let usual = grade::Grade::default();
+        let grade = self
+            .project
+            .as_ref()
+            .filter(|p| p.edit.share && !self.comparing)
+            .map_or(&usual, |p| &p.edit.look.grade);
+        let version = self.shown.version;
+        self.shown.set(grade);
+        if version != self.shown.version {
+            ui.ctx().request_repaint();
+        }
         // A drag or a held slider is one undo step.
         if self.before.is_some() && !ui.input(|i| i.pointer.any_down()) {
             self.finish();
         }
         library
     }
-    fn empty(&mut self, viewer: &mut Ui, tools: &mut Ui, screen: Rect) -> bool {
-        let (dx, _) = extra(tools);
-        let x = 944. + dx;
+    fn empty(&mut self, viewer: &mut Ui, tools: &mut Ui, screen: Rect, area: Rect) -> bool {
+        let (x, w) = (area.left() + 28., area.width() - 57.);
         text(tools, x, 122., "Studio", 28., WHITE);
         let waiting = self.movie.is_some() && self.note.is_empty();
         let message = if waiting {
@@ -760,13 +1046,13 @@ impl Studio {
             );
         }
         if let Some((path, title)) = self.chosen.clone().filter(|_| self.movie.is_none())
-            && button(tools, rect(x, 264., 403., 46.), "Continue last edit", false)
+            && button(tools, rect(x, 264., w, 46.), "Continue last edit", false)
         {
             self.open(path, title);
         }
         let status = self.queue.status();
         text(tools, x, 456., recorder::short(&status, 34), 16., MUTED);
-        button(tools, rect(x, 206., 403., 46.), "Open Library", true)
+        button(tools, rect(x, 206., w, 46.), "Open Library", true)
     }
     fn keys(&mut self, ui: &mut Ui, blocked: bool) {
         if blocked || ui.ctx().wants_keyboard_input() {
@@ -807,6 +1093,114 @@ impl Studio {
         if press(plain, Key::O) {
             self.change(|e| e.end_at(at));
         }
+        if press(plain, Key::M) {
+            self.mark();
+        }
+        if press(plain, Key::ArrowUp) {
+            self.visit(false);
+        }
+        if press(plain, Key::ArrowDown) {
+            self.visit(true);
+        }
+    }
+    /// Mark the source frame under the playhead, or remove its marker.
+    fn mark(&mut self) {
+        let Some(p) = &self.project else {
+            return;
+        };
+        let frame = p.edit.source(self.position() as i64).1;
+        let near = i64::from(p.clip.fps) / 5;
+        self.change(|e| e.mark(frame, near));
+    }
+    /// Markers and suggested moments that are still in the edit, in edit frames.
+    fn places(&self) -> Vec<i64> {
+        let Some(p) = &self.project else {
+            return vec![];
+        };
+        let fps = f64::from(p.clip.fps);
+        let mut places: Vec<i64> = (self.moments.iter())
+            .map(|m| (f64::from(m.at) * fps) as i64)
+            .chain(p.edit.markers.iter().copied())
+            .filter(|f| p.edit.keeps(*f))
+            .map(|f| p.edit.place(f as f64) as i64)
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        places
+    }
+    /// Go to the next or previous marked or suggested place.
+    fn visit(&mut self, forward: bool) {
+        let at = self.position() as i64;
+        let places = self.places();
+        let next = if forward {
+            places.iter().find(|p| **p > at)
+        } else {
+            places.iter().rev().find(|p| **p < at)
+        };
+        if let Some(&next) = next {
+            self.go(next);
+        }
+    }
+    /// Keep only the parts around markers, or around suggestions without any.
+    fn highlights(&mut self) {
+        let Some(p) = &self.project else {
+            return;
+        };
+        let fps = f64::from(p.clip.fps);
+        let marked: Vec<_> = (p.edit.markers.iter())
+            .map(|&f| moments::Moment {
+                at: (f as f64 / fps) as f32,
+                score: 0.,
+                reason: String::new(),
+            })
+            .collect();
+        let chosen = if marked.is_empty() {
+            &self.moments
+        } else {
+            &marked
+        };
+        let mut spans = moments::ranges(chosen, fps, p.clip.frames, 5., 3.);
+        spans.truncate(edit::MOST_PIECES);
+        if spans.is_empty() {
+            self.note = "Press M to mark a place first".into();
+            return;
+        }
+        self.change(|e| e.set_spans(spans));
+        self.go(0);
+    }
+    /// Save the frame on screen as a picture beside the clips.
+    fn snapshot(&mut self, folder: &Path, ctx: &Context) {
+        let Some(p) = &self.project else {
+            return;
+        };
+        let frame = p.edit.source(self.position() as i64).1;
+        let fps = p.clip.fps;
+        let source = p.path.clone();
+        let target = folder.join(format!(
+            "Frame-{}-{frame}.png",
+            file_name(&p.id).trim_end_matches(".json")
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.still = Some(rx);
+        self.note = "Saving frame…".into();
+        let ctx = ctx.clone();
+        self.worker.run(move || {
+            let make = || {
+                let at = (frame as f64 - 0.5).max(0.) / f64::from(fps);
+                let mut command = tool("ffmpeg.exe");
+                command
+                    .args(["-nostdin", "-y", "-ss", &format!("{at:.6}"), "-i"])
+                    .arg(source)
+                    .args(["-frames:v", "1", "-update", "1", "-f", "image2"])
+                    .arg(&target);
+                command.status().ok().filter(|s| s.success())?;
+                let rgb = image::open(&target).ok()?.into_rgb8();
+                let size = [rgb.width() as usize, rgb.height() as usize];
+                Some((target.clone(), ColorImage::from_rgb(size, rgb.as_raw())))
+            };
+            let _ = tx.send(make().ok_or(()));
+            ctx.request_repaint();
+        });
     }
     fn split(&mut self, at: i64) {
         self.change(|e| {
@@ -823,19 +1217,27 @@ impl Studio {
         self.change(|e| e.start_at(at));
         self.go(0);
     }
-    fn transport(&mut self, ui: &mut Ui, y: f32) {
-        let (dx, _) = extra(ui);
+    /// Playback and cutting. The buttons draw together in a narrow panel.
+    fn transport(&mut self, ui: &mut Ui, area: Rect) {
+        let y = area.top() + 28.;
+        let left = area.left();
+        let tight = ((1330. - area.width()) / 380.).clamp(0., 1.);
+        let mix = |wide: f32, narrow: f32| wide + (narrow - wide) * tight;
         let at = self.position() as i64;
         let playing = self.movie.as_ref().is_some_and(|m| m.playing());
         let morph = tween(ui, ui.id().with("studio-play"), playing);
-        let circle = |x: f32, size: f32| Rect::from_center_size(pos2(x, y), Vec2::splat(size));
+        let circle =
+            |x: f32, size: f32| Rect::from_center_size(pos2(left + x, y), Vec2::splat(size));
         let label = if playing { "Pause" } else { "Play" };
-        if icon_button(ui, circle(58., 44.), label, true, |p, c, ink| {
+        if icon_button(ui, circle(34., 44.), label, true, |p, c, ink| {
             icons::play_pause(p, c, morph, ink)
         }) {
             self.toggle();
         }
-        for (x, label, by) in [(104., "Previous frame", -1), (142., "Next frame", 1)] {
+        for (x, label, by) in [
+            (mix(80., 74.), "Previous frame", -1),
+            (mix(118., 106.), "Next frame", 1),
+        ] {
             if icon_button(ui, circle(x, 36.), label, false, |p, c, ink| {
                 icons::frame(p, c, by > 0, ink)
             }) {
@@ -851,43 +1253,67 @@ impl Studio {
             time(at as f64, fps),
             time(p.edit.len() as f64, fps)
         );
-        text(ui, 172., y, now, 17., WHITE);
+        text(ui, left + mix(148., 126.), y, now, mix(17., 15.), WHITE);
         let (undo, redo) = (!p.undo.is_empty(), !p.redo.is_empty());
         let several = p.edit.spans.len() > 1;
-        let place = |x: f32, w: f32| rect(x, y - 19., w, 38.);
+        let place = |x: f32, w: f32| rect(left + x, y - 19., w, 38.);
         let act = |ui: &mut Ui, r: Rect, label: &str, ready: bool| {
             ui.add_enabled_ui(ready, |ui| button(ui, r, label, false))
                 .inner
         };
-        if act(ui, place(372., 76.), "Undo", undo) {
-            self.step_back(false);
+        for (x, label, forward, ready) in [
+            (mix(368., 306.), "Undo", false, undo),
+            (mix(410., 342.), "Redo", true, redo),
+        ] {
+            let hit = ui
+                .add_enabled_ui(ready, |ui| {
+                    icon_button(ui, circle(x, 36.), label, false, |p, c, ink| {
+                        icons::undo(p, c, forward, ink)
+                    })
+                })
+                .inner;
+            if hit {
+                self.step_back(forward);
+            }
         }
-        if act(ui, place(456., 76.), "Redo", redo) {
-            self.step_back(true);
-        }
-        if act(ui, place(556., 76.), "Split", true) {
+        let short = tight > 0.5;
+        if act(ui, place(mix(450., 370.), mix(82., 60.)), "Split", true) {
             self.split(at);
         }
-        if act(ui, place(640., 86.), "Delete", several) {
+        if act(ui, place(mix(540., 435.), mix(90., 72.)), "Delete", several) {
             self.delete(at);
         }
-        if act(ui, place(734., 110.), "Start here", true) {
+        let start = if short { "Start" } else { "Start here" };
+        if act(ui, place(mix(638., 512.), mix(116., 60.)), start, true) {
             self.trim_start(at);
         }
-        if act(ui, place(852., 102.), "End here", true) {
+        let end = if short { "End" } else { "End here" };
+        if act(ui, place(mix(762., 577.), mix(108., 56.)), end, true) {
             self.change(|e| e.end_at(at));
         }
-        if let Some(name) = self.hearing()
-            && button(ui, place(978., 140.), format!("Hear {name}"), name != "Mix")
-        {
-            self.hear_next();
+        let name = self.hearing();
+        if let Some(name) = name {
+            let label = if short {
+                name.clone()
+            } else {
+                format!("Hear {name}")
+            };
+            if button(
+                ui,
+                place(mix(904., 646.), mix(146., 84.)),
+                label,
+                name != "Mix",
+            ) {
+                self.hear_next();
+            }
         }
+        let edge = area.width();
         for (x, w, label, factor) in [
-            (1194., 44., "−", 2.),
-            (1246., 56., "Fit", 0.),
-            (1310., 44., "+", 0.5),
+            (mix(182., 134.), mix(44., 36.), "−", 2.),
+            (mix(130., 94.), mix(56., 44.), "Fit", 0.),
+            (mix(66., 46.), mix(44., 36.), "+", 0.5),
         ] {
-            if button(ui, place(x + dx, w), label, false) {
+            if button(ui, place(edge - x, w), label, false) {
                 self.zoom(factor, self.position());
             }
         }
@@ -1062,14 +1488,72 @@ impl Studio {
         }
         for (j, sound) in p.edit.sounds.iter().enumerate() {
             let color = if sound.muted { MUTED } else { WHITE };
-            text(ui, 44., lane(j).center().y, &sound.name, 16., color);
+            text(
+                ui,
+                area.left() - 86.,
+                lane(j).center().y,
+                &sound.name,
+                16.,
+                color,
+            );
         }
-        text(ui, 44., film.center().y, "Clip", 16., WHITE);
+        text(ui, area.left() - 86., film.center().y, "Clip", 16., WHITE);
+
+        // Suggested moments and markers sit between the ruler and the film.
+        let row = area.top() + 17.;
+        let mut signs = vec![];
+        for m in &self.moments {
+            let hint = format!("{} at {}", m.reason, time(f64::from(m.at) * fps, fps));
+            signs.push(((f64::from(m.at) * fps) as i64, false, hint));
+        }
+        for &frame in &p.edit.markers {
+            let hint = format!("Marker at {}", time(frame as f64, fps));
+            signs.push((frame, true, hint));
+        }
+        signs.retain(|(frame, ..)| p.edit.keeps(*frame));
 
         // Pointer. Edges come last so they win over the timeline below them.
         let scrubber = ui
             .interact(body, ui.id().with("lanes"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
+        let mut wanted = None;
+        for (i, (frame, own, hint)) in signs.iter().enumerate() {
+            let place = p.edit.place(*frame as f64);
+            let c = pos2(x_of(place), row);
+            if !area.x_range().contains(c.x) {
+                continue;
+            }
+            let hit = ui
+                .interact(
+                    Rect::from_center_size(c, vec2(16., 18.)),
+                    ui.id().with(("sign", i)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(hint);
+            let size = if hit.hovered() { 6.5 } else { 5. };
+            let shape = [
+                vec2(0., -size),
+                vec2(size, 0.),
+                vec2(0., size),
+                vec2(-size, 0.),
+            ]
+            .map(|v| c + v)
+            .to_vec();
+            let (fill, line) = if *own {
+                (WHITE, WHITE)
+            } else {
+                (Color32::from_gray(24), Color32::from_gray(225))
+            };
+            painter.add(Shape::convex_polygon(
+                shape,
+                fill,
+                Stroke::new(1.5_f32, line),
+            ));
+            if hit.clicked() && !blocked {
+                wanted = Some(place as i64);
+            }
+        }
         let mut grabbed = None;
         for (i, r) in pieces.iter().enumerate() {
             for end in [false, true] {
@@ -1261,6 +1745,9 @@ impl Studio {
         {
             self.toggle();
         }
+        if let Some(at) = wanted {
+            self.go(at);
+        }
 
         // Wheel. Up and down zoom, sideways or Shift moves.
         let map = ui
@@ -1285,6 +1772,8 @@ impl Studio {
         let Some(p) = &self.project else {
             return;
         };
+        let copy = p.edit.copy && !p.edit.share;
+        self.note.clear();
         self.queue.add(export::Order {
             title: p.title.clone(),
             source: p.path.clone(),
@@ -1292,25 +1781,396 @@ impl Studio {
             bytes: p.bytes,
             fps: p.clip.fps,
             frames: p.clip.frames,
-            spans: if p.edit.copy {
+            spans: if copy {
                 p.edit.copied(&p.clip.keys)
             } else {
                 p.edit.cuts()
             },
             sounds: p.edit.sounds.clone(),
-            parts: p.edit.parts(p.edit.copy.then_some(&p.clip.keys)),
-            copy: p.edit.copy,
+            parts: p.edit.parts(copy.then_some(&p.clip.keys)),
+            copy,
+            look: p.edit.share.then(|| p.edit.look.clone()),
         });
     }
-    fn tools(&mut self, ui: &mut Ui, folder: &Path) -> bool {
-        let (dx, _) = extra(ui);
-        let x = 944. + dx;
+    /// One row of choices. Returns the one just picked.
+    fn choices<T: Copy + PartialEq>(
+        ui: &mut Ui,
+        (x, y, w): (f32, f32, f32),
+        now: Option<T>,
+        list: &[(&str, T)],
+    ) -> Option<T> {
+        let step = (w + 6.) / list.len() as f32;
+        let mut picked = None;
+        for (i, &(name, value)) in list.iter().enumerate() {
+            let lit = now == Some(value);
+            if button(ui, rect(x + i as f32 * step, y, step - 6., 34.), name, lit) && !lit {
+                picked = Some(value);
+            }
+        }
+        picked
+    }
+    fn modern(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.edit.look.av1)
+    }
+    /// What kind of file comes out.
+    fn share_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
+        let p = self.project.as_ref().unwrap();
+        let (share, look) = (p.edit.share, p.edit.look.clone());
+        let seconds = p.edit.len() as f64 / f64::from(p.clip.fps) * 100. / f64::from(look.speed);
+        let now = if !share {
+            0
+        } else {
+            match look.shape.as_str() {
+                "wide" => 1,
+                "tall" if look.blurred => 3,
+                "tall" => 2,
+                "square" => 4,
+                _ => 5,
+            }
+        };
+        let kinds = [
+            ("Clip", 0),
+            ("Wide", 1),
+            ("Vertical", 2),
+            ("Blurred", 3),
+            ("Square", 4),
+        ];
+        if let Some(kind) = Self::choices(ui, (x, 214., w), Some(now), &kinds) {
+            self.change(|e| {
+                e.share = kind > 0;
+                if kind > 0 {
+                    e.look.shape = ["", "wide", "tall", "tall", "square"][kind].into();
+                    e.look.blurred = kind == 3;
+                }
+            });
+        }
+        if !share {
+            let p = self.project.as_ref().unwrap();
+            let copy = p.edit.copy;
+            if let Some(value) = Self::choices(
+                ui,
+                (x, 254., w),
+                Some(copy),
+                &[("Exact cuts", false), ("Fast copy", true)],
+            ) {
+                self.change(|e| e.copy = value);
+            }
+            let p = self.project.as_ref().unwrap();
+            let length = |s: &[[i64; 2]]| s.iter().map(|s| s[1] - s[0]).sum::<i64>();
+            let added = length(&p.edit.copied(&p.clip.keys)) - length(&p.edit.cuts());
+            let lines = if !copy {
+                [
+                    "Exact on every frame. Only the pictures next to a cut".into(),
+                    "are encoded again, so quality stays the same.".into(),
+                ]
+            } else if added > 0 {
+                [
+                    "Keeps every recorded picture as it is.".into(),
+                    format!(
+                        "Cuts start up to {:.2} s early.",
+                        added as f64 / f64::from(p.clip.fps)
+                    ),
+                ]
+            } else {
+                [
+                    "Keeps every recorded picture as it is.".into(),
+                    "No extra frames needed.".into(),
+                ]
+            };
+            text(ui, x, 310., &lines[0], 15., MUTED);
+            text(ui, x, 332., &lines[1], 15., MUTED);
+            return;
+        }
+        let limits = [
+            ("Any", 0),
+            ("10 MB", 10),
+            ("25 MB", 25),
+            ("50 MB", 50),
+            ("100 MB", 100),
+        ];
+        if let Some(size) = Self::choices(ui, (x, 254., w), Some(look.megabytes), &limits) {
+            self.change(|e| e.look.megabytes = size);
+        }
+        let sizes = [
+            ("720p", 720),
+            ("1080p", 1080),
+            ("1440p", 1440),
+            ("4K", 2160),
+        ];
+        if let Some(height) = Self::choices(ui, (x, 294., w), Some(look.height), &sizes) {
+            self.change(|e| e.look.height = height);
+        }
+        let rates = [("30 fps", 30), ("60 fps", 60), ("120 fps", 120)];
+        if let Some(rate) = Self::choices(ui, (x, 334., w - 104.), Some(look.rate), &rates) {
+            self.change(|e| e.look.rate = rate);
+        }
+        if button(ui, rect(x + w - 92., 334., 92., 34.), "AV1", look.av1) {
+            self.change(|e| e.look.av1 = !e.look.av1);
+        }
+        if look.megabytes > 0 {
+            // The same budget as lab/looks.py.
+            let rate = f64::from(look.megabytes) * 8000. * 0.955 / seconds - 128.;
+            if rate < 350. {
+                self.note = "Too long for this file size".into();
+            } else if self.note == "Too long for this file size" {
+                self.note.clear();
+            }
+        }
+    }
+    /// One labelled slider. Double-click returns it to `usual`.
+    fn slide(
+        ui: &mut Ui,
+        r: Rect,
+        name: &str,
+        at: f32,
+        range: std::ops::RangeInclusive<f32>,
+        (step, usual): (f64, f32),
+    ) -> Option<f32> {
+        let y = r.center().y;
+        text(ui, r.left(), y, name, 15., MUTED);
+        let mut value = at;
+        let track = r.width() - 82. - 40.;
+        ui.spacing_mut().slider_width = track - 8.;
+        let slider = Slider::new(&mut value, range)
+            .step_by(step)
+            .show_value(false);
+        let bar = rect(r.left() + 80., y - 14., track, 28.);
+        let moved = ui.put(bar, slider);
+        right(ui, r.right() - 2., y, at.round(), 15., WHITE);
+        if moved.double_clicked() {
+            return Some(usual);
+        }
+        moved.changed().then_some(value)
+    }
+    /// Movement, size and words in a finished video.
+    fn picture_page(&mut self, ui: &mut Ui, x: f32, w: f32, blocked: bool) {
+        let look = self.project.as_ref().unwrap().edit.look.clone();
+        type Change = Box<dyn FnOnce(&mut edit::Look)>;
+        let mut edited: Option<Change> = None;
+        text(ui, x, 231., "Motion blur", 15., MUTED);
+        let blurs = [("Off", 0), ("Light", 25), ("Natural", 50), ("Full", 100)];
+        if let Some(blur) = Self::choices(ui, (x + 92., 214., w - 92.), Some(look.blur), &blurs) {
+            self.change(|e| {
+                e.share = true;
+                e.look.blur = blur;
+            });
+        }
+        let half = (w - 14.) * 0.5;
+        let cell = |i: usize| {
+            rect(
+                x + (i % 2) as f32 * (half + 14.),
+                254. + (i / 2) as f32 * 34.,
+                half,
+                32.,
+            )
+        };
+        let zoom = look.zoom as f32;
+        if let Some(v) = Self::slide(ui, cell(0), "Zoom %", zoom, 100.0..=300., (5., 100.)) {
+            edited = Some(Box::new(move |l| l.zoom = v as u32));
+        }
+        let speed = look.speed as f32;
+        if let Some(v) = Self::slide(ui, cell(1), "Speed %", speed, 25.0..=200., (5., 100.)) {
+            edited = Some(Box::new(move |l| l.speed = v as u32));
+        }
+        let sharpen = look.sharpen as f32;
+        if let Some(v) = Self::slide(ui, cell(2), "Sharpen", sharpen, 0.0..=100., (5., 0.)) {
+            edited = Some(Box::new(move |l| l.sharpen = v as i32));
+        }
+        if let Some(edit) = edited {
+            self.touch(|e| {
+                e.share = true;
+                edit(&mut e.look);
+            });
+        }
+        if button(ui, cell(3), "RTX upscaling", look.rtx) {
+            self.change(|e| {
+                e.share = true;
+                e.look.rtx = !e.look.rtx;
+            });
+        }
+        let field = rect(x, 330., w, 36.);
+        surface(ui, field, 18, Surface::Well);
+        let mut caption = look.caption.clone();
+        let entry = ui.add_enabled_ui(!blocked, |ui| {
+            ui.put(
+                field,
+                TextEdit::singleline(&mut caption)
+                    .id_salt("studio-caption")
+                    .frame(false)
+                    .char_limit(120)
+                    .margin(Margin::symmetric(16, 8))
+                    .hint_text(RichText::new("Caption").color(MUTED))
+                    .font(FontId::proportional(16.)),
+            )
+        });
+        if entry.inner.changed() {
+            self.touch(|e| {
+                e.share = true;
+                e.look.caption = caption;
+            });
+        }
+        if entry.inner.lost_focus() {
+            self.finish();
+        }
+    }
+    fn regrade(&mut self, action: impl FnOnce(&mut grade::Grade)) {
+        self.touch(|e| {
+            e.share = true;
+            action(&mut e.look.grade);
+        });
+    }
+    /// Colour styles, light and wheels. All at once in the tall panel.
+    fn color_page(&mut self, ui: &mut Ui, x: f32, w: f32, tall: bool) {
+        let now = self.project.as_ref().unwrap().edit.look.grade.clone();
+        let mut y = 214.;
+        if !tall {
+            let parts = [("Styles", 0), ("Light", 1), ("Wheels", 2)];
+            if let Some(part) = Self::choices(ui, (x, y, w), Some(self.part), &parts) {
+                self.part = part;
+            }
+            y += 40.;
+        }
+        let show = |part: usize| tall || self.part == part;
+        let (styles, light, wheels) = (show(0), show(1), show(2));
+        if styles {
+            let list = grade::STYLES;
+            let lit = list.iter().position(|name| grade::style(name) == now);
+            for row in 0..2 {
+                let names: Vec<_> = (row * 4..row * 4 + 4).map(|i| (list[i], i)).collect();
+                if let Some(i) = Self::choices(ui, (x, y, w), lit, &names) {
+                    self.change(|e| {
+                        e.share = true;
+                        e.look.grade = grade::style(list[i]);
+                    });
+                }
+                y += 38.;
+            }
+            y += 12.;
+        }
+        if wheels {
+            let across = (w - 32.) / 3.;
+            let size = if tall { across - 6. } else { 78. };
+            for (i, name) in grade::WHEELS.into_iter().enumerate() {
+                let middle = x + across * 0.5 + i as f32 * (across + 16.);
+                let circle =
+                    Rect::from_center_size(pos2(middle, y + size * 0.5), Vec2::splat(size));
+                if let Some(to) = wheel(ui, circle, name, now.wheels[i]) {
+                    self.regrade(|g| g.wheels[i] = to);
+                }
+                let line = y + size + 13.;
+                let mut level = now.wheels[i][2];
+                ui.spacing_mut().slider_width = across - 14.;
+                let bar = rect(middle - across * 0.5, line - 12., across, 24.);
+                let slider = Slider::new(&mut level, -100.0..=100.)
+                    .step_by(1.)
+                    .show_value(false);
+                let moved = ui.push_id(name, |ui| ui.put(bar, slider)).inner;
+                if moved.double_clicked() {
+                    self.regrade(|g| g.wheels[i][2] = 0.);
+                } else if moved.changed() {
+                    self.regrade(|g| g.wheels[i][2] = level);
+                }
+                if tall {
+                    ui.painter().text(
+                        pos2(middle, line + 20.),
+                        Align2::CENTER_CENTER,
+                        name,
+                        FontId::proportional(14.),
+                        MUTED,
+                    );
+                }
+            }
+            y += size + 50.;
+        }
+        if light {
+            let half = (w - 14.) * 0.5;
+            for (i, (name, field)) in grade::SLIDERS.into_iter().enumerate() {
+                let r = rect(
+                    x + (i % 2) as f32 * (half + 14.),
+                    y + (i / 2) as f32 * 30.,
+                    half,
+                    28.,
+                );
+                let at = *field(&mut now.clone());
+                if let Some(v) = Self::slide(ui, r, name, at, -100.0..=100., (1., 0.)) {
+                    self.regrade(|g| *field(g) = v);
+                }
+            }
+            y += 4. * 30. + 10.;
+        }
+        if !tall && !styles {
+            return;
+        }
+        let third = (w - 12.) / 3.;
+        let at = |i: usize| rect(x + i as f32 * (third + 6.), y, third, 34.);
+        let name = now
+            .file
+            .as_ref()
+            .and_then(|f| Some(recorder::short(&f.file_stem()?.to_string_lossy(), 13)));
+        let lit = name.is_some();
+        if button(ui, at(0), name.unwrap_or("Load LUT…".into()), lit) {
+            if lit {
+                self.change(|e| e.look.grade.file = None);
+            } else if let Ok(Some(path)) = player::pick(self.owner, 4) {
+                if grade::Cube::load(&path).is_some() {
+                    self.change(|e| {
+                        e.share = true;
+                        e.look.grade.file = Some(path);
+                    });
+                } else {
+                    self.note = "Not a 3D .cube table".into();
+                }
+            }
+        }
+        if button(ui, at(1), "Reset", false) {
+            self.change(|e| e.look.grade = grade::style("Original"));
+        }
+        let held = at(2);
+        let compare = interaction(ui, held, "Compare with the original");
+        self.comparing = compare.is_pointer_button_down_on();
+        surface(
+            ui,
+            held,
+            17,
+            Surface::Control(f32::from(self.comparing || compare.hovered())),
+        );
+        ui.painter().text(
+            held.center(),
+            Align2::CENTER_CENTER,
+            if self.comparing {
+                "Original"
+            } else {
+                "Hold to compare"
+            },
+            FontId::proportional(15.),
+            WHITE,
+        );
+        if lit && tall {
+            let r = rect(x, y + 38., w, 26.);
+            if let Some(v) = Self::slide(ui, r, "LUT %", now.amount, 0.0..=100., (1., 100.)) {
+                self.regrade(|g| g.amount = v);
+            }
+        }
+    }
+    fn page(&mut self, ui: &mut Ui, page: Page, at: (f32, f32), tall: bool, rest: (&Path, bool)) {
+        let (x, w) = at;
+        match page {
+            Page::Edit => self.edit_page(ui, x, w, rest.0),
+            Page::Share => self.share_page(ui, x, w),
+            Page::Picture => self.picture_page(ui, x, w, rest.1),
+            Page::Color => self.color_page(ui, x, w, tall),
+        }
+    }
+    fn tools(&mut self, ui: &mut Ui, area: Rect, folder: &Path, blocked: bool) -> bool {
+        let (x, all) = (area.left() + 28., area.width() - 57.);
+        // Wide panels show two pages next to each other.
+        let second = ((area.width() - 800.) / 60.).clamp(0., 1.);
+        let w = if second > 0. { (all - 32.) * 0.5 } else { all };
         let p = self.project.as_ref().unwrap();
         let fps = f64::from(p.clip.fps);
-        text(ui, x, 118., recorder::short(&p.title, 28), 21., WHITE);
-        let library = button(ui, rect(x + 303., 99., 100., 36.), "Library", false);
-        let (cuts, copied) = (p.edit.cuts(), p.edit.copied(&p.clip.keys));
-        let length = |spans: &[[i64; 2]]| spans.iter().map(|s| s[1] - s[0]).sum::<i64>();
+        let room = ((all - 130.) / 9.8) as usize;
+        text(ui, x, 118., recorder::short(&p.title, room), 21., WHITE);
+        let library = button(ui, rect(x + all - 100., 99., 100., 36.), "Library", false);
         let pieces = p.edit.spans.len();
         let summary = format!(
             "{} of {}   ·   {} piece{}   ·   Original kept",
@@ -1320,58 +2180,39 @@ impl Studio {
             if pieces == 1 { "" } else { "s" }
         );
         text(ui, x, 153., summary, 15., MUTED);
-        let sounds = p.edit.sounds.clone();
-        if sounds.is_empty() {
-            text(
-                ui,
-                x,
-                208.,
-                "This clip has no separate sound tracks",
-                16.,
-                MUTED,
+        let sounds = !p.edit.sounds.is_empty();
+        if let Some(page) = Self::choices(ui, (x, 172., w), Some(self.page), &Page::ALL) {
+            self.page = page;
+        }
+        let tall = area.height() > 600.;
+        let page = self.page;
+        ui.push_id("page", |ui| {
+            self.page(ui, page, (x, w), tall, (folder, blocked));
+        });
+        if second > 0. {
+            let (name, page) = page.companion();
+            let left = x + w + 32.;
+            let mut side = ui.new_child(UiBuilder::new().id_salt("companion"));
+            side.set_clip_rect(ui.clip_rect());
+            side.multiply_opacity(second);
+            text(&side, left, 189., name, 18., WHITE);
+            side.painter().line_segment(
+                [
+                    pos2(left - 16., 176.),
+                    pos2(left - 16., area.bottom() - 26.),
+                ],
+                Stroke::new(1_f32, Color32::from_white_alpha(20)),
             );
+            self.page(&mut side, page, (left, w), false, (folder, blocked));
         }
-        for (i, Sound { name, muted, level }) in sounds.iter().enumerate() {
-            let y = 190. + i as f32 * 40.;
-            text(ui, x, y, name, 17., if *muted { MUTED } else { WHITE });
-            let mut value = *level as f32;
-            ui.spacing_mut().slider_width = 196.;
-            let slider = Slider::new(&mut value, 0.0..=200.0)
-                .step_by(5.)
-                .show_value(false);
-            if ui.put(rect(x + 82., y - 14., 204., 28.), slider).changed() {
-                self.touch(|e| e.sounds[i].level = value as u32);
-            }
-            right(ui, x + 350., y, format!("{level}%"), 16., MUTED);
-            let spot = Rect::from_center_size(pos2(x + 383., y), Vec2::splat(34.));
-            let label = format!("{} {name}", if *muted { "Unmute" } else { "Mute" });
-            if icon_button(ui, spot, &label, false, |p, c, ink| {
-                icons::speaker(p, c, *muted, ink)
-            }) {
-                self.change(|e| e.sounds[i].muted = !e.sounds[i].muted);
-            }
-        }
-        let p = self.project.as_ref().unwrap();
-        let copy = p.edit.copy;
-        for (offset, label, value) in [(0., "Exact cuts", false), (206., "Fast copy", true)] {
-            let r = rect(x + offset, 304., 197., 38.);
-            if button(ui, r, label, copy == value) && copy != value {
-                self.change(|e| e.copy = value);
-            }
-        }
-        let extra_time = (length(&copied) - length(&cuts)) as f64;
-        let hint = if !copy {
-            "Encodes the picture again, cut on the exact frame.".into()
-        } else if extra_time > 0. {
-            format!(
-                "Keeps the recorded picture. Cuts start up to {:.2} s early.",
-                extra_time / fps
-            )
+        let share = self.project.as_ref().unwrap().edit.share;
+        let label = if share {
+            "Export for sharing"
         } else {
-            "Keeps the recorded picture. No extra frames needed.".into()
+            "Export"
         };
-        text(ui, x, 362., hint, 15., MUTED);
-        if button(ui, rect(x, 382., 403., 44.), "Export", true) {
+        let foot = area.bottom();
+        if button(ui, rect(x, foot - 104., w, 44.), label, true) {
             self.export(folder);
         }
         let busy = self.queue.busy();
@@ -1381,22 +2222,145 @@ impl Studio {
             self.note.clone()
         };
         let status = if status.is_empty() {
-            if self.plain {
-                "Playback keeps the recorded sound levels. Export uses yours.".into()
-            } else if sounds.is_empty() {
-                String::new()
-            } else {
-                "Drag the dots on a track to fade. Shift fades all.".into()
+            match self.page {
+                Page::Edit if self.plain => {
+                    "Playback keeps the recorded sound levels. Export uses yours.".into()
+                }
+                Page::Edit if sounds => "Drag the dots on a track to fade. Shift fades all.".into(),
+                Page::Share if share && self.modern() => {
+                    "AV1 is sharper in small files. Old devices can't play it.".into()
+                }
+                Page::Share if share => "Drag the picture to choose what stays in view.".into(),
+                Page::Picture => "Blur, speed and sharpening show in the exported file.".into(),
+                Page::Color => "Drag a wheel towards a colour. Double-click resets.".into(),
+                _ => String::new(),
             }
         } else {
             recorder::short(&status, 34)
         };
-        text(ui, x, 456., status, 15., MUTED);
-        if busy && button(ui, rect(x + 303., 438., 100., 36.), "Cancel", false) {
+        text(ui, x, foot - 30., status, 15., MUTED);
+        if busy
+            && button(
+                ui,
+                rect(x + w - 100., foot - 48., 100., 36.),
+                "Cancel",
+                false,
+            )
+        {
             self.queue.cancel();
         }
         library
     }
+    /// Sound levels and the tools that work on the whole clip.
+    fn edit_page(&mut self, ui: &mut Ui, x: f32, w: f32, folder: &Path) {
+        let sounds = self.project.as_ref().unwrap().edit.sounds.clone();
+        if sounds.is_empty() {
+            text(
+                ui,
+                x,
+                232.,
+                "This clip has no separate sound tracks",
+                16.,
+                MUTED,
+            );
+        }
+        for (i, Sound { name, muted, level }) in sounds.iter().enumerate() {
+            let y = 230. + i as f32 * 36.;
+            text(ui, x, y, name, 17., if *muted { MUTED } else { WHITE });
+            let mut value = *level as f32;
+            ui.spacing_mut().slider_width = w - 207.;
+            let slider = Slider::new(&mut value, 0.0..=200.0)
+                .step_by(5.)
+                .show_value(false);
+            if ui
+                .put(rect(x + 82., y - 14., w - 199., 28.), slider)
+                .changed()
+            {
+                self.touch(|e| e.sounds[i].level = value as u32);
+            }
+            right(ui, x + w - 53., y, format!("{level}%"), 16., MUTED);
+            let spot = Rect::from_center_size(pos2(x + w - 20., y), Vec2::splat(34.));
+            let label = format!("{} {name}", if *muted { "Unmute" } else { "Mute" });
+            if icon_button(ui, spot, &label, false, |p, c, ink| {
+                icons::speaker(p, c, *muted, ink)
+            }) {
+                self.change(|e| e.sounds[i].muted = !e.sounds[i].muted);
+            }
+        }
+        for (i, label) in ["Highlights", "Marker", "Save frame"]
+            .into_iter()
+            .enumerate()
+        {
+            let ready = i != 2 || self.still.is_none();
+            let step = (w + 6.) / 3.;
+            let r = rect(x + i as f32 * step, 332., step - 6., 36.);
+            let hit = ui
+                .add_enabled_ui(ready, |ui| button(ui, r, label, false))
+                .inner;
+            match i {
+                _ if !hit => {}
+                0 => self.highlights(),
+                1 => self.mark(),
+                _ => self.snapshot(folder, ui.ctx()),
+            }
+        }
+    }
+}
+/// A colour wheel. Dragging anywhere moves the dot by a little, so fine
+/// changes are easy. Returns the new push and keeps the brightness.
+fn wheel(ui: &Ui, r: Rect, name: &str, at: [f32; 3]) -> Option<[f32; 3]> {
+    let hit = ui
+        .interact(r, ui.id().with(("wheel", name)), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::Grab)
+        .on_hover_text(name);
+    let (c, radius) = (r.center(), r.width() * 0.5);
+    let p = ui.painter();
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(c, Color32::from_gray(46));
+    const PARTS: u32 = 48;
+    for i in 0..PARTS {
+        let turn = i as f32 / PARTS as f32 * std::f32::consts::TAU;
+        let color = grade::push(turn.cos(), turn.sin())
+            .map(|v| ((0.42 + v * 0.42).clamp(0., 1.) * 255.) as u8);
+        let edge = c + vec2(turn.cos(), -turn.sin()) * (radius - 1.);
+        mesh.colored_vertex(edge, Color32::from_rgb(color[0], color[1], color[2]));
+        mesh.add_triangle(0, i + 1, (i + 1) % PARTS + 1);
+    }
+    p.add(Shape::mesh(mesh));
+    let faint = Stroke::new(1_f32, Color32::from_white_alpha(26));
+    p.hline(r.x_range().shrink(6.), c.y, faint);
+    p.vline(c.x, r.y_range().shrink(6.), faint);
+    let ring = if hit.hovered() || hit.dragged() {
+        150
+    } else {
+        70
+    };
+    p.circle_stroke(
+        c,
+        radius - 0.5,
+        Stroke::new(1.5_f32, Color32::from_white_alpha(ring)),
+    );
+    let dot = c + vec2(at[0], -at[1]) * (radius - 8.);
+    p.circle(
+        dot,
+        5.5,
+        WHITE,
+        Stroke::new(2_f32, Color32::from_black_alpha(150)),
+    );
+    if hit.double_clicked() {
+        return Some([0., 0., at[2]]);
+    }
+    if !hit.dragged() || hit.drag_delta() == Vec2::ZERO {
+        return None;
+    }
+    let map = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .unwrap_or_default();
+    let by = hit.drag_delta() / map.scaling / (radius - 8.) * 0.7;
+    let to = vec2(at[0] + by.x, at[1] - by.y);
+    let to = to / to.length().max(1.);
+    Some([to.x, to.y, at[2]])
 }
 
 #[cfg(test)]

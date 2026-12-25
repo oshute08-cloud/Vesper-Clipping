@@ -194,3 +194,18 @@ pub fn expand(p: &Painter, c: Pos2, full: bool, color: Color32) {
         }
     }
 }
+/// A bent arrow for undo, mirrored for redo.
+pub fn undo(p: &Painter, c: Pos2, forward: bool, color: Color32) {
+    let flip = if forward { -1. } else { 1. };
+    let at = |x: f32, y: f32| c + vec2(x * flip, y);
+    let stroke = Stroke::new(1.8_f32, color);
+    let mut line = vec![at(-6., -3.)];
+    for i in 0..=10 {
+        let turn = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 10.;
+        line.push(at(2. + 4.5 * turn.cos(), 1.5 + 4.5 * turn.sin()));
+    }
+    line.push(at(-3., 6.));
+    p.add(Shape::line(line, stroke));
+    p.line_segment([at(-6., -3.), at(-2., -7.)], stroke);
+    p.line_segment([at(-6., -3.), at(-2., 1.)], stroke);
+}

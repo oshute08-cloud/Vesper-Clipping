@@ -1,5 +1,6 @@
 //! The decisions in one Studio edit. Frames count from zero. "Source" frames
 //! belong to the recording, "edit" frames to the shortened result.
+use super::grade;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,6 +18,109 @@ pub struct Part {
     pub span: [i64; 2],
     pub fades: Vec<Fade>,
 }
+/// How a finished video for sharing differs from the recording. The worker in
+/// lab/looks.py uses the same names and limits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    /// wide, tall, square or portrait.
+    pub shape: String,
+    /// Fill the empty area with a soft copy instead of cropping.
+    pub blurred: bool,
+    pub height: u32,
+    pub rate: u32,
+    /// Largest file, or zero for no limit.
+    pub megabytes: u32,
+    /// Percent. 100 shows the largest area that fits the shape.
+    pub zoom: u32,
+    /// Where the kept area lies, from 0 to 100 percent.
+    pub x: f32,
+    pub y: f32,
+    pub grade: grade::Grade,
+    pub sharpen: i32,
+    pub speed: u32,
+    /// How long the shutter stays open, in percent of an output frame.
+    pub blur: u32,
+    /// Enlarge with RTX Video where the driver has it.
+    pub rtx: bool,
+    /// Smaller files at the same quality, which old devices cannot play.
+    #[serde(default)]
+    pub av1: bool,
+    pub caption: String,
+    pub place: u32,
+}
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            shape: "wide".into(),
+            blurred: false,
+            height: 1080,
+            rate: 60,
+            megabytes: 0,
+            zoom: 100,
+            x: 50.,
+            y: 50.,
+            grade: grade::style("Original"),
+            sharpen: 0,
+            speed: 100,
+            blur: 0,
+            rtx: true,
+            av1: false,
+            caption: String::new(),
+            place: 88,
+        }
+    }
+}
+impl Look {
+    pub fn ratio(&self) -> f32 {
+        match self.shape.as_str() {
+            "tall" => 9. / 16.,
+            "square" => 1.,
+            "portrait" => 0.8,
+            _ => 16. / 9.,
+        }
+    }
+    /// The part of the picture that is kept sharp: left, top, width and height
+    /// from zero to one.
+    pub fn window(&self) -> [f32; 4] {
+        self.framed(self.ratio(), f32::from(self.blurred))
+    }
+    /// The same for a frame that is still changing shape. `whole` runs from
+    /// zero, which fills the frame, to one, which keeps the full width.
+    pub fn framed(&self, ratio: f32, whole: f32) -> [f32; 4] {
+        let zoom = self.zoom as f32 / 100.;
+        let part = (ratio * 9. / 16.).min(1.);
+        let (w, h) = ((part + (1. - part) * whole) / zoom, 1. / zoom);
+        [(1. - w) * self.x / 100., (1. - h) * self.y / 100., w, h]
+    }
+    /// Move the kept area by a fraction of the picture.
+    pub fn slide(&mut self, x: f32, y: f32) {
+        let [_, _, w, h] = self.window();
+        let moved = |at: f32, by: f32, size: f32| {
+            if size > 0.999 {
+                at
+            } else {
+                (at + by / (1. - size) * 100.).clamp(0., 100.)
+            }
+        };
+        (self.x, self.y) = (moved(self.x, x, w), moved(self.y, y, h));
+    }
+    fn fits(&self) -> bool {
+        ["wide", "tall", "square", "portrait"].contains(&self.shape.as_str())
+            && [720, 1080, 1440, 2160].contains(&self.height)
+            && [30, 60, 120].contains(&self.rate)
+            && self.megabytes <= 4000
+            && (100..=300).contains(&self.zoom)
+            && (0.0..=100.).contains(&self.x)
+            && (0.0..=100.).contains(&self.y)
+            && self.grade.fits()
+            && self.blur <= 200
+            && (0..=100).contains(&self.sharpen)
+            && (25..=200).contains(&self.speed)
+            && self.place <= 100
+    }
+}
+
 /// The export worker accepts this many separate cuts.
 pub const MOST_PIECES: usize = 64;
 
@@ -30,6 +134,14 @@ pub struct Edit {
     fades: Vec<Vec<Fade>>,
     /// Keep the recorded picture packets and start cuts on keyframes.
     pub copy: bool,
+    /// Render a finished video with `look` instead of a clip to edit again.
+    #[serde(default)]
+    pub share: bool,
+    #[serde(default)]
+    pub look: Look,
+    /// Marked source frames, in order.
+    #[serde(default)]
+    pub markers: Vec<i64>,
 }
 impl Edit {
     pub fn new(frames: i64, names: &[String]) -> Self {
@@ -45,6 +157,18 @@ impl Edit {
                 .collect(),
             fades: vec![vec![[0; 2]; names.len()]],
             copy: false,
+            share: false,
+            look: Look::default(),
+            markers: vec![],
+        }
+    }
+    /// Add a marker, or remove the one within `near` frames.
+    pub fn mark(&mut self, frame: i64, near: i64) {
+        if let Some(i) = self.markers.iter().position(|m| (m - frame).abs() <= near) {
+            self.markers.remove(i);
+        } else if self.markers.len() < 200 {
+            let i = self.markers.partition_point(|m| *m < frame);
+            self.markers.insert(i, frame);
         }
     }
     /// Replace every piece and drop the fades.
@@ -71,6 +195,9 @@ impl Edit {
             })
             && self.sounds.iter().map(|s| &s.name).eq(names)
             && self.sounds.iter().all(|s| s.level <= 200)
+            && self.look.fits()
+            && self.markers.len() <= 200
+            && self.markers.iter().all(|m| (0..frames).contains(m))
             && (self.fades.is_empty()
                 || self.fades.len() == self.spans.len()
                     && self.fades.iter().all(|f| {
@@ -319,6 +446,38 @@ mod tests {
         e.sounds[0].muted = true;
         assert_eq!(e.gains(&[1., 0.5], 0), [0., 1.5]);
         assert_eq!(e.gains(&[1., 0.5], 1), [0., 0.]);
+    }
+    #[test]
+    fn the_kept_area_stays_inside_the_picture() {
+        let mut look = Look::default();
+        assert_eq!(look.window(), [0., 0., 1., 1.]);
+        look.slide(0.3, 0.3);
+        assert_eq!((look.x, look.y), (50., 50.));
+        look.shape = "tall".into();
+        let [left, _, w, h] = look.window();
+        assert!((w * 16. / 9. / h - 9. / 16.).abs() < 1e-5 && (left + w / 2. - 0.5).abs() < 1e-5);
+        look.slide(-0.1, 0.);
+        assert!((look.window()[0] - (left - 0.1)).abs() < 1e-5);
+        look.slide(-5., 0.);
+        assert_eq!(look.window()[0], 0.);
+        look.blurred = true;
+        assert_eq!(look.window()[2], 1.);
+        look.zoom = 200;
+        look.slide(5., 5.);
+        assert_eq!(look.window(), [0.5, 0.5, 0.5, 0.5]);
+        assert!(look.fits());
+        look.zoom = 50;
+        assert!(!look.fits());
+    }
+    #[test]
+    fn markers_toggle_and_stay_in_order() {
+        let mut e = edit(&[[0, 1000]]);
+        for at in [500, 100, 900, 503] {
+            e.mark(at, 5);
+        }
+        assert_eq!(e.markers, [100, 900]);
+        assert!(e.fits(1000, &["Game".into(), "Mic".into()]));
+        assert!(!e.fits(900, &["Game".into(), "Mic".into()]));
     }
     #[test]
     fn edits_saved_before_fades_still_open() {

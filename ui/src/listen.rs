@@ -19,7 +19,7 @@ const MOST: usize = TRACKS.len();
 
 /// A separate track: its audio stream number, and the encoder's lead-in to skip.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub stream: u32,
     pub padding: u32,

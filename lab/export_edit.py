@@ -1,8 +1,10 @@
 """Export one Studio edit to a new file. The source is only ever read.
 
 Spans are half-open ranges of source frames, in order. Exact mode encodes the
-picture again. Copy mode keeps the recorded packets, so every span must start
+picture again only where a cut falls between keyframes, and everywhere if that
+is not possible. Copy mode keeps the recorded packets, so every span must start
 on a keyframe. Sound is cut on the sample grid and encoded once in both modes.
+A look renders one finished video for sharing instead.
 """
 from array import array
 import hashlib
@@ -17,6 +19,8 @@ import tempfile
 import threading
 import uuid
 
+import looks
+import smart_cut
 from join_parts import (ENCODE, FLAGS, LOCAL, cancelled, checkpoint, monitor, require, run, stamp,
                         streams, validate_grid)
 from replay import FF, PROBE
@@ -142,11 +146,29 @@ def keyframes(path):
     return {i for i, line in enumerate(out.split()) if b'K' in line}
 
 
-def encode(args, frames, fps, timeout):
-    """Run FFmpeg, printing progress and stopping when the UI goes away."""
+def encode(args, frames, fps, timeout, feed=None, cwd=None, source=None):
+    """Run FFmpeg, printing progress and stopping when the UI goes away.
+
+    `feed` writes the input video to its pipe. `source` is a finished pipe.
+    """
     checkpoint()
-    with sp.Popen([*args[:-1], '-progress', 'pipe:1', '-nostats', args[-1]], stdin=sp.DEVNULL,
-                  stdout=sp.PIPE, creationflags=FLAGS) as child:
+    with sp.Popen([*args[:-1], '-progress', 'pipe:1', '-nostats', args[-1]],
+                  stdin=sp.PIPE if feed else source or sp.DEVNULL,
+                  stdout=sp.PIPE, creationflags=FLAGS, cwd=cwd) as child:
+        broken = []
+
+        def supply():
+            try:
+                with child.stdin as pipe:
+                    feed(pipe)
+            except InterruptedError:
+                pass
+            except Exception as error:
+                broken.append(error)
+                child.kill()
+        if feed:
+            supplier = threading.Thread(target=supply, daemon=True)
+            supplier.start()
         finished = threading.Event()
         late = threading.Event()
 
@@ -177,8 +199,152 @@ def encode(args, frames, fps, timeout):
         checkpoint()
         if late.is_set():
             raise sp.TimeoutExpired(args, timeout)
-        if child.returncode:
-            raise sp.CalledProcessError(child.returncode, args)
+        if feed:
+            supplier.join(5)
+        if child.returncode or broken:
+            raise sp.CalledProcessError(child.returncode or 1, args) from (broken or [None])[0]
+
+
+def cut_video(source, spans, fps):
+    """Filters that join exact frame ranges as [v], and their inputs."""
+    graph, inputs = [], []
+    for i, (a, b) in enumerate(spans):
+        if a:
+            inputs += ['-ss', f'{(a-.5)/fps:.6f}']
+        inputs += ['-t', f'{(b-a+2)/fps:.6f}', *LOCAL, '-i', source]
+        graph.append(f'[{i}:v:0]trim=end_frame={b-a},setpts=N/({fps}*TB)[v{i}]')
+    # Number frames after joining. A one-frame span has no known duration, so
+    # the next one would otherwise replace it.
+    graph.append(''.join(f'[v{i}]' for i in range(len(spans))) + f'concat=n={len(spans)}:v=1:a=0,'
+                 f'setpts=N/({fps}*TB),fps={fps}[v]')
+    return graph, inputs
+
+
+class ToolFailed(Exception):
+    """The GPU tool could not make the pictures."""
+
+
+class Finisher:
+    """Decoded frames through the GPU tool, as a pipe for the encoder."""
+
+    def __init__(self, inputs, graph, args):
+        base = [a if a != '1' else '4' for a in ENCODE]
+        self.children = []
+        try:
+            self.children.append(sp.Popen(
+                [*base, *inputs, '-filter_complex', ';'.join([*graph, '[v]format=nv12[raw]']), '-map', '[raw]',
+                 '-f', 'rawvideo', 'pipe:1'], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                creationflags=FLAGS))
+            try:
+                self.children.append(sp.Popen(args, stdin=self.children[0].stdout, stdout=sp.PIPE,
+                                              stderr=sp.DEVNULL, creationflags=FLAGS))
+            except OSError:
+                raise ToolFailed() from None
+            self.children[0].stdout.close()
+            self.pipe = self.children[1].stdout
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def finish(self):
+        """Raise unless the tool made every frame it was asked for."""
+        self.pipe.close()
+        if self.children[1].wait(30):
+            raise ToolFailed()
+
+    def __exit__(self, *_):
+        for child in reversed(self.children):
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            if child.stdout:
+                child.stdout.close()
+
+
+def render(*job):
+    """One finished video with a single sound track."""
+    try:
+        finish_video(*job)
+    except ToolFailed:
+        checkpoint()
+        print('Finishing without the GPU tool', flush=True)
+        job[-2].unlink(missing_ok=True)
+        finish_video(*job, simple=True)
+
+
+def finish_video(look, source, spans, names, sounds, parts, fps, frames, work, output, timeout, simple=False):
+    count = sum(b-a for a, b in spans)
+    seconds = count/fps/(look['speed']/100)
+    kilobits, short, rate = 0, look['height'], int(min(look['rate'], fps))
+    if look['megabytes']:
+        kilobits, short, best = looks.budget(look['megabytes'], seconds)
+        short, rate = min(short, look['height']), min(rate, best)
+    size = looks.canvas(look['shape'], short)
+    total = max(1, round(seconds*rate))
+    args, inner = looks.finisher(look, size, spans, fps, rate, total, work)
+    pictures, cuts = cut_video(source, spans, fps)
+    stand_in = ''
+    if args and simple:
+        stand_in, args = looks.plain(args, work)+',', None
+    if args:
+        graph = []
+        inputs = ['-f', 'rawvideo', '-pix_fmt', 'nv12', '-s', f'{inner[0]}x{inner[1]}', '-r', str(rate),
+                  '-color_range', 'tv', '-colorspace', 'bt709', '-i', 'pipe:0']
+        first = '[0:v]'
+    else:
+        graph, inputs = pictures, cuts
+        first = f"[v]{stand_in}setpts=PTS/{look['speed']/100},fps={rate},"
+    first_audio = 1 if args else len(spans)
+    graph.append(first + looks.frame_filters(look, size, inner, work) + '[out]')
+    sound = []
+    if names:
+        inputs += [*LOCAL, '-i', source]
+        audio, made, labels = sound_graph(source, first_audio, names, sounds, parts, fps, frames)
+        graph += audio
+        if made:
+            pace = f"{looks.tempo(look['speed']/100)}," if look['speed'] != 100 else ''
+            graph.append(f"{labels[made[0]]}{pace}pan=stereo|c0=c0|c1=c{int(made[0] != 'Mic')}[heard]")
+            graph += [f'{labels[n]}anullsink' for n in made[1:]]
+            sound = ['-map', '[heard]', '-c:a', 'aac', '-b:a', f'{looks.AUDIO if kilobits else 192}k',
+                     '-ar', str(RATE)]
+    limit = look['megabytes']*1000000
+    # Filters may use more threads here. Capture is off during exports.
+    base = [a if a != '1' else '6' for a in ENCODE]
+    command = lambda: [*base, *inputs, '-filter_complex', ';'.join(graph), '-map', '[out]', *(sound or ['-an']),
+                       *looks.encoder(kilobits, rate, short, look['av1']), '-colorspace', 'bt709', '-color_primaries', 'bt709',
+                       '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', '-f', 'mp4', output]
+    for _ in range(3):
+        if args:
+            with Finisher(cuts, pictures, args) as frames_in:
+                try:
+                    encode(command(), total, rate, timeout, cwd=work, source=frames_in.pipe)
+                except sp.CalledProcessError:
+                    # Without pictures the encoder fails too. Blame the first.
+                    frames_in.finish()
+                    raise
+                frames_in.finish()
+        else:
+            encode(command(), total, rate, timeout, cwd=work)
+        made_size = output.stat().st_size
+        if not limit or made_size <= limit:
+            break
+        kilobits = int(kilobits*limit/made_size*.95)
+        output.unlink()
+    else:
+        raise looks.TooLong()
+    print('Checking export', flush=True)
+    looks.check(output, size, rate, total, bool(sound), look['av1'])
+
+
+def publish(source, key, output, target):
+    require(stamp(source) == key)
+    with output.open('r+b') as saved:
+        os.fsync(saved.fileno())
+    checkpoint()
+    output.rename(target)  # Same volume, non-replacing on Windows.
 
 
 def export(request):
@@ -206,8 +372,13 @@ def export(request):
     if request.get('parts'):
         parts = faded_parts(request['parts'], [s['name'] for s in request['sounds']], spans)
         choices.append(parts)
+    look = looks.read(request['look']) if request.get('look') else None
+    if look:
+        require(not copy)
+        choices.append(look)
     identity = json.dumps(choices)
-    target = folder / f'Edit-{hashlib.sha256(identity.encode()).hexdigest()[:16]}.mp4'
+    kind = 'Edit' if not look else 'Vertical' if look['shape'] == 'tall' else 'Share'
+    target = folder / f'{kind}-{hashlib.sha256(identity.encode()).hexdigest()[:16]}.mp4'
     if target.exists():
         raise FileExistsError(target)
     count = sum(b-a for a, b in spans)
@@ -224,6 +395,11 @@ def export(request):
         work = Path(temp)
         output = work / 'edit.partial'
         try:
+            if look:
+                render(look, source, spans, names, sounds, parts, fps, frames, work, output, timeout)
+                publish(source, key, output, target)
+                return target
+            cutter = None
             if copy:
                 keys = keyframes(source)
                 require(all(a in keys for a, _ in spans))
@@ -244,17 +420,21 @@ def export(request):
                          f'setts=pts={step}:dts={step}:duration=1/({fps}*TB)']
                 used = 1
             else:
-                for i, (a, b) in enumerate(spans):
-                    if a:
-                        inputs += ['-ss', f'{(a-.5)/fps:.6f}']
-                    inputs += ['-t', f'{(b-a+2)/fps:.6f}', *LOCAL, '-i', source]
-                    graph.append(f'[{i}:v:0]trim=end_frame={b-a},setpts=N/({fps}*TB)[v{i}]')
+                try:
+                    cutter = smart_cut.Cutter(source, fps, spans)
+                    cutter.prepare()
+                    starts = cutter.starts()
+                except (smart_cut.Unsupported, sp.SubprocessError):
+                    checkpoint()
+                    cutter = None
+            if cutter:
+                inputs = ['-f', 'h264', '-r', str(fps), '-i', 'pipe:0']
+                video = ['-map', '0:v:0', '-c:v', 'copy']
+                used = 1
+            elif not copy:
+                graph, inputs = cut_video(source, spans, fps)
                 used = len(spans)
-                # Number frames after joining. A one-frame span has no known
-                # duration, so the next one would otherwise replace it.
-                graph.append(''.join(f'[v{i}]' for i in range(used)) + f'concat=n={used}:v=1:a=0,'
-                             f'setpts=N/({fps}*TB),fps={fps}[v]')
-                video = ['-map', '[v]', '-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq',
+                video = ['-map', '[v]', '-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq',
                          '-rc', 'vbr', '-cq', '21', '-b:v', '0', '-maxrate', '100M', '-bufsize', '200M',
                          '-bf', '0', '-g', str(fps), '-profile:v', 'high', '-pix_fmt', 'yuv420p',
                          '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
@@ -275,16 +455,12 @@ def export(request):
                 maps = ['-an']
             encode([*ENCODE, *inputs, *(['-filter_complex', ';'.join(graph)] if graph else []),
                     *video, *maps, '-video_track_timescale', str(fps*1000), '-f', 'mp4', output],
-                   count, fps, timeout)
+                   count, fps, timeout, cutter and cutter.feed)
             print('Checking export', flush=True)
             out_fps, out_names, info = streams(output, count)
             require((out_fps, out_names) == (fps, made))
             validate_grid(output, work, fps, count, starts, info[2], timeout)
-            require(stamp(source) == key)
-            with output.open('r+b') as saved:
-                os.fsync(saved.fileno())
-            checkpoint()
-            output.rename(target)  # Same volume, non-replacing on Windows.
+            publish(source, key, output, target)
         finally:
             listing.unlink(missing_ok=True)
     return target
@@ -306,5 +482,7 @@ if __name__ == '__main__':
         sys.exit(2)
     except OSError as e:
         sys.exit(3 if e.errno == 28 else 4)
+    except looks.TooLong:
+        sys.exit(7)
     except (ValueError, KeyError, TypeError, ArithmeticError, sp.SubprocessError):
         sys.exit(5)

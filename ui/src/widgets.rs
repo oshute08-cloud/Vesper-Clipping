@@ -202,6 +202,26 @@ fn conflict(cards: &[Card; 5], regions: &[(&str, Rect)], area: Rect) -> bool {
             })
     })
 }
+/// Give this page's sections other places. Refuses when the user has arranged
+/// them, because their own layout wins.
+#[cfg(windows)]
+pub fn arrange(ctx: &Context, places: Option<[Rect; 3]>) -> bool {
+    ctx.data_mut(|d| {
+        let key = Id::new("page-places");
+        d.remove::<[Rect; 3]>(key);
+        let free = d
+            .get_temp::<Layout>(Id::new("page-layout"))
+            .is_none_or(|l| {
+                l.cards
+                    .iter()
+                    .all(|c| c.anchor.is_none() && c.scale == 100. && !c.hidden)
+            });
+        if let Some(places) = places.filter(|_| free) {
+            d.insert_temp(key, places);
+        }
+        free
+    })
+}
 pub fn section(ui: &mut Ui, index: usize) -> Ui {
     let layout = ui
         .ctx()
@@ -222,7 +242,16 @@ pub fn section(ui: &mut Ui, index: usize) -> Ui {
         return ui.new_child(builder);
     }
     let canvas = area(dx, dy);
-    let dst = card.bounds(src, canvas);
+    let places = ui
+        .ctx()
+        .data(|d| d.get_temp::<[Rect; 3]>(Id::new("page-places")))
+        .filter(|_| layout.tab == 3 && layout.desk);
+    let src = places.and_then(|p| p.get(index).copied()).unwrap_or(src);
+    let dst = if places.is_some() {
+        src
+    } else {
+        card.bounds(src, canvas)
+    };
     let layer = LayerId::new(Order::Middle, Id::new(("widget", layout.tab, index)));
     let base = ui
         .ctx()

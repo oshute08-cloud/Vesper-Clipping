@@ -137,7 +137,7 @@ impl Default for Layout {
             size: 30,
             mirror: false,
             backdrop: None,
-            game: false,
+            game: true,
             mode: fit(),
         }
     }
@@ -158,6 +158,11 @@ pub struct Scene {
     game: Option<preview::LiveView>,
     failed_source: Option<(usize, usize, u128, u32)>,
     note: String,
+    pub air: air::Air,
+    /// The camera that is in the stream. The preview lets go of it.
+    lent: Option<String>,
+    /// Whether the panel shows the scene instead of the stream.
+    arranging: bool,
 }
 impl Scene {
     pub fn load() -> Self {
@@ -348,7 +353,9 @@ impl Scene {
             p.text(
                 camera.center(),
                 Align2::CENTER_CENTER,
-                if self.feed.is_some() {
+                if self.lent.is_some() {
+                    "On the stream"
+                } else if self.feed.is_some() {
                     "Starting…"
                 } else {
                     "Camera off"
@@ -357,6 +364,24 @@ impl Scene {
                 WHITE,
             );
         }
+    }
+    /// The applied scene as lab/live_stream.py reads it.
+    fn program(&self) -> serde_json::Value {
+        let slot = &self.saved.slots[self.saved.index];
+        serde_json::json!({
+            "game": slot.game,
+            "mode": slot.mode,
+            "image": slot.backdrop.as_ref().filter(|_| !slot.game),
+            "camera": {
+                "x": slot.anchor[0], "y": slot.anchor[1], "size": slot.size,
+                "mirror": slot.mirror, "device": self.lent,
+            },
+        })
+    }
+    /// Images for review, without a camera or a stream.
+    pub fn pose(&mut self, name: &str) {
+        self.arranging = name == "Live-scene";
+        self.air.pose(name == "Live-air");
     }
     pub fn show(
         &mut self,
@@ -383,9 +408,72 @@ impl Scene {
         let x = 945. + dx;
         let u = &mut setup;
         panel(u, rect(916. + dx, 86., 460., 694. + dy));
-        text(u, x, 128., "Camera", 26., WHITE);
-        right(u, x + 400., 128., "Live only", 18., MUTED);
-        if self.scan.is_some() {
+        for (i, name) in ["Stream", "Scene"].into_iter().enumerate() {
+            let r = rect(x + i as f32 * 203., 104., 197., 40.);
+            if button(u, r, name, self.arranging == (i == 1)) {
+                self.arranging = i == 1;
+            }
+        }
+        let on = self.air.on();
+        if !on {
+            self.lent = None;
+        } else if let Some(device) = self.air.camera() {
+            self.lent = Some(device);
+        }
+        if !self.arranging {
+            let game = self.saved.slots[self.saved.index].game;
+            let ready = if recorder.session().is_none() || !recorder.armed {
+                Err("Start replay in Capture first")
+            } else if self.draft != self.saved {
+                Err("Apply or discard the scene changes first")
+            } else {
+                Ok(())
+            };
+            if let air::Ask::Start { rehearse } = self.air.show(u, x, ready, blocked) {
+                // Only a camera that is on right now goes into the stream.
+                self.lent = self.feed.as_ref().and_then(|_| {
+                    let id = &self.devices.get(self.selected)?.id;
+                    Some(String::from_utf16_lossy(&id[..id.len() - 1]))
+                });
+                self.feed = None;
+                let program = self.program();
+                self.air.start(program, &recorder.clips(), rehearse);
+            }
+            let line = if game {
+                "The desktop is never shown, even if the game closes."
+            } else {
+                "This scene has no game. Add it under Scene."
+            };
+            text(u, x, 640. + dy, line, 15., MUTED);
+            text(
+                u,
+                x,
+                668. + dy,
+                "Closing Vesper to the tray keeps the stream on.",
+                15.,
+                MUTED,
+            );
+            text(
+                u,
+                x,
+                696. + dy,
+                "Clips keep their own clean picture and sound.",
+                15.,
+                MUTED,
+            );
+        } else if on {
+            let text_line = match (&self.lent, self.devices.is_empty()) {
+                (Some(_), _) => "Your camera is in the stream",
+                _ => "No camera in the stream",
+            };
+            text(u, x, 198., text_line, 19., WHITE);
+            if self.lent.is_some() && button(u, rect(x, 230., 400., 48.), "Remove camera", false) {
+                self.lent = None;
+                let program = self.program();
+                self.air.take(program);
+            }
+            text(u, x, 310., "Apply puts changes on air.", 17., MUTED);
+        } else if self.scan.is_some() {
             text(u, x, 200., "Finding cameras…", 19., MUTED);
         } else if self.feed.is_none()
             && button(
@@ -415,7 +503,8 @@ impl Scene {
                 text(u, x, 198., "Waiting for camera…", 19., MUTED);
             }
         }
-        if let Some(device) = self.devices.get(self.selected) {
+        let camera = self.arranging && !on;
+        if let Some(device) = self.devices.get(self.selected).filter(|_| camera) {
             let label = recorder::short(&device.name, 30);
             if self.devices.len() > 1 && self.feed.is_none() {
                 if button(
@@ -436,7 +525,8 @@ impl Scene {
                 text(u, x, 266., label, 19., WHITE);
             }
         }
-        if self.feed.is_some() {
+        if !camera {
+        } else if self.feed.is_some() {
             if button(u, rect(x, 310., 400., 52.), "Stop camera", true) {
                 self.stop();
                 self.note.clear();
@@ -456,73 +546,75 @@ impl Scene {
             };
             u.ctx().request_repaint();
         }
-        if !scene.is_visible() {
+        if camera && !scene.is_visible() {
             text(u, x, 332., "Show the Preview widget to start", 17., MUTED);
         }
-        text(u, x, 400., recorder::short(&self.note, 48), 16., MUTED);
-        let current = &mut self.draft.slots[self.draft.index];
-        text(u, x, 451., "Background", 20., WHITE);
-        if button(
-            u,
-            rect(x + 162., 429., 238., 42.),
-            if current.game {
-                "Game on · Turn off"
-            } else {
-                "Use captured game"
-            },
-            current.game,
-        ) {
-            current.game = !current.game;
-            self.failed_source = None;
-            self.note.clear();
-        }
-        if current.game {
-            for (i, name) in ["Stretch", "Fit", "Fill"].iter().enumerate() {
-                if button(
-                    u,
-                    rect(x + i as f32 * 136., 482., 128., 45.),
-                    *name,
-                    current.mode == i as u8,
-                ) {
-                    current.mode = i as u8;
-                }
-            }
-        } else {
-            if button(u, rect(x, 482., 258., 45.), "Choose image", false) {
-                self.stop();
-                match player::pick(owner, 2) {
-                    Ok(Some(path)) => {
-                        self.draft.slots[self.draft.index].backdrop = Some(path);
-                        self.note.clear();
-                    }
-                    Err(_) => self.note = "Could not open image picker".into(),
-                    _ => {}
-                }
-            }
-            if button(u, rect(x + 270., 482., 130., 45.), "Clear", false) {
-                self.draft.slots[self.draft.index].backdrop = None;
-            }
-        }
-        for index in 0..3 {
+        if self.arranging {
+            text(u, x, 400., recorder::short(&self.note, 48), 16., MUTED);
+            let current = &mut self.draft.slots[self.draft.index];
+            text(u, x, 451., "Background", 20., WHITE);
             if button(
                 u,
-                rect(x + 136. * index as f32, 552., 128., 43.),
-                format!("Scene {}", index + 1),
-                self.draft.index == index,
+                rect(x + 162., 429., 238., 42.),
+                if current.game {
+                    "Game on · Turn off"
+                } else {
+                    "Use captured game"
+                },
+                current.game,
             ) {
-                self.draft.index = index;
+                current.game = !current.game;
+                self.failed_source = None;
                 self.note.clear();
             }
-        }
-        for (i, label) in [
-            "Camera stays out of clips and recordings.",
-            "Leaving Live stops the camera.",
-            "No broadcast or microphone input.",
-        ]
-        .iter()
-        .enumerate()
-        {
-            text(u, x, 640. + dy + i as f32 * 32., label, 17., MUTED);
+            if current.game {
+                for (i, name) in ["Stretch", "Fit", "Fill"].iter().enumerate() {
+                    if button(
+                        u,
+                        rect(x + i as f32 * 136., 482., 128., 45.),
+                        *name,
+                        current.mode == i as u8,
+                    ) {
+                        current.mode = i as u8;
+                    }
+                }
+            } else {
+                if button(u, rect(x, 482., 258., 45.), "Choose image", false) {
+                    self.stop();
+                    match player::pick(owner, 2) {
+                        Ok(Some(path)) => {
+                            self.draft.slots[self.draft.index].backdrop = Some(path);
+                            self.note.clear();
+                        }
+                        Err(_) => self.note = "Could not open image picker".into(),
+                        _ => {}
+                    }
+                }
+                if button(u, rect(x + 270., 482., 130., 45.), "Clear", false) {
+                    self.draft.slots[self.draft.index].backdrop = None;
+                }
+            }
+            for index in 0..3 {
+                if button(
+                    u,
+                    rect(x + 136. * index as f32, 552., 128., 43.),
+                    format!("Scene {}", index + 1),
+                    self.draft.index == index,
+                ) {
+                    self.draft.index = index;
+                    self.note.clear();
+                }
+            }
+            for (i, label) in [
+                "Camera stays out of clips and recordings.",
+                "Leaving Live stops the camera preview.",
+                "A camera that is on goes live with the scene.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                text(u, x, 640. + dy + i as f32 * 32., label, 17., MUTED);
+            }
         }
         let u = &mut layout;
         panel(u, rect(24., 599. + dy, 872. + dx, 181.));
@@ -573,6 +665,8 @@ impl Scene {
             {
                 self.saved = self.draft.clone();
                 self.note = "Live layout saved".into();
+                let program = self.program();
+                self.air.take(program);
             } else {
                 self.note = "Could not save Live layout".into();
             }
@@ -590,8 +684,10 @@ impl Scene {
             868. + dx,
             123.,
             match &self.feed {
+                _ if self.lent.is_some() => "Camera in the stream",
                 Some(f) if f.sequence > 0 => "● Camera on   ·   Offline",
                 Some(_) => "Starting camera…   ·   Offline",
+                None if on => "Preview",
                 None => "Camera off   ·   Offline",
             },
             18.,

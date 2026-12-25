@@ -1,8 +1,18 @@
 # Vesper
 
-M3 audio, [M4 composition](M4-COMPOSITION.md) and [M5 Studio](M5-STUDIO.md) are in progress. Capture now includes an audio mixer, saved framing presets and opt-in recording to separate ten-second MP4 parts. Library includes recovery for completed, unpublished saves. In the current build, open a game and choose **Start replay** for continuous 1080p recording. Vesper finds the game and records your desktop while you are alt-tabbed. See [automatic capture](M2-REPLAY.md#automatic-capture) to turn either off or pick a window yourself. Change the clip shortcut in Settings before recording. Press F8 by default to save the selected history plus keyframe alignment (60 seconds by default). Home and Library play actual MP4 recordings. Open **Library → Choose folder** to change the default **Videos/Vesper** destination. Studio, Live and several device controls remain simulations. See [M2 replay](M2-REPLAY.md) for setup, limits, tests and output locations.
+Vesper records your games on this PC, keeps the last minute ready to save, and has an editor, a library and a streaming page. Nothing is uploaded and nothing is collected. The only network connection is a live stream that you start yourself.
 
-Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup. The production recorder is pending.
+| Page | What it does | More |
+| --- | --- | --- |
+| Capture | 1080p replay up to 240 fps, recordings, separate game, mic and Discord tracks, automatic game detection | [Replay](M2-REPLAY.md), [audio](M3-AUDIO.md), [framing](M4-COMPOSITION.md) |
+| Library | Search, favourites, games, suggested titles, moments, storage limit, highlight reels | [Library](M7-LIBRARY.md) |
+| Studio | Cuts, fades, frame shapes, motion blur, upscaling, colour, exports sized for sharing | [Studio](M5-STUDIO.md) |
+| Live | Twitch, YouTube, Kick or your own server, with a camera and a panic button | [Live](M6-LIVE.md) |
+| Settings | Shortcuts, looks, health check, report without personal details, backup | [Release](M8-RELEASE.md) |
+
+In Capture, open a game and choose **Start replay**. Press F8 to save the last minute. Clips go to **Videos/Vesper** unless you choose another folder in Library. Run `.\lab\package.ps1` to make a folder and zip that run on another PC with an NVIDIA card.
+
+Windows x64 clipping software. Start with [M1 acceptance](M1-ACCEPTANCE.md) for the approved UI, Siege timing control, synthetic capture and quality results, and limitations. The [M1 review](M1-REVIEW.md) covers the demo walkthrough and earlier NVENC trials. See [the checkpoint](CHECKPOINT.md) for setup.
 
 ## Customise Vesper
 

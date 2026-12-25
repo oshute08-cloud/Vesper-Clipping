@@ -61,3 +61,33 @@ Run `python -B lab/memory_probe.py <clip.mp4>` for the full test, or add `--prof
 4. After the counter exits, run `python -B lab/profile_capture.py runs/capture-<timestamp>` using the printed directory. Inspect the matching replay.json for encoder errors. The script infers state from worker lifetime and the persisted preview preference. It discards four initial samples and two trailing samples per state. Keep the selected source visible throughout.
 
 Local evidence is in `runs/capture-20261223-162430-994`, `runs/window-1798043096428422900` and `runs/window-1798042985908134000`.
+
+## Replay and live together · 25 December 2026
+
+`lab/cost_check.py` records a 240 fps test window at 1080p120, 40 Mbps for 60 seconds without sound, then adds a 1080p60, 6 Mbps rehearsal. Each row covers 15 seconds. CPU is a percentage of one core, and this processor has 16 threads. Two runs, before and after a change to the stream encoder:
+
+| | CPU | Private memory | GPU | Encoder | Game p99 | Game p99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nothing | – | – | 16% | 0% | 4.59 ms | 4.64 ms |
+| Replay | 2.9–8.9% | 251–254 MB | 22% | 12% | 4.60 ms | 4.66 ms |
+| Replay and live, before | 23.9% | 938 MB | 29% | 23% | – | – |
+| Replay and live, after | 32.3% | 705 MB | 31% | 24% | 4.68 ms | 4.90 ms |
+
+The stream encoder now gets Direct3D textures and needs no CUDA context, which saves about 235 MB. The game kept 240 fps throughout. CPU differs between runs by more than the change itself, so no CPU saving is claimed. The test window is light and paced. A demanding game was not measured, so this does not show what a real game loses.
+
+## Stalls keep the replay
+
+The recorder used to restart after falling 250 ms behind, and after a game showed nothing new for one second. Each restart threw away the replay. A loading screen or a busy PC was enough, and this happened by itself right after a heavy build. It now catches up on delays of up to 2 seconds and repeats the last picture for up to 10. In `lab/stall_check.py` the recorder was frozen for 1.4 s and the game for 4 s. Two runs had no restarts, the right length and no timing errors.
+
+## HEVC and AV1 for recording · 25 December 2026
+
+Tested and not adopted. Three 12-second excerpts at 1080p60 were encoded with each codec at preset P1, low latency, no B-frames and target quality 20, as in replay. FFmpeg supplied the encoders. The excerpts came from H.264 clips, which may favour H.264 slightly.
+
+| Ceiling | H.264 | HEVC | AV1 |
+| --- | --- | --- | --- |
+| 12 Mbps, VMAF | 90.4 · 79.9 · 82.3 | 90.5 · 80.1 · 82.8 | 90.9 · 81.2 · 83.5 |
+| 20 Mbps, VMAF | 91.3 · 82.3 · 84.3 | 91.1 · 82.1 · 84.2 | 91.3 · 82.7 · 84.6 |
+
+HEVC moved the score by less than half a point. AV1 gained up to 1.2 points and used 4 to 13% more data to do it. Neither saves replay memory at the same quality. Both would make clips harder to open in Windows and in editors. Slower AV1 exports do gain, so Studio offers them.
+
+HDR, AMD and Intel stay open. This PC has no such graphics card, and no HDR capture was attempted, so nothing here could be verified.

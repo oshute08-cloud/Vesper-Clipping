@@ -155,11 +155,30 @@ pub(super) fn windows(hidden: bool) -> Vec<Found> {
     result.1
 }
 
+/// The folder with the helpers: the program's own, or the source folder of a
+/// development build.
 pub(super) fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_owned()
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.to_owned()))
+            .filter(|dir| dir.join("lab/selected.py").is_file())
+            .unwrap_or_else(|| source.to_owned())
+    })
+    .clone()
+}
+/// The Python runtime for the local helpers.
+pub(super) fn python() -> PathBuf {
+    let bundled = root().join(".tools").join("python").join("python.exe");
+    if bundled.is_file() {
+        return bundled;
+    }
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+        .join(r"Python\pythoncore-3.12-64\python.exe")
 }
 fn nonce() -> u128 {
     SystemTime::now()
@@ -262,6 +281,9 @@ pub(super) struct Recorder {
     scanned: Option<Instant>,
     #[serde(skip)]
     known: detect::Known,
+    /// When the window in front was checked, and whether it is a game.
+    #[serde(skip)]
+    front: Option<(Instant, bool)>,
     game_first: bool,
     #[serde(skip)]
     preview: Option<preview::Preview>,
@@ -283,6 +305,10 @@ pub(super) struct Recorder {
     #[serde(skip)]
     levels: [i16; 3],
     pub hotkey: hotkey::Hotkey,
+    #[serde(default)]
+    pub extras: extras::Extras,
+    #[serde(skip)]
+    muted: bool,
     #[serde(skip)]
     pub editor: hotkey::Editor,
     identity: Option<(usize, u32, u64)>,
@@ -404,11 +430,36 @@ impl Recorder {
             self.preview_pid,
         ))
     }
+    /// Whether heavy work should wait: capture is on, or a game is in front.
+    pub fn playing(&mut self) -> bool {
+        if self.active {
+            return true;
+        }
+        if self
+            .front
+            .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2))
+        {
+            let front =
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let game = inspect_window(front, false)
+                .is_some_and(|found| self.known.best(vec![found], None).is_some());
+            self.front = Some((Instant::now(), game));
+        }
+        self.front.is_some_and(|(_, game)| game)
+    }
+    /// The running session's folder, where a stream is asked for.
+    pub fn session(&self) -> Option<PathBuf> {
+        (self.active && self.id != 0).then(|| self.folder())
+    }
     pub fn title(&self) -> &str {
         self.chosen.as_ref().map_or("", |w| w.title.trim())
     }
     pub fn latest_path(&self) -> Option<PathBuf> {
         (self.saved > 0 && valid_clip(&self.latest)).then(|| self.clip_folder().join(&self.latest))
+    }
+    /// Where this session saves its clips.
+    pub fn clips(&self) -> PathBuf {
+        self.clip_folder()
     }
     fn clip_folder(&self) -> PathBuf {
         self.output.clone().unwrap_or_else(|| self.folder())
@@ -492,13 +543,15 @@ impl Recorder {
             Priority::Standard => false,
             Priority::Auto => rocket_league,
         };
-        let python = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-            .join(r"Python\pythoncore-3.12-64\python.exe");
+        let python = python();
         let base = root();
         let id = nonce();
         let name = format!("window-{id}");
         let mut command = Command::new(python);
         self.mix.configure(&mut command);
+        self.extras
+            .configure(&mut command, self.hotkey, found.exe());
+        self.muted = false;
         command.env("VESPER_GAME_FIRST", if self.game_first { "1" } else { "0" });
         command.env(
             "VESPER_AUTO_SWITCH",
@@ -821,6 +874,7 @@ impl Recorder {
     }
     fn apply(&mut self, log: &str) {
         let mut count = 0;
+        let mut refused = String::new();
         let conflict = format!("{} unavailable. Change clip shortcut.", self.hotkey.label());
         let mut reason = "Capture failed. Check GPU and source.";
         for event in log.lines() {
@@ -896,6 +950,19 @@ impl Recorder {
                     self.recording = false;
                 }
                 "part-off" => self.recording = false,
+                "shot" => self.status = "Screenshot saved in the Screenshots folder".into(),
+                "shot-failed" => self.status = "The screenshot could not be saved".into(),
+                "mic-muted" => self.muted = true,
+                "mic-on" => self.muted = false,
+                s if s.starts_with("extra-keys ") => {
+                    let names: Vec<_> = extras::ACTIONS
+                        .iter()
+                        .zip(self.extras.keys)
+                        .filter(|((_, id, _), _)| s[11..].split(' ').any(|v| v == *id))
+                        .filter_map(|(_, key)| Some(key?.label()))
+                        .collect();
+                    refused = format!("Another program uses {}", names.join(", "));
+                }
                 "part-failed" | "part-interrupted" => {
                     self.recording = false;
                     self.status = if event == "part-failed" {
@@ -937,6 +1004,13 @@ impl Recorder {
         }
         if self.replay_off && self.status.starts_with("Buffering") {
             self.status = "Recording without replay".into();
+        }
+        if self.armed && self.status.starts_with("Buffering") {
+            if self.muted {
+                self.status = "Buffering · Microphone muted".into();
+            } else if !refused.is_empty() {
+                self.status = refused;
+            }
         }
         if !self.active
             || !self.armed

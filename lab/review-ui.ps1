@@ -21,11 +21,11 @@ try {
         $env:VESPER_REVIEW_DIR = $output.FullName
         $env:VESPER_REVIEW_SCALE = "$density"
         $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
-        if (!$app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
+        if (!$app.WaitForExit(120000) -or $app.ExitCode -ne 0) {
             throw "Review render failed at $density%"
         }
         if ($Clip) {
-            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Capture-picker','Studio','Studio-fade','Studio-trim') {
+            foreach ($name in 'Player','Player-full','Player-speed','Player-rate','Player-scrub','Player-clear','Customise','Capture-picker','Library','Settings','Live-stream','Live-air','Live-scene','Studio','Studio-fade','Studio-trim','Studio-format','Studio-vertical','Studio-look','Studio-colour') {
                 if (!(Get-Item -LiteralPath (Join-Path $output.FullName "$name.png")).Length) { throw "Empty $name render" }
             }
             # Playback skipped the cut, stopped on the last kept frame and exported.

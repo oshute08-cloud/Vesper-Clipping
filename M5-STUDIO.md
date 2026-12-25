@@ -26,9 +26,21 @@ The player can only play one recorded track, so it runs muted while `listen.cpp`
 
 Leaving the page or minimising closes the decoder and drops the waveforms. The edit, its undo history and the playhead return with the page.
 
+## Finish: format, motion and colour
+
+Choosing a frame shape under **Format** moves the player to that shape. The timeline and tools follow in one spring motion, which respects the Windows animation setting.
+
+- **Motion blur** uses real shutter maths. `enhance.exe` estimates motion between neighbouring frames and averages many positions along it for the time the shutter is open. Light, Natural and Full are shutter lengths. This is a different method from tools that blend whole frames, which leave separate ghost images on fast motion. In `test_export` the result had less than 4 levels of RMS error against a mathematically exact open shutter, and was closer than frame blending.
+- **Upscaling** to 1440p or 4K uses NVIDIA RTX Video super resolution when the driver offers it, and a sharp EWA (jinc) scaler otherwise. The result does not depend on Video2X or a model download.
+- **Colour** has exposure, contrast, temperature and other sliders, wheels for shadows, midtones and highlights, eight styles and `.cube` LUT files with a strength. The preview and the export use the same 33-point 3D LUT.
+- **Size** presets keep the file under 10, 25, 50 or 100 MB.
+- **AV1** is an option for shared videos. On three 12-second excerpts of real clips at the same size, VMAF was 4.8, 9.4 and 12.9 points above H.264 at 2.5 Mbps, and 1.9, 2.9 and 4.5 points at 5 Mbps. Older phones and PCs cannot play it, and Windows may need its AV1 extension. H.264 stays the default.
+
+A look always makes a new video. If `enhance.exe` cannot run, FFmpeg finishes the video instead. Colour and framing stay the same, blur averages whole frames and enlarging is ordinary. The export status says so while it runs.
+
 ## Export
 
-- **Exact cuts** encodes the picture again with NVENC, so each cut falls on its frame.
+- **Exact cuts** encodes only the frames around a cut again and copies the rest. If a recording does not allow that, all of it is encoded with NVENC.
 - **Fast copy** keeps the recorded picture packets. A cut can only start on a keyframe, so the page shows how much earlier the cuts will start.
 
 Sound is cut on the sample grid and encoded once in both modes. A muted track is left out. If any level or fade changes, the Mix is made again from the remaining tracks. With Fast copy, a fade in starts at the earlier keyframe. The levels used while recording are not stored in the clip, so the exporter measures them from the recorded Mix first and keeps them.
@@ -57,6 +69,5 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 - Only 1080p H.264 recordings made by Vesper open.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
 - Fades change sound only. The picture does not fade.
-- Not built yet: markers, gain curves, solo, shifting a track in time, crop and picture controls, multi-clip edits, a vertical or 60 fps preset, motion blur, upscaling and comparison.
-- Encoding only the frames around a cut and copying the rest is still an experiment in the plan (P53).
+- Not built yet: gain curves, solo, shifting a track in time and multi-clip edits. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.
