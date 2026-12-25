@@ -126,7 +126,8 @@ impl Job<'_> {
             .collect();
         let changed = kept.len() != routes.len()
             || routes.iter().any(|n| self.sound(n).level != 100)
-            || parts.iter().any(|p| p.fades.iter().any(|f| *f != [0, 0]));
+            || (parts.iter()).any(|p| p.fades.iter().any(|f| *f != [0, 0]))
+            || (0..self.sounds.len()).any(|i| parts.iter().any(|p| p.shot.volume(i) != 1.));
         let mut graph = vec![];
         let cut = |graph: &mut Vec<String>, name: &str, label: &str| {
             let track = self.names.iter().position(|n| n == name).unwrap();
@@ -152,6 +153,26 @@ impl Job<'_> {
                 if fall > 0 {
                     let at = sample(b - fall, fps);
                     shape += &format!(",afade=t=out:ss={}:ns={}", at - start, end - at);
+                }
+                // The Mix is only cut when nothing was changed.
+                if let Some(track) = fades {
+                    let own = part.shot.volume(track);
+                    let was = (k.checked_sub(1).map(|k| &parts[k]))
+                        .filter(|p| p.span[1] == a)
+                        .map_or(own, |p| p.shot.volume(track));
+                    let most = own.max(was);
+                    if own != was {
+                        // The filter only takes levels up to 1.
+                        shape += &format!(
+                            ",afade=t=in:ss=0:ns={}:silence={}:unity={}",
+                            crate::listen::swell(end - start),
+                            was / most,
+                            own / most
+                        );
+                    }
+                    if most != 1. {
+                        shape += &format!(",volume={most}:precision=float");
+                    }
                 }
                 if let Some(pace) = self.pace {
                     let time = |i: usize| (pace.start(i) * RATE as f64).round() as i64;
@@ -186,7 +207,12 @@ impl Job<'_> {
         for (i, name) in kept.iter().enumerate() {
             cut(&mut graph, name, &format!("t{i}x"));
             let level = f64::from(self.sound(name).level) / 100.;
-            let limit = if level > 1. {
+            let track = self.sounds.iter().position(|s| s.name == **name).unwrap();
+            let most = parts
+                .iter()
+                .map(|p| p.shot.volume(track))
+                .fold(0., f32::max);
+            let limit = if level * f64::from(most) > 1. {
                 ",alimiter=latency=1"
             } else {
                 ""

@@ -60,7 +60,7 @@ def main():
     env = dict(os.environ, VESPER_REVIEW_DIR=str(out), VESPER_REVIEW_CLIP=str(clip.resolve()),
                VESPER_REVIEW_CYCLE=str(args.switches))
     hidden = sp.STARTUPINFO(dwFlags=sp.STARTF_USESHOWWINDOW, wShowWindow=0)
-    done = sp.run([ROOT/'target/release/Vesper.exe'], env=env, startupinfo=hidden, stdout=sp.DEVNULL,
+    done = sp.run([Path(os.environ.get('VESPER_BIN', ROOT/'target/release'))/'Vesper.exe'], env=env, startupinfo=hidden, stdout=sp.DEVNULL,
                   stderr=sp.PIPE, timeout=60+2*args.switches)
     if done.returncode:
         print(done.stderr.decode(errors='replace')[-4000:])

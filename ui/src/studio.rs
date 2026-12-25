@@ -2063,7 +2063,7 @@ impl Studio {
                         .and_then(|w| w.iter().max())
                         .map_or(0., |&v| f32::from(v) / 255.);
                     // A square root keeps quiet speech visible.
-                    let fade = p.edit.faded(i, j, from + per);
+                    let fade = p.edit.faded(i, j, from + per) * p.edit.shot(i).volume(j);
                     let loud = (peak * fade * sound.level as f32 / 100.).min(1.).sqrt();
                     let half = (loud * (height * 0.5 - 3.)).max(0.5);
                     mesh.add_colored_rect(
@@ -3517,7 +3517,12 @@ impl Studio {
     }
     /// Sound levels and the tools that work on the whole clip.
     fn edit_page(&mut self, ui: &mut Ui, x: f32, w: f32, folder: &Path) {
-        let sounds = self.project.as_ref().unwrap().edit.sounds.clone();
+        let edit = &self.project.as_ref().unwrap().edit;
+        let sounds = edit.sounds.clone();
+        // With several pieces, the sliders can belong to one of them.
+        let several = edit.spans.len() > 1 && !sounds.is_empty();
+        let piece = (several && self.single).then(|| self.piece());
+        let loud = piece.map(|i| edit.shot(i).loud);
         if sounds.is_empty() {
             text(
                 ui,
@@ -3531,7 +3536,8 @@ impl Studio {
         for (i, Sound { name, muted, level }) in sounds.iter().enumerate() {
             let y = 230. + i as f32 * (102. / sounds.len() as f32).min(36.);
             text(ui, x, y, name, 17., if *muted { MUTED } else { WHITE });
-            let mut value = *level as f32;
+            let shown = loud.map_or(*level, |l| l.get(i).copied().unwrap_or(100).into());
+            let mut value = shown as f32;
             ui.spacing_mut().slider_width = w - 207.;
             let slider = Slider::new(&mut value, 0.0..=200.0)
                 .step_by(5.)
@@ -3540,9 +3546,16 @@ impl Studio {
                 .put(rect(x + 82., y - 14., w - 199., 28.), slider)
                 .changed()
             {
-                self.touch(|e| e.sounds[i].level = value as u32);
+                self.touch(|e| match piece {
+                    Some(piece) => {
+                        if let Some(v) = e.shot_mut(piece).loud.get_mut(i) {
+                            *v = value as u16;
+                        }
+                    }
+                    None => e.sounds[i].level = value as u32,
+                });
             }
-            right(ui, x + w - 53., y, format!("{level}%"), 16., MUTED);
+            right(ui, x + w - 53., y, format!("{shown}%"), 16., MUTED);
             let spot = Rect::from_center_size(pos2(x + w - 20., y), Vec2::splat(34.));
             let label = format!("{} {name}", if *muted { "Unmute" } else { "Mute" });
             if icon_button(ui, spot, &label, false, |p, c, ink| {
@@ -3551,20 +3564,21 @@ impl Studio {
                 self.change(|e| e.sounds[i].muted = !e.sounds[i].muted);
             }
         }
-        for (i, label) in ["Highlights", "Marker", "Save frame"]
-            .into_iter()
-            .enumerate()
-        {
+        let tools = ["Highlights", "Marker", "Save frame", "This piece"];
+        let count = if several { 4 } else { 3 };
+        for (i, label) in tools.into_iter().take(count).enumerate() {
             let ready = i != 2 || self.still.is_none();
-            let step = (w + 6.) / 3.;
+            let step = (w + 6.) / count as f32;
             let r = rect(x + i as f32 * step, 332., step - 6., 36.);
+            let lit = i == 3 && piece.is_some();
             let hit = ui
-                .add_enabled_ui(ready, |ui| button(ui, r, label, false))
+                .add_enabled_ui(ready, |ui| button(ui, r, label, lit))
                 .inner;
             match i {
                 _ if !hit => {}
                 0 => self.highlights(),
                 1 => self.mark(),
+                3 => self.single = !self.single,
                 _ => self.snapshot(folder, ui.ctx()),
             }
         }

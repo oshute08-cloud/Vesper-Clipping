@@ -65,18 +65,20 @@ def compare(binary, source, folder, spans=((100, 500), (500, 700), (900, 1500)))
             cuts[-1][1] = b
         else:
             cuts.append([a, b])
+    louds = [[100]*4, [30, 100, 160, 100], [100, 60, 80, 100]]
     fades = [[[120, 0], [0, 0], [0, 240]], [[0, 0]]*3, [[0, 300], [0, 0], [240, 240]]]
     sounds = [dict(name='Game', muted=False, level=70), dict(name='Mic', muted=False, level=100),
               dict(name='Discord', muted=False, level=150)]
     out = export(dict(title='', source=str(source), folder=str(folder), bytes=source.stat().st_size, fps=FPS,
                       frames=FRAMES, spans=cuts, copy=False, sounds=sounds,
-                      parts=[dict(span=s, fades=f) for s, f in zip(spans, fades)]))
+                      parts=[dict(span=s, fades=f, shot=dict(loud=v)) for s, f, v in zip(spans, fades, louds)]))
     valid = True
     weights = json.loads(job('weights', source, *NAMES)[1][-1])
     for heard, label in enumerate(['Mix', *NAMES]):
         order, result = folder/'order.json', folder/'heard.f32'
         order.write_text(json.dumps(dict(source=str(source), heard=heard, weights=weights,
-                                         edit=dict(spans=spans, sounds=sounds, fades=fades, copy=False))))
+                                         edit=dict(spans=spans, sounds=sounds, fades=fades, copy=False,
+                                                   shots=[dict(loud=v) for v in louds]))))
         env = dict(os.environ, VESPER_LISTEN_ORDER=str(order), VESPER_LISTEN_OUT=str(result))
         sp.run([binary, 'render_like_the_export', '--ignored'], env=env, check=True, stdout=sp.DEVNULL,
                creationflags=HIDDEN)

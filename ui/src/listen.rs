@@ -36,6 +36,10 @@ struct Piece {
     /// The finished sample it starts on, and its speed.
     out: f64,
     rate: f64,
+    /// Volumes at the start and after the first `swell` samples.
+    from_loud: [f32; MOST],
+    loud: [f32; MOST],
+    swell: i64,
 }
 /// A song in finished samples, laid out as in listen.cpp.
 #[repr(C)]
@@ -65,6 +69,10 @@ fn song(edit: &Edit, fps: u32) -> Option<Song> {
         clip: song.clip as f32 / 100.,
     })
 }
+/// Samples in which the volume glides at the start of a piece.
+pub fn swell(samples: i64) -> i64 {
+    ((crate::edit::SWELL * 48000.) as i64).min(samples).max(1)
+}
 /// The same rounding as the exporter.
 fn sample(frame: i64, fps: u32) -> i64 {
     (frame as f64 * 48000. / f64::from(fps)).round() as i64
@@ -83,11 +91,15 @@ fn pieces(edit: &Edit, fps: u32) -> Vec<Piece> {
                 fall: [0; MOST],
                 out: pace.start(i) * 48000.,
                 rate: edit.speed(i),
+                from_loud: [1.; MOST],
+                loud: [1.; MOST],
+                swell: swell(to - from),
             };
             for track in 0..edit.sounds.len().min(MOST) {
                 let [rise, fall] = edit.fade(i, track);
                 piece.rise[track] = sample(a + rise, fps) - from;
                 piece.fall[track] = to - sample(b - fall, fps);
+                [piece.from_loud[track], piece.loud[track]] = edit.swell(i, track);
             }
             piece
         })

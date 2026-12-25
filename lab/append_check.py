@@ -1,4 +1,5 @@
 """Puts a second clip behind a first one, alike and not alike. Sources are only read."""
+import os
 import json
 from pathlib import Path
 import subprocess as sp
@@ -7,7 +8,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-EXE = ROOT/'target/release/Vesper.exe'
+EXE = Path(os.environ.get('VESPER_BIN', ROOT/'target/release'))/'Vesper.exe'
 FFMPEG, FFPROBE = ROOT/'.tools/ffmpeg.exe', ROOT/'.tools/ffprobe.exe'
 
 

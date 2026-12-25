@@ -28,7 +28,7 @@ namespace {
 constexpr int RATE=48000, MOST=4;
 
 // Source samples, then the finished sample it starts on and its speed.
-struct Piece { int64_t from, to, rise[MOST], fall[MOST]; double out, rate; };
+struct Piece { int64_t from, to, rise[MOST], fall[MOST]; double out, rate; float from_loud[MOST], loud[MOST]; int64_t swell; };
 // A song in finished samples. `from` is where it starts inside its file.
 struct Song { int64_t at, from, end, rise, fall; float level, clip; };
 struct Plan {
@@ -202,6 +202,8 @@ public:
                 const int64_t in=at-piece->from, left_over=piece->to-at;
                 if (in<piece->rise[k]) gain*=float(in)/piece->rise[k];
                 if (left_over<piece->fall[k]) gain*=float(left_over)/piece->fall[k];
+                const float loud=piece->loud[k], was=piece->from_loud[k];
+                gain*=in<piece->swell ? was+(loud-was)*float(in)/piece->swell : loud;
                 const float* s=&t.held[size_t(at-t.at)*2];
                 left+=s[0]*gain;
                 right+=s[1]*gain;

@@ -472,6 +472,23 @@ class Export(unittest.TestCase):
             both = .1+.08
             self.assertAlmostEqual(max(map(abs, mix[30*400-240:30*400+240])), both, delta=.012)
 
+    def test_a_piece_has_its_own_volume(self):
+        none = [[0, 0]]*3
+        parts = [dict(span=[0, 120], fades=none), dict(span=[120, 200], fades=none, shot=dict(loud=[25, 100, 200, 100])),
+                 dict(span=[240, 480], fades=none, shot=dict(loud=[50, 100, 0, 100]))]
+        for copy in (False, True):
+            out = export(self.order([(0, 200), (240, 480)], copy, parts))
+            game, chat = sound(out, 1), sound(out, 3)
+            loud = lambda pcm, frame: max(map(abs, pcm[frame*400-240:frame*400+240]))
+            for frame, wanted in (60, .2), (118, .2), (129, .125), (145, .05), (198, .05), (205, .1), (430, .1):
+                self.assertAlmostEqual(loud(game, frame), wanted, delta=.012, msg=(copy, frame))
+            for frame, wanted in (60, .2), (129, .3), (160, .4), (205, 0), (430, 0):
+                self.assertAlmostEqual(loud(chat, frame), wanted, delta=.018, msg=(copy, frame))
+            # The Mix is made again from them. Discord is at 40% in it.
+            self.assertAlmostEqual(loud(sound(out, 0), 160), .05+.16, delta=.015)
+        with self.assertRaises(ValueError):
+            export(self.order([(0, 120)], True, [dict(span=[0, 120], fades=none, shot=dict(loud=[201]*4))]))
+
     def test_fades_must_match_the_picture(self):
         for span in ([0, 110], [10, 120]):
             with self.assertRaises(ValueError):

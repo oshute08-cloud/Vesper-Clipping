@@ -12,7 +12,7 @@ import time
 from cost_check import ROOT, family, usage
 from extras_check import wait
 
-EXE = ROOT/'target/release/Vesper.exe'
+EXE = Path(os.environ.get('VESPER_BIN', ROOT/'target/release'))/'Vesper.exe'
 
 
 def main():

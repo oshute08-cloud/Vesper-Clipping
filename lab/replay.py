@@ -19,7 +19,8 @@ from measure import packet_grid
 import sound
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / 'target' / 'release'
+# Another build can be tested while the usual one is running.
+BIN = Path(os.environ.get('VESPER_BIN', ROOT / 'target' / 'release'))
 FF = ROOT / '.tools' / 'ffmpeg.exe'
 PROBE = FF.with_name('ffprobe.exe')
 # Detached helpers need no console host. Each one costs a few megabytes.

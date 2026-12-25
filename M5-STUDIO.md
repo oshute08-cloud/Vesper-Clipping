@@ -23,7 +23,9 @@ Set Game, Mic and Discord from 0 to 200% or mute them. You hear levels, mutes an
 
 A fade belongs to one piece and one track. It is a straight line to or from silence. Splitting a piece leaves each fade at its outer edge, and trimming a piece shorter than its fade shortens the fade until the piece grows again. Edits saved before fades existed still open.
 
-A moved piece keeps its fades, speed, zoom and entrance. It can be trimmed until it meets another piece in the recording. Bookmarks and layers stay with the recorded moment they were put on. A layer over several pieces covers everything between the first and the last of them.
+Each piece can also have its own volume per track (0 to 200%). With more than one piece, **This piece** on the Edit page switches the sliders from the whole track to the piece under the playhead. Where the recording runs on from the piece before, the volume glides for 0.15 seconds. After a cut it changes at once. The Mix follows.
+
+A moved piece keeps its fades, volumes, speed, zoom and entrance. It can be trimmed until it meets another piece in the recording. Bookmarks and layers stay with the recorded moment they were put on. A layer over several pieces covers everything between the first and the last of them.
 
 The player can only play one recorded track, so it runs muted while `listen.cpp` mixes the separate tracks in time with the picture. Playback always makes the Mix again, at the levels measured from the recorded one. Until those are measured, shortly after a clip opens, it assumes the usual ones. If the tracks cannot be read, playback returns to the recorded sound and the page says so.
 

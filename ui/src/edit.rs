@@ -18,7 +18,7 @@ pub type Fade = [i64; 2];
 pub struct Part {
     pub span: [i64; 2],
     pub fades: Vec<Fade>,
-    #[serde(default, skip_serializing_if = "Shot::plain")]
+    #[serde(default, skip_serializing_if = "Shot::usual")]
     pub shot: Shot,
 }
 /// How a piece begins.
@@ -54,7 +54,17 @@ pub struct Shot {
     pub x: f32,
     pub y: f32,
     pub enter: Enter,
+    /// Percent of each track's own level, in track order.
+    #[serde(skip_serializing_if = "even")]
+    pub loud: [u16; TRACKS],
 }
+/// The most separate sound tracks a recording has.
+pub const TRACKS: usize = 4;
+fn even(loud: &[u16; TRACKS]) -> bool {
+    *loud == [100; TRACKS]
+}
+/// A changed volume glides for this many seconds where nothing was cut out.
+pub const SWELL: f64 = 0.15;
 impl Default for Shot {
     fn default() -> Self {
         Self {
@@ -63,10 +73,18 @@ impl Default for Shot {
             x: 50.,
             y: 50.,
             enter: Enter::Cut,
+            loud: [100; TRACKS],
         }
     }
 }
 impl Shot {
+    fn usual(&self) -> bool {
+        self.plain() && even(&self.loud)
+    }
+    /// The volume of a track, where 1 keeps its level.
+    pub fn volume(&self, track: usize) -> f32 {
+        f32::from(self.loud.get(track).copied().unwrap_or(100)) / 100.
+    }
     pub fn plain(&self) -> bool {
         self.speed == 100 && self.zoom == 100 && self.enter == Enter::Cut
     }
@@ -75,6 +93,7 @@ impl Shot {
             && (100..=400).contains(&self.zoom)
             && (0.0..=100.).contains(&self.x)
             && (0.0..=100.).contains(&self.y)
+            && self.loud.iter().all(|v| *v <= 200)
     }
 }
 /// A changed zoom glides for this many seconds where nothing was cut out.
@@ -393,6 +412,13 @@ impl Edit {
                 .map(|i| i.map_or([0; 2], |i| piece[i]))
                 .collect();
         }
+        for shot in &mut self.shots {
+            let old = shot.loud;
+            shot.loud = std::array::from_fn(|i| {
+                let from = place.get(i).copied().flatten();
+                from.and_then(|i| old.get(i)).copied().unwrap_or(100)
+            });
+        }
         self.sounds = names
             .iter()
             .zip(&place)
@@ -452,6 +478,19 @@ impl Edit {
         let [rise, fall] = self.fades[piece][track];
         let rise = rise.min(b - a);
         [rise, fall.min(b - a - rise)]
+    }
+    /// Volumes of a track at the start of a piece and in the rest of it.
+    pub fn swell(&self, piece: usize, track: usize) -> [f32; 2] {
+        let own = self.shots[piece].volume(track);
+        let glides = piece > 0 && self.joins(piece);
+        [
+            if glides {
+                self.shots[piece - 1].volume(track)
+            } else {
+                own
+            },
+            own,
+        ]
     }
     /// Set one fade. It stops at the other fade of the same piece.
     pub fn set_fade(&mut self, piece: usize, track: usize, end: bool, frames: i64) {
@@ -740,7 +779,10 @@ impl Edit {
                 let shot = if self.share && keys.is_none() {
                     self.shots[i]
                 } else {
-                    Shot::default()
+                    Shot {
+                        loud: self.shots[i].loud,
+                        ..Shot::default()
+                    }
                 };
                 Part {
                     span: [start, b],
@@ -749,7 +791,7 @@ impl Edit {
                 }
             })
             .collect();
-        let any = (parts.iter()).any(|p| !p.shot.plain() || p.fades.iter().any(|f| *f != [0; 2]));
+        let any = (parts.iter()).any(|p| !p.shot.usual() || p.fades.iter().any(|f| *f != [0; 2]));
         if any { parts } else { vec![] }
     }
 }
@@ -813,7 +855,9 @@ mod tests {
         e.set_fade(1, 0, false, 30);
         e.sounds[0].level = 60;
         let longer = names(&["Game", "Mic"]);
+        e.shot_mut(1).loud[0] = 40;
         let more = e.clone().extended(600, 900, &longer).unwrap();
+        assert_eq!(more.shot(1).loud, [100, 40, 100, 100]);
         assert_eq!(more.spans, [[0, 100], [200, 500], [600, 900]]);
         assert_eq!((more.sounds[0].level, more.sounds[1].level), (100, 60));
         assert_eq!((more.fade(1, 0), more.fade(1, 1)), ([0, 0], [30, 0]));
@@ -823,6 +867,25 @@ mod tests {
         let mut e = Edit::new(1000, &["Game".to_owned(), "Mic".to_owned()]);
         e.set_spans(spans.to_vec());
         e
+    }
+    #[test]
+    fn volumes_belong_to_a_piece_and_glide_where_nothing_is_cut() {
+        let mut e = edit(&[[0, 400], [400, 700], [800, 1000]]);
+        e.shot_mut(1).loud[1] = 50;
+        // They count for an exact copy too, unlike speed and zoom.
+        e.shot_mut(1).speed = 200;
+        let parts = e.parts(None);
+        assert_eq!((parts[1].shot.volume(1), parts[1].shot.speed), (0.5, 100));
+        assert_eq!((e.swell(1, 1), e.swell(2, 1)), ([1., 0.5], [1., 1.]));
+        assert_eq!(e.swell(1, 0), [1., 1.]);
+        // Both halves of a split piece keep the volume.
+        assert!(e.split(500));
+        assert_eq!(e.swell(2, 1), [0.5, 0.5]);
+        e.shot_mut(0).loud[0] = 201;
+        assert!(!e.fits(1000, &["Game".into(), "Mic".into()]));
+        // Saved without a word where nothing changed.
+        let text = serde_json::to_string(&Shot::default()).unwrap();
+        assert!(!text.contains("loud"));
     }
     #[test]
     fn fades_stay_with_their_edges() {
