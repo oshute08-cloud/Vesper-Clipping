@@ -1,0 +1,120 @@
+# Vesper 1.0: audit and release list
+
+Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Titles work. Reference PC: Ryzen 7 5800X3D, RTX 4070 SUPER, 32 GB, Windows 11 build 26300.
+
+**Priority:** P0 blocks the release and cannot be deferred. P1 should be fixed. P2 is polish.
+**Status:** open, fixed (with the check that shows it), deferred (with the reason), or manual (needs a real game, card, screen or person: see [Manual tests](#manual-tests)).
+
+## Baselines
+
+`python lab/baseline.py <name> [compare with]` measures all of this in two minutes, with made-up clips and a test window at 240 fps. The user's own Vesper kept a replay running meanwhile, so whole-card numbers are a little high. Each row counts only the measured processes.
+
+| Measure | 0.9.3 | Now |
+| --- | ---: | ---: |
+| Start to first picture | 0.34 s | |
+| Open window, memory | 161 MB | |
+| Start replay until it can save | 1.47 s | |
+| Recording 1080p120 at 40 Mbps, CPU | 3.4% of one core | |
+| Recording, private memory (60 s of history) | 245 MB | |
+| Recording, 3D load / encoder load | 7.5% / 52% | |
+| Repeated, recovered or starved frames in 3,814 | 0 | |
+| Save a clip | 0.30 s | |
+| Add a Vesper clip of 30 s to a timeline | 1.66 s | |
+| Add a clip of 30 s from another recorder | 12.3 s | |
+| Exact cut of 10 s | 1.39 s | |
+| Share 10 s with motion blur | 4.5 s | |
+| Share 10 s in 4K with RTX upscaling | 13.5 s | |
+
+## What there is
+
+### Pages
+
+| Page | What it does | Status | Known problems |
+| --- | --- | --- | --- |
+| Home | Latest clip in full resolution, instant replay, recent clips | works | — |
+| Library | Grid, search, games, stars, titles, moments, player, volume, input overlay, drag out, highlight reel, join parts, recover saves | works | [L1](#open-items) |
+| Capture | Game picker, preview, profile, replay, recording, sound tracks, mixer, framing, image layer | works | [S1–S6](#open-items) |
+| Studio | Timeline, cuts, fades, speed, zoom, blend, songs, words, pictures, cutouts, webcam, colour, blur, upscaling, HDR, AV1, GIF, export queue | works | [T1–T4](#open-items), [H1–H4](#open-items) |
+| Live | Scene, camera, stream to Twitch, YouTube, Kick or a server, panic button, rehearsal | works against a local receiver | manual |
+| Settings | Eight sections, below | works | [A1](#open-items) |
+| Customise | Move, resize, tint and hide the sections of each page | works | — |
+| Tour | Full, brief or skip, once and from Settings | works | — |
+| Setup | Install, update, options, uninstall in the app's own look | works | [R1](#open-items) |
+
+### Settings
+
+| Section | Settings |
+| --- | --- |
+| General | Start with Windows, start replay by itself, Smart Titles, clip sounds, notes on screen, clips without overlap, keep what came before a recording, short clip length, tour |
+| Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, favour dark areas, pointer, priority, find games, record the desktop too |
+| Extras | Input overlay, webcam, real light for HDR |
+| Sound | Four tracks, clean up my voice, sound quality, microphone and levels |
+| Shortcuts | Save clip, short clip, start or stop recording, bookmark, mute, screenshot, controller |
+| Storage | Folder, limit, space per game |
+| Appearance | Twelve backgrounds or a picture, brightness, glass, size |
+| This PC | Updates, check, report, back up, restore, what Vesper uses now |
+
+### Shortcuts
+
+| Where | Keys |
+| --- | --- |
+| In every game | F8 save clip. Not set at first: short clip, record, bookmark, mute, screenshot. Off at first: controller |
+| In the window | Ctrl+1–5 pages, Esc back, F11 fullscreen, Tab and Space |
+| Player | Space, arrows 5 s, comma and full stop one frame, [ ] speed, F fullscreen, M mute, up and down volume |
+| Studio | S split, Delete, I and O start and end, M marker, R replay, Ctrl+D again, Ctrl+Z and Ctrl+Y |
+
+### Processes in the background
+
+| Process | When | Cost |
+| --- | --- | --- |
+| `Vesper.exe` (tray) | Always while Vesper runs | 24 MB |
+| `Vesper.exe --demo-view` | While the window is open or minimised | 161 MB, no drawing at rest |
+| `Vesper.exe --work session` | While replay or recording runs | 44 MB |
+| `wgc.exe` | Same | capture and encoder |
+| `audio.exe` | Same, one for each source | 5 MB each |
+| `Vesper.exe --watch-games` | Same, with **Record the desktop too** | 3 MB |
+| `light.exe` | Same, with **Real light for HDR** in an HDR game | |
+| `stream.exe` | While live | |
+| `Vesper.exe --work …`, `ffmpeg.exe`, `enhance.exe`, `read_text.exe` | One job at a time: export, join, reel, titles, check | below normal priority |
+
+## Open items
+
+| ID | Priority | What | Status |
+| --- | --- | --- | --- |
+| T1 | P0 | Adding a clip joins everything into a new video of about 1 GB each time | open |
+| T2 | P0 | Projects from before the new timeline must still open | open |
+| T3 | P1 | Clips from other recorders block the timeline while they are converted | open |
+| T4 | P1 | A clip that was moved or deleted cannot be linked again | open |
+| T5 | P1 | Old `Studio-…` videos stay in the Library after they were replaced | open |
+| S1 | P0 | Trace the switch between desktop and game both ways, and log how long it takes | open |
+| S2 | P0 | No black, frozen, stretched or wrong frames when a game starts, exits, is minimised or changes its size | open |
+| S3 | P0 | Launchers and overlays must not count as games, and quick changes must not flap | open |
+| S4 | P1 | Refresh rate, HDR and monitor changes during a session | open |
+| S5 | P1 | Fall back to the desktop when a game cannot be captured | open |
+| S6 | P1 | The active source must be visible | open |
+| H1 | P0 | SDR to HDR must work well without NVIDIA: maths, banding, hue, blacks, flicker, HUD text | open |
+| H2 | P1 | Peak brightness, strength and a comparison with the original | open |
+| H3 | P1 | The preview must match the export | open |
+| H4 | P1 | HDR input must never be converted again, and cards without 10-bit encoding need a clear fallback | open |
+| A1 | P1 | Hardware detection with suggested settings, once after setup and on request | open |
+| L1 | P2 | Smart Titles knows two games. Aces, clutches and overtime goals were never seen | open |
+| K1 | P1 | Shortcuts refuse keys without saying why, and do not take Insert, Pause, F13–F24 or punctuation with Ctrl or Alt | open |
+| C1 | P1 | Accuracy of the colour tools was never measured | open |
+| C2 | P1 | Motion blur was compared with other methods only once, on few clips | open |
+| U1 | P1 | Look at every screen at 100, 125 and 150%, in narrow and wide windows | open |
+| F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | open |
+| F2 | P0 | Install, update, settings from older versions and uninstall | open |
+| P1 | P1 | Profile capture to export and fix the largest costs | open |
+| R1 | P2 | The program is not signed, so Windows may warn | deferred: needs a certificate that only the owner can buy |
+| R2 | P2 | Vesper's own code has no licence | deferred: the owner's decision |
+
+## Manual tests
+
+Nothing here is claimed to work until someone has done it.
+
+| ID | Needs | Steps | Expected |
+| --- | --- | --- | --- |
+
+## Progress
+
+- **26 December, turn 1.** Audit written, baselines recorded (`runs/baseline-start.json`).
