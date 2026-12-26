@@ -97,6 +97,7 @@ fn check(clips: &Path) -> Vec<Point> {
         let good = ready || name != "H.264";
         add(&format!("{name} encoder"), good, detail);
     }
+    add("Recording", true, coder::who_records().told());
     if coder::amd() {
         // Shows in a report what the card said to each.
         let hdr = if coder::tall() {

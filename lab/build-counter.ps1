@@ -12,6 +12,18 @@ try {
     if ((Get-FileHash $header).Hash -ne '4FE4094541EF0F8A13249D97A8692DC5F835A6E9DD42EEADB3E2F7321D54DC7E') {
         throw 'Unexpected NVENC API header'
     }
+    # AMD's encoder library is part of its driver. These only describe it (MIT).
+    if (!(Test-Path '.tools\amf\core\Factory.h')) {
+        $from='https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/AMF/v1.5.3'
+        New-Item -ItemType Directory -Force .tools\amf\core,.tools\amf\components | Out-Null
+        $core='AudioBuffer','Buffer','Compute','ComputeFactory','Context','CurrentTime','D3D12AMF','Data','Debug','Dump','Factory','Interface',
+              'Plane','Platform','PropertyStorage','PropertyStorageEx','Result','Surface','Trace','Variant','Version','VulkanAMF'
+        $parts='ColorSpace','Component','ComponentCaps','PreAnalysis','VideoEncoderVCE'
+        foreach ($name in @($core | ForEach-Object {"core/$_.h"}) + @($parts | ForEach-Object {"components/$_.h"})) {
+            Invoke-WebRequest -Uri "$from/amf/public/include/$name" -OutFile ".tools\amf\$name" -TimeoutSec 30
+        }
+        Invoke-WebRequest -Uri "$from/LICENSE.txt" -OutFile .tools\amf\LICENSE.txt -TimeoutSec 30
+    }
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc lab\counter.cpp /Fo:target\release\counter.obj /Fe:target\release\counter.exe user32.lib d3d11.lib dxgi.lib"
     if ($LASTEXITCODE) {throw "Counter build failed ($LASTEXITCODE)"}
     & cmd.exe /d /c "call ""$vs\Common7\Tools\VsDevCmd.bat"" -no_logo -arch=x64 -host_arch=x64 && cl /nologo /std:c++20 /O2 /W4 /EHsc /I.tools lab\wgc.cpp /Fo:target\release\wgc.obj /Fe:target\release\wgc.exe user32.lib d3d11.lib dxgi.lib windowsapp.lib d3dcompiler.lib"

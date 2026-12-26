@@ -126,7 +126,9 @@ class WindowsEncoder final : public Encoder {
     }
     void choose(ID3D11Device* device) {
         winrt::com_ptr<IDXGIAdapter> adapter;
-        winrt::check_hresult(winrt::com_ptr<ID3D11Device>{device,winrt::take_ownership_from_abi_t{}}.as<IDXGIDevice>()->GetAdapter(adapter.put()));
+        winrt::com_ptr<IDXGIDevice> own;
+        winrt::check_hresult(device->QueryInterface(own.put()));
+        winrt::check_hresult(own->GetAdapter(adapter.put()));
         DXGI_ADAPTER_DESC desc{};
         winrt::check_hresult(adapter->GetDesc(&desc));
         // Another card's encoder could not read these pictures.

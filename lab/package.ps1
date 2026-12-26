@@ -28,6 +28,7 @@ Copy-Item "$root\.tools\ffmpeg.exe" "$out\.tools"
 
 & "$out\.tools\ffmpeg.exe" -hide_banner -L | Set-Content "$out\Licences\FFmpeg.txt" -Encoding utf8
 & "$out\.tools\ffmpeg.exe" -version | Add-Content "$out\Licences\FFmpeg.txt" -Encoding utf8
+Copy-Item .tools\amf\LICENSE.txt "$out\Licences\AMD AMF headers.txt"
 Push-Location $root
 try {
     $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json

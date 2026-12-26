@@ -48,7 +48,7 @@ Vesper is not signed yet, so Windows may show a warning the first time.
 
 **Updates.** Choose **Settings → This PC → Check for updates**. Vesper asks GitHub only when you press it, checks the download and updates itself. Your clips and settings stay.
 
-**You need** 64-bit Windows 11 and, for the best results, an NVIDIA card. On other cards Vesper records through Windows' own encoder. AMD cards also use their own encoder and upscaler for exports.
+**You need** 64-bit Windows 11 and, for the best results, an NVIDIA card. AMD cards use AMD's own encoder and upscaler. Other cards record through Windows' encoder.
 
 ## First clip
 

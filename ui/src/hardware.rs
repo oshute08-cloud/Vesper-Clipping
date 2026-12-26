@@ -37,6 +37,10 @@ pub struct Hardware {
     pub hevc: bool,
     pub av1: bool,
     pub ten_bits: bool,
+    /// Who encodes a recording, found by trying.
+    pub records: String,
+    /// It is AMD's own library, which has all of Vesper's settings.
+    pub own_amd: bool,
     /// Free space where clips go.
     pub free_gb: u32,
 }
@@ -75,6 +79,23 @@ fn text_of(words: &[u16]) -> String {
     let end = words.iter().position(|c| *c == 0).unwrap_or(words.len());
     String::from_utf16_lossy(&words[..end]).trim().into()
 }
+/// The card that games and recordings use: name, maker and memory.
+fn main_card() -> Option<(String, Maker, u64)> {
+    let (mut name, mut vendor, mut bytes) = ([0; 128], 0, 0);
+    if unsafe { vesper_card(name.as_mut_ptr(), 128, &mut vendor, &mut bytes) } == 0 {
+        return None;
+    }
+    let maker = match vendor {
+        0x10de => Maker::Nvidia,
+        0x1002 => Maker::Amd,
+        0x8086 => Maker::Intel,
+        _ => Maker::Other,
+    };
+    Some((text_of(&name), maker, bytes))
+}
+pub fn maker() -> Maker {
+    main_card().map_or(Maker::Other, |c| c.1)
+}
 impl Hardware {
     /// Look at everything. Trying the encoders takes a second or two.
     pub fn look(clips: &Path) -> Self {
@@ -107,18 +128,14 @@ impl Hardware {
             let mut power: SYSTEM_POWER_STATUS = std::mem::zeroed();
             // 128 means that there is no battery, 255 that nobody knows.
             own.laptop = GetSystemPowerStatus(&mut power) != 0 && power.BatteryFlag < 128;
-            let (mut name, mut vendor, mut bytes) = ([0; 128], 0, 0);
-            if vesper_card(name.as_mut_ptr(), 128, &mut vendor, &mut bytes) != 0 {
-                own.card = text_of(&name);
-                own.card_gb = (bytes as f64 / f64::from(1 << 30)) as f32;
-                own.maker = match vendor {
-                    0x10de => Maker::Nvidia,
-                    0x1002 => Maker::Amd,
-                    0x8086 => Maker::Intel,
-                    _ => Maker::Other,
-                };
-            }
         }
+        if let Some((card, maker, bytes)) = main_card() {
+            (own.card, own.maker) = (card, maker);
+            own.card_gb = (bytes as f64 / f64::from(1 << 30)) as f32;
+        }
+        let recorder = work::who_records();
+        own.records = recorder.name().into();
+        own.own_amd = matches!(recorder, work::Records::Amd(_));
         let [h264, hevc, av1] = work::encoders();
         (own.h264, own.hevc, own.av1) = (h264, hevc, av1);
         own.ten_bits = work::tall();
@@ -150,6 +167,9 @@ impl Hardware {
             // Someone who chose more than that has a reason.
             Class::High if nvidia && now.profile.fps > 120 => now.profile.fps,
             Class::High if self.hertz >= 100 && nvidia => 120,
+            // AMD's encoder is a part of its own as well. Nobody measured what
+            // it costs a game, so it is not suggested, and not taken away.
+            Class::High if self.own_amd => now.profile.fps.clamp(60, 120),
             Class::Low if self.threads < 6 => 30,
             _ => 60,
         };
@@ -319,7 +339,7 @@ impl Hardware {
         }
         None
     }
-    fn lines(&self) -> [(&'static str, String); 4] {
+    fn lines(&self) -> Vec<(&'static str, String)> {
         let card = if self.card_gb >= 1. {
             format!("{}  ·  {:.0} GB", self.card, self.card_gb)
         } else {
@@ -330,7 +350,7 @@ impl Hardware {
             can.extend(has.then_some(name));
         }
         can.extend(self.ten_bits.then_some("HDR"));
-        [
+        let mut lines = vec![
             ("Graphics", card),
             (
                 "Processor",
@@ -357,7 +377,11 @@ impl Hardware {
                     can.join("  ·  ")
                 },
             ),
-        ]
+        ];
+        if !self.records.is_empty() {
+            lines.insert(1, ("Records with", self.records.clone()));
+        }
+        lines
     }
 }
 /// Gigabytes that the storage page offers.
@@ -531,7 +555,10 @@ fn card(ui: &mut Ui, h: &Hardware, rows: &mut [Row], pick: &mut bool, size: Vec2
         .rect_filled(ui.clip_rect(), 0, Color32::from_black_alpha(150));
     const STEP: f32 = 50.;
     let warned = h.warning();
-    let high = 310. + rows.len().max(1) as f32 * STEP + if warned.is_some() { 30. } else { 0. };
+    let high = 210.
+        + h.lines().len() as f32 * 25.
+        + rows.len().max(1) as f32 * STEP
+        + if warned.is_some() { 30. } else { 0. };
     let card = Rect::from_center_size((size * 0.5).to_pos2(), vec2(760., high));
     tour::glassy(ui, card);
     let (x, end) = (card.left() + 34., card.right() - 34.);
@@ -657,6 +684,21 @@ pub mod tests {
             free_gb: 400,
             ..Default::default()
         }
+    }
+    #[test]
+    fn amd_cards_say_whose_encoder_records_and_keep_their_rate() {
+        let mut card = pc("Radeon RX 7800 XT", Maker::Amd, 15.9, 16, 32);
+        card.hertz = 165;
+        let mut now = usual();
+        now.profile.fps = 120;
+        // Through Windows nobody knows, so it stays careful.
+        assert_eq!(card.fit(&now).profile.fps, 60);
+        (card.own_amd, card.records) = (true, "AMD's own encoder".into());
+        assert_eq!(card.fit(&now).profile.fps, 120);
+        now.profile.fps = 60;
+        assert_eq!(card.fit(&now).profile.fps, 60);
+        let lines = card.lines();
+        assert!(lines.contains(&("Records with", "AMD's own encoder".into())));
     }
     fn usual() -> Choice {
         Choice {

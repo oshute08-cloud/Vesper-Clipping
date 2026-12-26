@@ -22,7 +22,70 @@ pub fn nvenc() -> bool {
     *HAS.get_or_init(|| {
         std::env::var("VESPER_ENCODER").map_or(true, |v| v != "windows")
             && driver("nvEncodeAPI64.dll")
+            && !replaced(hardware::maker())
     })
+}
+/// NVIDIA's files can stay behind when its card made way for another one.
+fn replaced(maker: hardware::Maker) -> bool {
+    matches!(maker, hardware::Maker::Amd | hardware::Maker::Intel)
+}
+/// Who encodes a recording here, as the capture program found by trying.
+pub fn who_records() -> Records {
+    let ask = || {
+        let mut child = Command::new(tool("wgc.exe"))
+            .arg("--encoder")
+            .creation_flags(HIDDEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        save::guarded(&mut child, Duration::from_secs(10), |child| {
+            let mut text = String::new();
+            io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut text)?;
+            child.wait()?;
+            Ok(text)
+        })
+        .ok()
+    };
+    Records::of(&ask().unwrap_or_default())
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Records {
+    Nvidia,
+    /// With the version of AMD's library.
+    Amd(String),
+    /// With the reason, if there is one.
+    Windows(String),
+}
+impl Records {
+    fn of(text: &str) -> Self {
+        let (who, more) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        match who {
+            "NVIDIA" => Self::Nvidia,
+            "AMD" => Self::Amd(more.into()),
+            _ => Self::Windows(more.into()),
+        }
+    }
+    /// For the card with this PC's parts.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Nvidia => "NVIDIA's own encoder",
+            Self::Amd(_) => "AMD's own encoder",
+            Self::Windows(_) => "the card's encoder, through Windows",
+        }
+    }
+    /// For the list of the PC check.
+    pub fn told(&self) -> String {
+        match self {
+            Self::Nvidia => self.name().into(),
+            Self::Amd(version) => format!("{}, AMF {version}", self.name()),
+            Self::Windows(why) if why.is_empty() || why == "Not an AMD card" => {
+                "through Windows".into()
+            }
+            Self::Windows(why) => format!("through Windows. {why}"),
+        }
+    }
 }
 /// Set once AMD's part let a job down. Then the rest goes without it.
 static AVOIDED: AtomicBool = AtomicBool::new(false);
@@ -313,6 +376,19 @@ pub fn codecs() -> [(&'static str, OsString, &'static str); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_card_decides_whose_encoder_records() {
+        use hardware::Maker;
+        assert!(replaced(Maker::Amd) && replaced(Maker::Intel));
+        assert!(!replaced(Maker::Nvidia) && !replaced(Maker::Other));
+        let amd = Records::of("AMD 1.4.36\r\n");
+        assert_eq!(amd, Records::Amd("1.4.36".into()));
+        assert_eq!(amd.told(), "AMD's own encoder, AMF 1.4.36");
+        assert_eq!(Records::of("NVIDIA\n"), Records::Nvidia);
+        let windows = Records::of("WINDOWS AMF is not installed");
+        assert_eq!(windows.told(), "through Windows. AMF is not installed");
+        assert_eq!(Records::of("").told(), "through Windows");
+    }
     #[test]
     fn amd_gets_its_own_words_for_exports_only() {
         let split =

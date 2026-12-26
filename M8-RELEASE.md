@@ -23,7 +23,7 @@ The installer checks every program file against `package.json` before it copies,
 
 ## Licences
 
-`Licences` holds FFmpeg's licence and build details, and those of the Rust libraries. The FFmpeg build is GPL. Before giving this package to other people, include the source offer that the GPL requires.
+`Licences` holds FFmpeg's licence and build details, those of the Rust libraries, and AMD's for the headers of its encoder library. The FFmpeg build is GPL. Before giving this package to other people, include the source offer that the GPL requires.
 
 ## Tested on 25 December 2026
 

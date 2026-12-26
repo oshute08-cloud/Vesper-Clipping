@@ -42,7 +42,7 @@ mod titles;
 mod tls;
 mod webcam;
 
-pub use coder::{nvenc as nvidia, tall, upscaling};
+pub use coder::{Records, nvenc as nvidia, tall, upscaling, who_records};
 pub use export::name_of;
 pub use look::budget;
 pub use save::publish;

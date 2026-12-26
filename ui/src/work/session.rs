@@ -166,6 +166,9 @@ struct Session {
     /// A game that the capture process has not accepted yet.
     offer: Mutex<Option<Offer>>,
     interrupted: Mutex<Option<&'static str>>,
+    /// When AMD's own encoder failed while it ran. Capture goes on through
+    /// Windows, and a later reconnection tries it again.
+    amf_failed: Mutex<Option<Instant>>,
     tuning: Mutex<()>,
     extras: shortcuts::Extras,
     air: stream::Air,
@@ -270,6 +273,7 @@ fn prepare(
         target: Mutex::new(target),
         offer: Mutex::default(),
         interrupted: Mutex::default(),
+        amf_failed: Mutex::default(),
         tuning: Mutex::default(),
         extras: shortcuts::Extras::new(name),
         air: stream::Air::new(folder),
@@ -472,7 +476,11 @@ impl Session {
         let target = *self.target.lock().unwrap();
         let relaxed = save::GENTLE.load(Ordering::Relaxed);
         self.extras.restart();
-        let mut child = Command::new(tool("wgc.exe"))
+        let mut capture = Command::new(tool("wgc.exe"));
+        if avoids_amf(*self.amf_failed.lock().unwrap(), Instant::now()) {
+            capture.env("VESPER_ENCODER", "windows");
+        }
+        let mut child = capture
             .args([target.window.to_string(), target.pid.to_string()])
             .args(["0", "2", "20000"])
             .arg(self.folder.join("wgc.csv"))
@@ -562,6 +570,9 @@ impl Session {
             || (message.starts_with("F8 #") && message.contains(" accepted "))
         {
             audio.hold();
+        }
+        if message.starts_with("AMF ") {
+            *self.amf_failed.lock().unwrap() = Some(Instant::now());
         }
         match message {
             "PART_ON" | "PART_PAUSED" | "PART_TIMED" | "PART_OFF" | "PART_FAILED" | "REPLAY_ON"
@@ -692,6 +703,11 @@ fn refused(message: &str) -> Option<i64> {
     (!answer.ends_with(" accepted")).then_some(slot)
 }
 
+/// A replay is never interrupted to go back to AMD's encoder, because that
+/// would empty it. This is asked only when capture starts again anyway.
+fn avoids_amf(failed: Option<Instant>, now: Instant) -> bool {
+    failed.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(600))
+}
 /// The encoder preset for this session. See `advanced.rs`.
 fn effort() -> String {
     var("VESPER_EFFORT")
@@ -703,6 +719,14 @@ fn effort() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn amd_gets_another_chance_later() {
+        let now = Instant::now();
+        assert!(!avoids_amf(None, now));
+        assert!(avoids_amf(Some(now), now + Duration::from_secs(5)));
+        assert!(avoids_amf(Some(now), now + Duration::from_secs(599)));
+        assert!(!avoids_amf(Some(now), now + Duration::from_secs(600)));
+    }
     #[test]
     fn a_refusal_names_its_frame() {
         assert_eq!(refused("F8 #3 busy (slot 1200)"), Some(1200));

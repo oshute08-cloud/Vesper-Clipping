@@ -376,6 +376,10 @@ pub struct Job<'a> {
     pub event: &'a dyn Fn(&str),
 }
 
+/// The most that `budgetFor` in lab/replay.h gives the longest and finest
+/// replay. No clip can be larger than what is kept.
+const MOST_MEMORY: i64 = 1_000_000_000;
+
 /// Save every snapshot that the capture process sends, until it ends.
 pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
     use std::io::BufRead;
@@ -405,7 +409,7 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
                     && native["converted"] == native["encoder"]["packets"]
                     && native["converted"] == native["slots"]
                     && live <= allocated
-                    && allocated <= 504_000_000,
+                    && allocated <= MOST_MEMORY,
                 "Incomplete live session",
             )?;
             return Ok(
@@ -435,7 +439,7 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
         require(
             extent
                 && last < 1 << 31
-                && (1..=480_000_000).contains(&size)
+                && (1..=MOST_MEMORY).contains(&size)
                 && clock > 0
                 && origin <= mark
                 && mark <= ready

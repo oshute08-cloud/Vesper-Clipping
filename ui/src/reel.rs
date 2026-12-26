@@ -281,6 +281,7 @@ impl App {
                 memory_gb: 16,
                 card: "NVIDIA GeForce RTX 3060".into(),
                 maker: hardware::Maker::Nvidia,
+                records: "NVIDIA's own encoder".into(),
                 card_gb: 11.8,
                 width: 2560,
                 height: 1440,

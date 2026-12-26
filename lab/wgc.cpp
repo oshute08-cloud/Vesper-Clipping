@@ -27,6 +27,7 @@ static Tick now() {
 }
 #include "stripes.h"
 #include "nvenc.h"
+#include "amd_encoder.h"
 #include "windows_encoder.h"
 #include "replay_keys.h"
 struct Signal {
@@ -79,7 +80,24 @@ static void verify(HWND window, DWORD pid, bool selected, bool anywhere=false) {
 struct Adoption { uint64_t window, born; uint32_t pid, relaxed; };
 static_assert(sizeof(Adoption)==24);
 
+// Says which encoder a recording on this PC gets: NVIDIA, AMD with the version
+// of its library, or WINDOWS with the reason.
+static int tellEncoder() {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    winrt::com_ptr<ID3D11Device> device;
+    winrt::check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           nullptr,0,D3D11_SDK_VERSION,device.put(),nullptr,nullptr));
+#ifndef VESPER_AMF_STAND_IN
+    if (AmdEncoder::maker(device.get())==0x10de) { puts("NVIDIA"); return 0; }
+#endif
+    try { AmdEncoder amd; printf("AMD %s\n",amd.probe(device.get()).c_str()); }
+    catch (const std::exception& e) { printf("WINDOWS %s\n",e.what()); }
+    catch (const winrt::hresult_error& e) { printf("WINDOWS error %08x\n",unsigned(e.code().value)); }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) try {
+    if (argc==2 && !wcscmp(argv[1],L"--encoder")) return tellEncoder();
     const bool geometry = argc == 8 && wcscmp(argv[7], L"--geometry") == 0;
     const bool inspect = geometry || (argc == 8 && wcscmp(argv[7], L"--inspect") == 0);
     const bool continuous = (argc == 15 || argc == 18) && !wcscmp(argv[7],L"--continuous") && !wcscmp(argv[12],L"f8");
@@ -278,14 +296,15 @@ int wmain(int argc, wchar_t** argv) try {
     if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length,mbps);
     std::unique_ptr<Encoder> encoder;
     if (native) {
-        // NVENC first. Other cards are used through Windows.
+        // NVENC first, then AMD's own library. Other cards, and any where those
+        // two fail, are used through Windows.
         wchar_t choice[16]{};
         GetEnvironmentVariableW(L"VESPER_ENCODER",choice,16);
         const auto start = [&](std::unique_ptr<Encoder> made) {
             made->open(d3d.get(),*conversion,slots,preset,seconds,reset,dir,sink.get(),mbps);
             encoder = std::move(made);
         };
-        if (!continuous || wcscmp(choice,L"windows")) {
+        if (!continuous || (wcscmp(choice,L"windows") && wcscmp(choice,L"amd"))) {
             try { start(std::make_unique<NvEncoder>()); }
             catch (const std::exception& e) {
                 if (!continuous) throw;
@@ -294,6 +313,11 @@ int wmain(int argc, wchar_t** argv) try {
                 if (!continuous) throw;
                 fprintf(stderr,"NVENC_MISSING\n");
             }
+        }
+        if (!encoder && wcscmp(choice,L"windows")) {
+            try { start(std::make_unique<AmdEncoder>()); }
+            catch (const std::exception& e) { fprintf(stderr,"AMF_MISSING %s\n",e.what()); }
+            catch (const winrt::hresult_error&) { fprintf(stderr,"AMF_MISSING\n"); }
         }
         if (!encoder) start(std::make_unique<WindowsEncoder>());
     }
