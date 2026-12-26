@@ -129,6 +129,9 @@ Nothing here is claimed to work until someone has done it.
 | M12 | A headset or USB microphone | While replay runs, unplug it, wait five seconds, plug it in again, save a clip | The clip plays. The voice is missing only while it was unplugged |
 | M13 | A published 1.0.0 | In 0.9.3 choose Settings, This PC, Check for updates | It finds 1.0.0, updates itself, and everything is as before |
 | M14 | A receiver of your own, or a private broadcast | Go live for a minute with camera and sound | Picture and sound arrive together, the panic button hides both |
+| M15 | A TikTok account | Studio, Format, 120 fps, **TikTok copy that keeps 120 fps**, Export, **Open folder**. In a PC browser, upload that file with TikTok Studio, visible only to you. Wait half an hour, then watch it on a phone | It plays at normal speed, in step with its sound, and as smooth as the clip. If it is slow or silent, post the normal video instead |
+| M16 | The portrait screen | Maximise Vesper there, open every page, play a clip in fullscreen with interface size 70% | Pages use the whole height, text is sharp, nothing overlaps |
+| M17 | A running recording | Right-click the tray icon, point at **Quit Vesper** | The warning opens beside it. **Keep Vesper running** and a click elsewhere change nothing, **Stop and quit** saves the recording and ends Vesper |
 
 ## Progress
 
@@ -139,3 +142,4 @@ Nothing here is claimed to work until someone has done it.
 - **26 December.** SDR to HDR reworked on real frames of two games and a scene with known light. 68 pictures a second in 1080p here, 51 before.
 - **26 December.** Hardware setup built. While the screens are off, Windows shows nothing of a new OpenGL window, in 0.9.3 as well, so the look of pages was checked in the pictures that Vesper makes of itself.
 - **26 December.** Failures and setup checked. Rehearsed an AMD card with a stand-in for its encoder: all exports work, and one without ten bits says that it cannot make HDR.
+- **26 December.** Upright windows got their own arrangement on every page, and text in the fullscreen player is sharp at every interface size (it was drawn for the page's size and then enlarged). Upright windows and screens are recorded in their own shape instead of stretched, still inside a 1920 × 1080 picture. A copy for TikTok keeps 120 fps. The tray asks before quitting inside its menu.

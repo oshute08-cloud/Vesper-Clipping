@@ -2720,7 +2720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_min_inner_size([960., 590. + chrome::HEIGHT]),
         ..Default::default()
     };
-    eframe::run_native(
+    let ended = eframe::run_native(
         "Vesper",
         options,
         Box::new(move |cc| {
@@ -2785,6 +2785,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(Box::new(app))
         }),
-    )?;
+    );
+    #[cfg(windows)]
+    join::settle();
+    ended?;
     Ok(())
 }

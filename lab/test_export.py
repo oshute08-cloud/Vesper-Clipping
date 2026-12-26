@@ -311,6 +311,46 @@ class Export(unittest.TestCase):
         with self.assertRaises(OverflowError):
             self.look(((0, 480),), megabytes=1, speed=25)
 
+    def test_a_copy_for_tiktok_keeps_every_frame(self):
+        def about(path):
+            show = json.loads(run_text([PROBE, '-v', 'error', '-show_entries',
+                                        'stream=codec_type,time_base,avg_frame_rate,nb_frames,duration', '-of', 'json', path]))
+            return {s['codec_type']: s for s in show['streams']}
+        plain = self.order([[60, 300]])
+        plain['look'] = dict(shape='tall', height=720, rate=120)
+        order = dict(plain, look=dict(plain['look'], post=True))
+        made = export(order)
+        copy = self.folder/'TikTok'/made.name
+        # The video itself is the usual one, under its usual name.
+        self.assertEqual(about(made)['video']['avg_frame_rate'], '120/1')
+        with self.assertRaises(FileExistsError):
+            export(plain)
+        was, now = about(made), about(copy)
+        self.assertEqual(now['video']['avg_frame_rate'], '30/1')
+        self.assertEqual((was['video']['nb_frames'], now['video']['nb_frames']), ('240', '240'))
+        # The sound starts at the same moment and is the same. Its edit list
+        # no longer cuts off the encoder's padding after the end.
+        heard, copied = (sound(p, 0).tobytes() for p in (made, copy))
+        self.assertEqual(heard, copied[:len(heard)])
+        self.assertLess(len(copied)-len(heard), 4*1100)
+        # Nothing but the two clocks differs: units and length in each.
+        a, b = made.read_bytes(), copy.read_bytes()
+        self.assertEqual(len(a), len(b))
+        changed = [i for i in range(len(a)) if a[i] != b[i]]
+        self.assertTrue(0 < len(changed) <= 16, len(changed))
+        self.assertTrue(a.index(b'moov') < changed[0] and changed[-1] < a.index(b'mdat'))
+        # Made again when only the copy is gone, and never twice.
+        copy.unlink()
+        self.assertEqual(export(order), made)
+        self.assertTrue(copy.is_file())
+        with self.assertRaises(FileExistsError):
+            export(order)
+        # A 60 fps video needs half as much, and 30 fps nothing at all.
+        half = export(dict(order, look=dict(order['look'], rate=60)))
+        self.assertEqual(about(self.folder/'TikTok'/half.name)['video']['avg_frame_rate'], '30/1')
+        slow = export(dict(order, look=dict(order['look'], rate=30)))
+        self.assertFalse((self.folder/'TikTok'/slow.name).exists())
+
     def test_modern_codec_keeps_the_limit(self):
         out, _ = self.look(((0, 480),), megabytes=1, av1=True)
         self.assertLessEqual(out.stat().st_size, 1_000_000)

@@ -369,6 +369,8 @@ pub struct Studio {
     heard: usize,
     /// The edit before a drag, which becomes one undo step.
     before: Option<Edit>,
+    /// Open the folder with the copies for TikTok.
+    show_posts: bool,
     note: String,
     page: Page,
     /// The section on screen, when it came and from which side.
@@ -1650,6 +1652,10 @@ impl Studio {
             }
             e.look.blurred = name == "Studio-vertical";
             e.look.megabytes = 10;
+            if name == "Studio-vertical" {
+                (e.look.megabytes, e.look.rate) = (0, 120);
+                (e.look.hdr, e.look.post) = (false, true);
+            }
             e.look.layers.clear();
             if name != "Studio-format" {
                 e.look.layers.push(Layer {
@@ -3761,6 +3767,11 @@ impl Studio {
     fn moving_picture(&self) -> bool {
         self.project.as_ref().is_some_and(|p| p.edit.look.gif)
     }
+    fn posting(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|p| p.edit.look.post && p.edit.look.rate >= 60)
+    }
     fn modern(&self) -> bool {
         self.project.as_ref().is_some_and(|p| p.edit.look.av1)
     }
@@ -3780,8 +3791,9 @@ impl Studio {
                 _ => 5,
             }
         };
-        // HDR has one more row, so they come a little closer.
-        let (step, high) = if share && look.hdr {
+        // HDR and TikTok have one more row, so they come a little closer.
+        let smooth = look.rate >= 60 && !look.av1 && !look.gif;
+        let (step, high) = if share && (look.hdr || smooth) {
             (33., 29.)
         } else {
             (40., 34.)
@@ -3872,6 +3884,7 @@ impl Studio {
                 self.change(|e| {
                     let l = &mut e.look;
                     [l.hdr, l.av1, l.gif] = std::array::from_fn(|k| k == i && !on);
+                    l.post &= on;
                 });
             }
         }
@@ -3880,6 +3893,8 @@ impl Studio {
         }
         if look.hdr {
             self.lift_row(ui, line(4, w), look.lift);
+        } else if smooth {
+            self.post_row(ui, line(4, w), &look, seconds);
         }
         if look.megabytes > 0 {
             if work::budget(look.megabytes, seconds).is_none() {
@@ -3887,6 +3902,34 @@ impl Studio {
             } else if self.note == "Too long for this file size" {
                 self.note.clear();
             }
+        }
+    }
+    /// A copy that TikTok doesn't bring down to 30 frames a second.
+    fn post_row(&mut self, ui: &mut Ui, all: Rect, look: &edit::Look, seconds: f64) {
+        // A small file or the clip itself can have fewer frames.
+        let small = (look.megabytes > 0)
+            .then(|| work::budget(look.megabytes, seconds))
+            .flatten()
+            .map_or(i64::MAX, |b| b.2);
+        let fps = self.project.as_ref().map_or(0, |p| p.clip.fps);
+        let rate = i64::from(look.rate.min(fps)).min(small);
+        let label = format!("TikTok copy that keeps {rate} fps");
+        let mut r = all;
+        if look.post {
+            r.max.x -= 116.;
+            let open = Rect::from_min_max(pos2(r.right() + 6., r.top()), all.max);
+            if button(ui, open, "Open folder", false) {
+                self.show_posts = true;
+            }
+        }
+        if button(ui, r, label, look.post) {
+            self.change(|e| {
+                e.look.post = !e.look.post;
+                // TikTok takes large files, and more detail survives in them.
+                if e.look.post {
+                    e.look.megabytes = 0;
+                }
+            });
         }
     }
     /// How lights get brighter than white, and a look at the difference.
@@ -4940,6 +4983,16 @@ impl Studio {
             "Export"
         };
         let foot = area.bottom();
+        if std::mem::take(&mut self.show_posts) {
+            let posts = folder.join(edit::TIKTOK);
+            self.note = if !posts.is_dir() {
+                "Export first. The copy goes in its own folder".into()
+            } else if recorder::open_folder(&posts).is_err() {
+                "Could not open the TikTok folder".into()
+            } else {
+                String::new()
+            };
+        }
         if button(ui, rect(x, foot - 104., w, 44.), label, true) {
             self.export(folder);
         }
@@ -4972,6 +5025,9 @@ impl Studio {
                 .into(),
                 Page::Share if share && self.modern() => {
                     "AV1 is sharper in small files. Old devices can't play it.".into()
+                }
+                Page::Share if share && self.posting() => {
+                    "The copy plays slowly until it is posted.".into()
                 }
                 Page::Share if share => "Drag the picture to choose what stays in view.".into(),
                 Page::Picture if self.single => {

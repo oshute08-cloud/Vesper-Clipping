@@ -1,7 +1,7 @@
 //! Reads the index of an MP4 file: its streams and where each packet is.
 //! Enough to check a clip without starting another program.
 use super::*;
-use std::io::{Seek, SeekFrom};
+use std::io::{Seek, SeekFrom, Write};
 
 pub struct Packet {
     pub at: u64,
@@ -116,7 +116,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn index(file: &mut fs::File) -> Done<Vec<u8>> {
+/// The index and where it is in the file.
+fn index(file: &mut fs::File) -> Done<(u64, Vec<u8>)> {
     let end = file.seek(SeekFrom::End(0))?;
     let mut at = 0;
     while at + 8 <= end {
@@ -137,7 +138,7 @@ fn index(file: &mut fs::File) -> Done<Vec<u8>> {
             require(size < 256 << 20, "Index too large")?;
             let mut data = vec![0; (size - skip) as usize];
             file.read_exact(&mut data)?;
-            return Ok(data);
+            return Ok((at + skip, data));
         }
         at += size;
     }
@@ -306,7 +307,7 @@ fn track(track: &Cursor, movie: i64) -> Done<Option<Stream>> {
 
 /// The video and sound streams of a file, in order.
 pub fn read(path: &Path) -> Done<Vec<Stream>> {
-    let data = index(&mut fs::File::open(path)?)?;
+    let (_, data) = index(&mut fs::File::open(path)?)?;
     let movie = Cursor(&data);
     let (version, mut head) = movie.need(&[b"mvhd"])?.full()?;
     head.take(if version == 1 { 16 } else { 8 })?;
@@ -328,6 +329,79 @@ impl Stream {
         (step > 0 && self.scale % step == 0 && self.steps.iter().all(|s| i64::from(s.1) == step))
             .then(|| self.scale / step)
     }
+}
+
+/// The frames of a video each second, when they all last equally long.
+fn pace(stream: &Stream) -> Option<i64> {
+    let step = i64::from(stream.steps.first()?.1);
+    let even = stream.steps.iter().all(|s| i64::from(s.1) == step);
+    (even && step > 0 && stream.scale % step == 0).then(|| stream.scale / step)
+}
+
+/// Rewrite the clock of a finished video so that TikTok reads it as 30 frames
+/// a second and keeps every frame. Only sixteen bytes of the index change:
+/// the units and the length in the headers of the movie and of its video. The
+/// pictures and the sound stay as they are, but players that trust the frame
+/// times show this file in slow motion. Returns the rate it really has, or
+/// None when it has no more than 30 frames a second anyway.
+///
+/// The way comes from the community, not from TikTok, and may stop working.
+pub fn disguise(path: &Path) -> Done<Option<i64>> {
+    let before = read(path)?;
+    let video = before.iter().find(|s| s.video);
+    let video = video.ok_or(Fail::Bad("No video"))?;
+    let rate = pace(video).ok_or(Fail::Bad("Uneven frames"))?;
+    let slower = rate / 30;
+    if slower < 2 {
+        return Ok(None);
+    }
+    require(slower * 30 == rate, "Unusual frame rate")?;
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let (base, data) = index(&mut file)?;
+    let all = Cursor(&data);
+    let mut heads = vec![all.need(&[b"mvhd"])?];
+    let mut boxes = Cursor(&data);
+    while let Some((kind, body)) = boxes.next()? {
+        if &kind == b"trak" {
+            let (_, mut about) = body.need(&[b"mdia", b"hdlr"])?.full()?;
+            about.take(4)?;
+            if about.take(4)? == b"vide" {
+                heads.push(body.need(&[b"mdia", b"mdhd"])?);
+            }
+        }
+    }
+    require(heads.len() == 2, "Unexpected tracks")?;
+    for head in heads {
+        let (version, mut head) = head.full()?;
+        head.take(if version == 1 { 16 } else { 8 })?;
+        let at = base + (head.0.as_ptr() as usize - data.as_ptr() as usize) as u64;
+        let (scale, length) = (head.word()?, head.wide(version)?);
+        let slower = slower as u32;
+        require(scale % slower == 0, "The clock cannot be divided")?;
+        let mut bytes = (scale / slower).to_be_bytes().to_vec();
+        let length = length.div_ceil(slower.into());
+        if version == 1 {
+            bytes.extend(length.to_be_bytes());
+        } else {
+            bytes.extend((length as u32).to_be_bytes());
+        }
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&bytes)?;
+    }
+    file.sync_all()?;
+    // Everything else has to be as it was.
+    let after = read(path)?;
+    let same = |a: &Stream, b: &Stream| {
+        let place = |s: &Stream| s.packets.iter().map(|p| (p.at, p.size)).collect::<Vec<_>>();
+        a.steps == b.steps && place(a) == place(b) && (b.video || a.scale == b.scale)
+    };
+    require(
+        after.len() == before.len() && before.iter().zip(&after).all(|(a, b)| same(a, b)),
+        "The copy is damaged",
+    )?;
+    let now = after.iter().find(|s| s.video).and_then(pace);
+    require(now == Some(30), "The copy is damaged")?;
+    Ok(Some(rate))
 }
 
 #[cfg(test)]

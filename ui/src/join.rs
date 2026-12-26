@@ -81,6 +81,15 @@ struct Progress {
     cancelled: bool,
     control: Option<std::process::ChildStdin>,
 }
+/// Held while a worker is being started.
+static STARTING: Mutex<()> = Mutex::new(());
+/// Before the program ends: let a start that is under way finish, and allow no
+/// more. Windows leaves a process that was only half started behind for good,
+/// and that would keep the program's file in use.
+pub fn settle() {
+    std::mem::forget(STARTING.lock());
+}
+
 impl Job {
     /// The latest message, and the worker's result once it is done.
     pub fn report(&self) -> (String, Option<i32>) {
@@ -157,6 +166,7 @@ impl Job {
         std::thread::spawn(move || {
             let run = || -> io::Result<i32> {
                 input.push(b'\n');
+                let starting = STARTING.lock();
                 let mut child = Command::new(own_program()?)
                     .creation_flags(
                         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
@@ -171,6 +181,7 @@ impl Job {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()?;
+                drop(starting);
                 // EOF after the request cancels the worker, including on UI exit.
                 {
                     let mut control = child.stdin.take().unwrap();

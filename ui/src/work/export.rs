@@ -751,6 +751,8 @@ fn check_parts(order: &Order) -> Done<Vec<Part>> {
 
 /// The same edit always gets the same name, so a repeat cannot duplicate it.
 fn named(order: &Order, key: &Stamp) -> String {
+    // The copy for TikTok goes beside a video that is the same without it.
+    let look = order.look.clone().map(|l| Look { post: false, ..l });
     let choices = serde_json::json!([
         order.source.file_name().map(|n| n.to_string_lossy()),
         key.size,
@@ -760,7 +762,7 @@ fn named(order: &Order, key: &Stamp) -> String {
         order.copy,
         order.sounds,
         order.parts,
-        order.look
+        look
     ]);
     let kind = match &order.look {
         None => "Edit",
@@ -866,8 +868,15 @@ pub fn main(order: &Order) -> Done {
             let _ = fs::write(tell, &*target.to_string_lossy());
         }
     };
+    let post = look
+        .as_ref()
+        .is_some_and(|l| l.post && l.rate >= 60 && !(l.hdr || l.av1 || l.gif));
     if target.exists() {
         tell();
+        if post && for_tiktok(&target, folder)? {
+            say(&format!("Saved {name}.mp4"));
+            return Ok(());
+        }
         return Err(Fail::Exists);
     }
     let count: i64 = spans.iter().map(|[a, b]| b - a).sum();
@@ -934,11 +943,38 @@ pub fn main(order: &Order) -> Done {
         }
     }
     tell();
+    if post {
+        for_tiktok(&target, folder)?;
+    }
     let name = target.strip_prefix(folder).unwrap_or(&target);
     let name = name.to_string_lossy();
     say(&format!("Saved {name}"));
     Ok(())
 }
+/// Copy a finished video to the TikTok folder with a clock that keeps all of
+/// its frames there. False when there was nothing to do.
+fn for_tiktok(video: &Path, folder: &Path) -> Done<bool> {
+    let shelf = folder.join(edit::TIKTOK);
+    let target = shelf.join(video.file_name().unwrap_or_default());
+    if target.exists() {
+        return Ok(false);
+    }
+    if free_space(folder)? < fs::metadata(video)?.len() + (256 << 20) {
+        return Err(Fail::Space);
+    }
+    say("Making the TikTok copy");
+    let work = Scratch::new(folder, "edit")?;
+    let copy = work.0.join("post.partial");
+    fs::copy(video, &copy)?;
+    // With 30 frames a second the video itself can be posted.
+    if mp4::disguise(&copy)?.is_none() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&shelf)?;
+    finish(&copy, &target)?;
+    Ok(true)
+}
+
 /// How bright a finished video really was, as a video that is cut and framed
 /// the same way, and white in nits. None when that is not known for all of it.
 fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(PathBuf, f32)>> {

@@ -360,6 +360,23 @@ pub(super) struct Recorder {
     silent: bool,
 }
 
+/// Show a folder in Explorer.
+pub fn open_folder(folder: &std::path::Path) -> Result<(), isize> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 { Ok(()) } else { Err(result) }
+}
+
 impl Recorder {
     /// Take a changed profile from Settings.
     pub fn adopt(&mut self, profile: Profile) {
@@ -1997,8 +2014,6 @@ impl Recorder {
         self.feedback.as_ref().map_or(&self.status, |(_, s)| s)
     }
     fn open_file(&mut self, play: bool) {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let folder = self.clip_folder();
         let clip = folder.join(&self.latest);
         let message = if !folder.is_dir() {
@@ -2010,21 +2025,9 @@ impl Recorder {
             self.play = Some(clip);
             return;
         } else {
-            let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-            let result = unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    windows_sys::w!("open"),
-                    wide.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOWNORMAL,
-                )
-            } as isize;
-            if result <= 32 {
-                format!("Folder open failed ({result})")
-            } else {
-                "Opened clip folder".into()
+            match open_folder(&folder) {
+                Err(code) => format!("Folder open failed ({code})"),
+                Ok(()) => "Opened clip folder".into(),
             }
         };
         self.feedback = Some((Instant::now(), message));

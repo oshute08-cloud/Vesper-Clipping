@@ -382,6 +382,9 @@ impl Cutout {
         w.min(h) * if self.round { 0.5 } else { 0.06 }
     }
 }
+/// The folder for copies made to be posted, inside the clip folder. Library
+/// doesn't list what is in it.
+pub const TIKTOK: &str = "TikTok";
 /// How a finished video for sharing differs from the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -412,6 +415,9 @@ pub struct Look {
     /// A short silent GIF instead of a video.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gif: bool,
+    /// Also make a copy whose frames all survive being posted on TikTok.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub post: bool,
     /// Ten bits, with lights brighter than white.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hdr: bool,
@@ -461,6 +467,7 @@ impl Default for Look {
             rtx: true,
             av1: false,
             gif: false,
+            post: false,
             hdr: false,
             lift: Lift::default(),
             caption: String::new(),
