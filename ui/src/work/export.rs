@@ -800,15 +800,22 @@ pub fn main(order: &Order) -> Done {
         true => Some(line::Line::open(source, spans)?),
         false => None,
     };
-    let (key, size, rate, names) = if let Some(line) = &line {
+    let (key, size, rate, names, upright) = if let Some(line) = &line {
         // More clips can have been added since.
         require(frames <= line.strip.frames(), "The timeline has changed")?;
-        (Stamp::NONE, line.size(), line.strip.fps, line.names())
+        let upright = line.strip.upright;
+        (
+            Stamp::NONE,
+            line.size(),
+            line.strip.fps,
+            line.names(),
+            upright,
+        )
     } else {
         let key = stamp(source)?;
         require(key.size == order.bytes, "The clip has changed")?;
         let found = layout(source, frames)?;
-        (key, key.size, found.fps, found.names)
+        (key, key.size, found.fps, found.names, found.upright)
     };
     require(rate == fps, "The clip has changed")?;
     for name in names.iter().filter(|n| *n != "Mix") {
@@ -817,6 +824,11 @@ pub fn main(order: &Order) -> Done {
     }
     let parts = check_parts(order)?;
     let mut look = order.look.clone().map(Look::upgraded);
+    if let Some(look) = &mut look {
+        // The clip itself knows best.
+        look.upright = upright;
+        look.cutouts.iter_mut().for_each(|c| c.upright = upright);
+    }
     if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
         let able = !look.hdr || coder::tall();
@@ -997,9 +1009,12 @@ fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(Path
     }
     say("Finding the light");
     // First like the recording: the same frames, so the same edit fits.
+    let (wide, high) = edit::frame(look.upright);
     let length = frames as f64 / fps as f64;
     let mut inputs = words(&format!(
-        "-f lavfi -i color=white:s=960x540:r={fps}:d={length:.4}"
+        "-f lavfi -i color=white:s={}x{}:r={fps}:d={length:.4}",
+        wide / 2,
+        high / 2
     ));
     let mut graph = "[0:v]format=yuv420p[a0]".to_string();
     for (i, part) in track.parts.iter().enumerate() {
@@ -1020,7 +1035,7 @@ fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(Path
     args.extend([
         "-filter_complex".into(),
         format!(
-            "{graph};[a{}]scale=1920:1080:flags=bilinear,format=yuv420p[v]",
+            "{graph};[a{}]scale={wide}:{high}:flags=bilinear,format=yuv420p[v]",
             track.parts.len()
         )
         .into(),
@@ -1099,9 +1114,9 @@ fn brighten(
             ("[0:v:0]null[v]".into(), format!("hdr {way} in {w},{h}"))
         }
     };
-    let tool = format!("{tool} strength {} peak {}", lift.strength, lift.peak);
-    let (graph, tool) = (vec![graph], words(&tool));
-    for _ in 0..3 {
+    let mut tool = format!("{tool} strength {} peak {}", lift.strength, lift.peak);
+    let graph = vec![graph];
+    for _ in 0..4 {
         say("Making it HDR");
         let mut args = words(&format!(
             "-v error -xerror -nostdin -n -f rawvideo -pix_fmt p010le -s {w}x{h} -r {rate} {} -i pipe:0",
@@ -1113,7 +1128,7 @@ fn brighten(
         args.extend(words(look::TALL));
         args.extend(words("-movflags +faststart -f mp4"));
         args.push(output.clone().into());
-        let (mut made, pictures) = Finisher::start(&from, &graph, &tool)?;
+        let (mut made, pictures) = Finisher::start(&from, &graph, &words(&tool))?;
         let timeout = 180 + frames / rate.max(1) * 20;
         let result = encode(
             args,
@@ -1122,11 +1137,21 @@ fn brighten(
             Pictures::Pipe(pictures),
             work,
         );
-        if matches!(result, Err(Fail::Bad(_))) {
-            made.finish()?;
+        let result = match result {
+            // Without pictures the encoder fails too. Blame the first.
+            Err(Fail::Bad(why)) => made.finish().and(Err(Fail::Bad(why))),
+            Ok(()) => made.finish(),
+            other => other,
+        };
+        if matches!(result, Err(Fail::Tool)) && tool.starts_with("hdr rtx") {
+            // Another program took RTX Video in the middle of it. A video is
+            // never half one way and half the other, so start again.
+            checkpoint()?;
+            tool = tool.replacen("hdr rtx", "hdr plain", 1);
+            let _ = fs::remove_file(&output);
+            continue;
         }
         result?;
-        made.finish()?;
         let size = fs::metadata(&output)?.len();
         if limit == 0 || size <= limit {
             let after = mp4::read(&output)?;

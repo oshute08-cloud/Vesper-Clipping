@@ -34,6 +34,9 @@ pub struct Part {
 pub struct Strip {
     pub title: String,
     pub fps: i64,
+    /// All of its pictures are 1080 by 1920.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upright: bool,
     pub parts: Vec<Part>,
 }
 impl Part {
@@ -162,11 +165,12 @@ fn parameters(config: &[u8]) -> Option<Vec<u8>> {
     }
     Some(out)
 }
-/// Whether the pictures of a file can be on a timeline of this rate as they
-/// are.
-pub fn suits(video: &mp4::Stream, fps: i64) -> bool {
+/// Whether the pictures of a file can be on a timeline of this rate and shape
+/// as they are.
+pub fn suits(video: &mp4::Stream, fps: i64, upright: bool) -> bool {
     video.codec == "avc1"
-        && (video.width, video.height) == (1920, 1080)
+        && video.recorded()
+        && video.upright() == upright
         && !video.reordered
         && video.fps() == Some(fps)
         && video.start == 0.
@@ -314,11 +318,12 @@ impl Strip {
         for packet in &mut packets {
             packet.at += base;
         }
+        let (width, height) = self.size();
         let mut stream = mp4::Stream {
             video: true,
             codec: "avc1".into(),
-            width: 1920,
-            height: 1080,
+            width,
+            height,
             scale: self.fps * 1000,
             length: packets.len() as i64 * 1000,
             seconds: packets.len() as f64 / self.fps as f64,
@@ -335,6 +340,10 @@ impl Strip {
             #[cfg(test)]
             alike,
         })
+    }
+    fn size(&self) -> (u32, u32) {
+        let (w, h) = edit::frame(self.upright);
+        (w as u32, h as u32)
     }
     fn index(
         &self,
@@ -401,12 +410,13 @@ impl Strip {
             boxed(b"minf", &info),
         ]
         .concat();
+        let (width, height) = self.size();
         let head = boxed(
             b"tkhd",
             &[
                 words([3, 0, 0, 1, 0, length, 0, 0, 0, 0]),
                 matrix.clone(),
-                words([1920 << 16, 1080 << 16]),
+                words([width << 16, height << 16]),
             ]
             .concat(),
         );
@@ -602,7 +612,8 @@ mod tests {
     }
     fn part(path: &Path) -> Part {
         let video = mp4::read(path).unwrap().swap_remove(0);
-        assert!(suits(&video, 60));
+        assert!(suits(&video, 60, video.upright()));
+        assert!(!suits(&video, 60, !video.upright()));
         Part {
             path: path.into(),
             clip: String::new(),
@@ -645,13 +656,21 @@ mod tests {
                 .map(|l| l.rsplit(' ').next().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        for (files, alike) in [
-            (vec![&one, &two, &one], true),
-            (vec![&one, &odd, &two], false),
+        let high = make("high.mp4", "transpose=1", "");
+        let up = make(
+            "up.mp4",
+            "transpose=2",
+            "-refs 4 -x264-params cabac=1:ref=4",
+        );
+        for (files, alike, upright) in [
+            (vec![&one, &two, &one], true, false),
+            (vec![&one, &odd, &two], false, false),
+            (vec![&high, &up, &high], false, true),
         ] {
             let strip = Strip {
                 title: String::new(),
                 fps: 60,
+                upright,
                 parts: files.iter().map(|f| part(f)).collect(),
             };
             let wanted: Vec<_> = files.iter().flat_map(|f| hash("-i @", &[f])).collect();
@@ -687,6 +706,7 @@ mod tests {
         let strip = Strip {
             title: String::new(),
             fps: 60,
+            upright: false,
             parts,
         };
         assert!(!strip.holds(&[[0, 60]]) && strip.holds(&[[0, 30]]) && strip.missing().is_empty());

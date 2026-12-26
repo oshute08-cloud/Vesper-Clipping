@@ -15,6 +15,8 @@ pub struct Stream {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    /// The file asks for a quarter turn, as phones do.
+    pub turned: bool,
     pub rate: u32,
     pub channels: u32,
     pub name: String,
@@ -194,6 +196,13 @@ fn track(track: &Cursor, movie: i64) -> Done<Option<Stream>> {
         },
         ..Default::default()
     };
+    if let Some(head) = track.find(&[b"tkhd"])? {
+        let (version, mut head) = head.full()?;
+        head.take(if version == 1 { 48 } else { 36 })?;
+        let first = head.word()?;
+        head.take(12)?;
+        stream.turned = first == 0 && head.word()? == 0;
+    }
     kind.take(12)?;
     let name = kind.0.split(|v| *v == 0).next().unwrap_or_default();
     stream.name = String::from_utf8_lossy(name).into();
@@ -323,6 +332,19 @@ pub fn read(path: &Path) -> Done<Vec<Stream>> {
 }
 
 impl Stream {
+    /// It has the size of a recording, in either direction.
+    pub fn recorded(&self) -> bool {
+        !self.turned && matches!((self.width, self.height), (1920, 1080) | (1080, 1920))
+    }
+    /// Clearly higher than wide, as it is shown. `Canvas::of` in lab/framing.h
+    /// draws the same line.
+    pub fn upright(&self) -> bool {
+        let (w, h) = match self.turned {
+            true => (self.height, self.width),
+            false => (self.width, self.height),
+        };
+        w * 5 < h * 4
+    }
     /// Frames per second, when every frame lasts equally long.
     pub fn fps(&self) -> Option<i64> {
         let step = i64::from(self.steps.first()?.1);

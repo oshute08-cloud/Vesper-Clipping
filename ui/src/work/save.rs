@@ -35,7 +35,7 @@ pub fn validate(path: &Path, frames: i64, fps: i64, names: &[&str], flags: u32) 
     require(
         video.video
             && video.codec == "avc1"
-            && (video.width, video.height) == (1920, 1080)
+            && video.recorded()
             && video.fps() == Some(fps)
             && video.packets.len() as i64 == frames
             && video.length * fps == frames * video.scale

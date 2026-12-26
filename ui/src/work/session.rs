@@ -37,6 +37,7 @@ impl Gate {
 fn interruption(message: &str) -> Option<&'static str> {
     Some(match message {
         "Source resized" => "resize",
+        "Source turned" => "turn",
         "Selected window unavailable" => "hidden",
         "Selected window too small" => "small",
         "Source frame timeout" => "frames",
@@ -63,6 +64,7 @@ struct State {
     keys: String,
     /// The game gives no pictures, so the desktop is shown.
     silent: String,
+    canvas: String,
     /// The newest snapshot, while the disk does not accept it.
     pending: Option<String>,
 }
@@ -103,13 +105,14 @@ impl State {
                     self.silent.clear();
                 }
                 Some(("extra-keys", _)) => set(&mut self.keys),
+                Some(("canvas", _)) => set(&mut self.canvas),
                 _ => {}
             },
         }
         // A bounded snapshot. A long session never grows a log which the
         // window would have to read again on every refresh.
         self.pending = Some(format!(
-            "live {} {}\n{}\n{}\n{message}\n{}\n{}\npreview {}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            "live {} {}\n{}\n{}\n{message}\n{}\n{}\npreview {}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.saved,
             self.latest,
             self.phase,
@@ -122,7 +125,8 @@ impl State {
             self.window,
             self.mic,
             self.keys,
-            self.silent
+            self.silent,
+            self.canvas
         ));
     }
     fn flush(&mut self, folder: &Path) {
@@ -564,6 +568,15 @@ impl Session {
             | "REPLAY_OFF" | "VIEW_GAME" | "VIEW_DESKTOP" | "SHOT" | "SHOT_FAILED" | "ARMED"
             | "STOPPING" => self.event(&message.to_ascii_lowercase().replace('_', "-")),
             "GAME_SILENT" => self.event("game-silent"),
+            "CANVAS 1080 1920" | "CANVAS 1920 1080" => {
+                let upright = message.ends_with("1920");
+                webcam::UPRIGHT.store(upright, Ordering::Relaxed);
+                self.event(if upright {
+                    "canvas upright"
+                } else {
+                    "canvas wide"
+                });
+            }
             "GAME_LEFT" => {
                 self.choose(Target::default(), false, String::new());
                 return true;

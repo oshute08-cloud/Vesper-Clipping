@@ -3,8 +3,12 @@
 A scene that moves behind fixed letters. Each part has a known brightness, so
 the result can be checked in nits."""
 import array
+import collections
+from concurrent.futures import ThreadPoolExecutor
 import math
 import subprocess as sp
+import threading
+import time
 import unittest
 
 from replay import BIN, FF, HIDDEN
@@ -126,6 +130,52 @@ class Tall(unittest.TestCase):
         self.assertTrue(330 < half < 620, half)
         low = max(self.lamps(tall(short, 'peak', 600), 20))
         self.assertTrue(400 < low <= 600, low)
+
+
+class Busy(unittest.TestCase):
+    """NVIDIA's driver lifts the pictures of one program at a time, and tells
+    every other one that it does so too."""
+    grey = (bytes([210])*(W*H)+bytes([128])*(W*H//2))*4
+
+    def start(self):
+        return sp.Popen([BIN/'enhance.exe', 'hdr', 'rtx', 'in', f'{W},{H}'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, creationflags=HIDDEN)
+
+    def level(self, out):
+        return light(array.array('H', out[-W*H*3:][:2])[0] >> 6)
+
+    def test_several_at_once_look_the_same(self):
+        alone = self.level(tall(self.grey, mode='rtx'))
+        with ThreadPoolExecutor(4) as pool:
+            for out in pool.map(lambda _: tall(self.grey, mode='rtx'), range(4)):
+                self.assertAlmostEqual(self.level(out), alone, delta=2)
+
+    def test_vespers_own_way_when_it_stays_taken(self):
+        # A browser would keep it by showing one picture after the other.
+        first, over = self.start(), threading.Event()
+
+        def play():
+            while not over.is_set():
+                first.stdin.write(self.grey)
+                first.stdin.flush()
+                time.sleep(.03)
+            first.stdin.close()
+        threads = [threading.Thread(target=play), threading.Thread(target=lambda: collections.deque(iter(lambda: first.stdout.read(1 << 20), b''), 0))]
+        if b'rtx' not in (threads[0].start(), first.stderr.readline())[1]:
+            over.set()
+            first.kill()
+            self.skipTest('No RTX Video here')
+        threads[1].start()
+        try:
+            out, said = self.start().communicate(self.grey, 60)
+            self.assertIn(b'plain', said)
+            self.assertAlmostEqual(self.level(out), self.level(tall(self.grey)), delta=2)
+        finally:
+            over.set()
+            for t in threads:
+                t.join()
+            first.wait(20)
+        # The one that had it first kept it to its end.
+        self.assertEqual(first.returncode, 0, first.stderr.read())
 
 
 if __name__ == '__main__':

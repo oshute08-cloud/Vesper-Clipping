@@ -59,7 +59,7 @@ class NvEncoder final : public Encoder {
         check(api.nvEncGetEncodeCaps(session,codec,&query,&value),"capability");
         return value;
     }
-    unsigned hz=120, mbps=40;
+    unsigned hz=120, mbps=40, wide=1920, high=1080;
     // Only a rolling capture reads these. Anything unexpected keeps the default.
     static int setting(const wchar_t* name, int usual, std::initializer_list<int> allowed) {
         wchar_t raw[8];
@@ -90,7 +90,7 @@ class NvEncoder final : public Encoder {
             throw std::runtime_error("Requested NVENC preset unavailable");
         maxWidth = cap(NV_ENC_CAPS_WIDTH_MAX);
         maxHeight = cap(NV_ENC_CAPS_HEIGHT_MAX);
-        if (maxWidth < 1920 || maxHeight < 1080 || !cap(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT))
+        if (maxWidth < int(wide) || maxHeight < int(high) || !cap(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT))
             throw std::runtime_error("1080p asynchronous encode unsupported");
         NV_ENC_PRESET_CONFIG base{};
         base.version = NV_ENC_PRESET_CONFIG_VER;
@@ -133,8 +133,8 @@ class NvEncoder final : public Encoder {
         init.encodeGUID = codec;
         init.presetGUID = chosen;
         init.tuningInfo = NV_ENC_TUNING_INFO_LOW_LATENCY;
-        init.darWidth = init.encodeWidth = init.maxEncodeWidth = 1920;
-        init.darHeight = init.encodeHeight = init.maxEncodeHeight = 1080;
+        init.darWidth = init.encodeWidth = init.maxEncodeWidth = wide;
+        init.darHeight = init.encodeHeight = init.maxEncodeHeight = high;
         init.frameRateNum = hz;
         init.frameRateDen = 1;
         init.enableEncodeAsync = init.enablePTD = 1;
@@ -246,6 +246,9 @@ public:
         params.device = device;
         params.apiVersion = NVENCAPI_VERSION;
         check(api.nvEncOpenEncodeSessionEx(&params,&session),"open");
+        D3D11_TEXTURE2D_DESC picture{};
+        gpu.convertedTexture(0)->GetDesc(&picture);
+        wide=picture.Width; high=picture.Height;
         configure(level == 1 ? NV_ENC_PRESET_P1_GUID :
                   level == 3 ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P5_GUID);
         for (unsigned i=0;i<count;++i) {
@@ -253,8 +256,8 @@ public:
             NV_ENC_REGISTER_RESOURCE reg{};
             reg.version = NV_ENC_REGISTER_RESOURCE_VER;
             reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-            reg.width = 1920;
-            reg.height = 1080;
+            reg.width = wide;
+            reg.height = high;
             reg.resourceToRegister = gpu.convertedTexture(i);
             reg.bufferFormat = format;
             reg.bufferUsage = NV_ENC_INPUT_IMAGE;
@@ -324,8 +327,8 @@ public:
         }
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
-        pic.inputWidth = 1920;
-        pic.inputHeight = 1080;
+        pic.inputWidth = wide;
+        pic.inputHeight = high;
         pic.inputBuffer = s.mapped;
         pic.bufferFmt = map.mappedBufferFmt;
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;

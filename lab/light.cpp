@@ -2,7 +2,8 @@
 // keeps the colours and the detail; this keeps what its ordinary range cannot.
 // A program of its own, so the recorder never waits for it.
 //
-// light WINDOW MODE,ZOOM,X,Y   raw NV12 frames of 960 x 540, 60 a second
+// light WINDOW MODE,ZOOM,X,Y [upright]   raw NV12 frames, 60 a second, of
+// 960 x 540, or 540 x 960 for an upright recording
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11_4.h>
@@ -21,7 +22,6 @@ namespace dx=winrt::Windows::Graphics::DirectX;
 using winrt::check_hresult;
 using winrt::com_ptr;
 
-constexpr UINT W=960, H=540;
 constexpr int RATE=60;
 static const char kShader[]=R"(
 Texture2D<float4> Frame : register(t0);
@@ -47,7 +47,9 @@ static LONGLONG now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.Q
 
 int wmain(int argc, wchar_t** argv) try {
     int mode{}, zoom{}, x{}, y{};
-    if (argc!=3 || swscanf_s(argv[2],L"%d,%d,%d,%d",&mode,&zoom,&x,&y)!=4) return 1;
+    if ((argc!=3 && argc!=4) || swscanf_s(argv[2],L"%d,%d,%d,%d",&mode,&zoom,&x,&y)!=4) return 1;
+    const Canvas canvas=argc==4 ? Canvas{1080,1920} : Canvas{};
+    const UINT W=canvas.w/2, H=canvas.h/2;
     const auto window=reinterpret_cast<HWND>(_wcstoui64(argv[1],nullptr,10));
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetPriorityClass(GetCurrentProcess(),BELOW_NORMAL_PRIORITY_CLASS);
@@ -79,7 +81,7 @@ int wmain(int argc, wchar_t** argv) try {
     check_hresult(D3DCompile(kShader,sizeof(kShader)-1,"light",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put()));
     com_ptr<ID3D11ComputeShader> shader;
     check_hresult(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,shader.put()));
-    const Framing f(size.Width,size.Height,mode,zoom,x,y);
+    const Framing f(size.Width,size.Height,mode,zoom,x,y,canvas);
     const float args[12]={float(f.source.left),float(f.source.top),float(f.source.right),float(f.source.bottom),
                           float(f.target.left),float(f.target.top),float(f.target.right),float(f.target.bottom),shown->white};
     com_ptr<ID3D11Buffer> constants;

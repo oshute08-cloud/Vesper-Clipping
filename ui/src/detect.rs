@@ -16,6 +16,43 @@ pub(super) struct Automation {
     pub detect: bool,
     /// Record the desktop while no game is in focus, or none is open.
     pub follow: bool,
+    /// Which screen that is, by Windows' number. Zero takes the one with the
+    /// game, or else the main one.
+    #[serde(default)]
+    pub screen: u32,
+}
+/// The number, width and height of every screen.
+pub(super) fn screens() -> Vec<(u32, i32, i32)> {
+    use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
+    unsafe extern "system" fn add(screen: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> i32 {
+        unsafe {
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(screen, (&raw mut info).cast()) != 0 {
+                let name = String::from_utf16_lossy(&info.szDevice);
+                let digits = name
+                    .trim_end_matches('\0')
+                    .trim_start_matches(r"\\.\DISPLAY");
+                let r = info.monitorInfo.rcMonitor;
+                if let Ok(number) = digits.parse() {
+                    let all = &mut *(all as *mut Vec<(u32, i32, i32)>);
+                    all.push((number, r.right - r.left, r.bottom - r.top));
+                }
+            }
+        }
+        1
+    }
+    let mut all = vec![];
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(add),
+            &raw mut all as LPARAM,
+        )
+    };
+    all.sort_unstable();
+    all
 }
 impl Automation {
     fn file() -> PathBuf {
@@ -25,6 +62,7 @@ impl Automation {
         library::read(&Self::file()).unwrap_or(Self {
             detect: true,
             follow: true,
+            screen: 0,
         })
     }
     pub fn store(self) -> bool {

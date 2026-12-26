@@ -459,12 +459,28 @@ impl App {
         ) {
             auto.detect = !auto.detect;
         }
-        if rows.switch(
-            "Record the desktop too",
-            "Switches to the desktop whenever no game is in front.",
-            auto.follow,
-        ) {
-            auto.follow = !auto.follow;
+        const DESKTOP: &str = "Record the desktop too";
+        let hint = "Switches to the desktop whenever no game is in front.";
+        let screens = detect::screens();
+        if screens.len() < 2 {
+            if rows.switch(DESKTOP, hint, auto.follow) {
+                auto.follow = !auto.follow;
+            }
+        } else {
+            // Automatic is the screen with the game, or else the main one.
+            let mut names = vec![(None, "Off".to_string()), (Some(0), "Automatic".into())];
+            names.extend((screens.iter()).map(|(n, w, h)| {
+                let kind = if h > w { "Portrait" } else { "Screen" };
+                (Some(*n), format!("{kind} {n}  ·  {w} × {h}"))
+            }));
+            let options: Vec<_> = names.iter().map(|(n, s)| (*n, s.as_str())).collect();
+            // One that was unplugged counts as automatic, but stays chosen.
+            let there = screens.iter().any(|s| s.0 == auto.screen);
+            let now = auto.follow.then_some(if there { auto.screen } else { 0 });
+            if let Some(v) = rows.choice(DESKTOP, hint, now, &options) {
+                auto.follow = v.is_some();
+                auto.screen = v.unwrap_or(auto.screen);
+            }
         }
         if auto != old {
             self.recorder.automate(auto);

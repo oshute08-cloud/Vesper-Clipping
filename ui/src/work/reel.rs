@@ -48,15 +48,16 @@ fn window(at: f64, length: f64, each: f64) -> (f64, f64) {
     ((at - each * 0.65).max(0.).min(length - each), each)
 }
 /// Filters for the parts, which already begin at their start.
-fn graph(parts: &[(i64, bool)]) -> (String, i64) {
+fn graph(parts: &[(i64, bool)], upright: bool) -> (String, i64) {
+    let (w, h) = edit::frame(upright);
     let mut out = vec![];
     let seconds = |frames: i64| frames as f64 / FPS as f64;
     for (i, (frames, sound)) in parts.iter().enumerate() {
         // Later steps expect every part to have exactly this many frames.
         out.push(format!(
             "[{i}:v]fps={FPS}:start_time=0,\
-             scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
-             pad=1920:1080:-1:-1,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,\
+             scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+             pad={w}:{h}:-1:-1,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,\
              trim=end_frame={frames},setpts=PTS-STARTPTS,settb=1/{FPS}[v{i}]"
         ));
         let source = if *sound {
@@ -104,6 +105,8 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         "A reel needs 2 to 12 clips",
     )?;
     let mut parts = vec![];
+    // Only a reel of nothing but upright clips is upright.
+    let mut upright = true;
     for (i, clip) in wish.clips.iter().enumerate() {
         let count = wish.clips.len();
         say(&format!("Finding highlights {} / {count}", i + 1));
@@ -112,11 +115,9 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         let key = stamp(path)?;
         let streams = mp4::read(path)?;
         let sound = streams.iter().any(|s| !s.video);
-        let length = streams
-            .iter()
-            .find(|s| s.video)
-            .ok_or(Fail::Bad("No picture"))?
-            .seconds;
+        let video = streams.iter().find(|s| s.video);
+        let video = video.ok_or(Fail::Bad("No picture"))?;
+        let length = video.seconds;
         let at = match clip.at {
             Some(at) => at,
             None if sound => loudest(path, length)?,
@@ -126,6 +127,7 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         let (start, span) = window(at, length, wish.each);
         let frames = (span * FPS as f64) as i64;
         if frames >= BLEND * 3 {
+            upright &= video.upright();
             parts.push(Part {
                 path: path.clone(),
                 key,
@@ -150,7 +152,7 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         return Err(Fail::Exists);
     }
     let lengths: Vec<_> = parts.iter().map(|p| (p.frames, p.sound)).collect();
-    let (graph, total) = graph(&lengths);
+    let (graph, total) = graph(&lengths, upright);
     if (free_space(folder)? as f64) < total as f64 / FPS as f64 * 4e6 + 256e6 {
         return Err(Fail::Space);
     }

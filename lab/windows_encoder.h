@@ -185,12 +185,14 @@ public:
         winrt::check_hresult(manager->ResetDevice(device,token));
         winrt::check_hresult(codec->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager.get())));
         options=codec.try_as<ICodecAPI>();
+        D3D11_TEXTURE2D_DESC picture{};
+        gpu.convertedTexture(0)->GetDesc(&picture);
         const auto describe=[&](const GUID& format) {
             winrt::com_ptr<IMFMediaType> type;
             winrt::check_hresult(MFCreateMediaType(type.put()));
             winrt::check_hresult(type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
             winrt::check_hresult(type->SetGUID(MF_MT_SUBTYPE,format));
-            winrt::check_hresult(MFSetAttributeSize(type.get(),MF_MT_FRAME_SIZE,1920,1080));
+            winrt::check_hresult(MFSetAttributeSize(type.get(),MF_MT_FRAME_SIZE,picture.Width,picture.Height));
             winrt::check_hresult(MFSetAttributeRatio(type.get(),MF_MT_FRAME_RATE,hz,1));
             winrt::check_hresult(MFSetAttributeRatio(type.get(),MF_MT_PIXEL_ASPECT_RATIO,1,1));
             type->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive);

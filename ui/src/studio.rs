@@ -32,6 +32,9 @@ mod origin;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clip {
     fps: u32,
+    /// 1080 by 1920.
+    #[serde(default)]
+    upright: bool,
     frames: i64,
     keys: Vec<i64>,
     names: Vec<String>,
@@ -544,10 +547,7 @@ fn inspect(path: &Path) -> Option<Clip> {
     let streams = work::mp4::read(path).ok()?;
     let (video, sounds) = streams.split_first()?;
     let fps = video.fps()?;
-    if video.codec != "avc1"
-        || (video.width, video.height) != (1920, 1080)
-        || video.reordered
-        || !work::RATES.contains(&fps)
+    if video.codec != "avc1" || !video.recorded() || video.reordered || !work::RATES.contains(&fps)
     {
         return None;
     }
@@ -572,6 +572,7 @@ fn inspect(path: &Path) -> Option<Clip> {
         .collect();
     (frames > 0 && keys.first() == Some(&0)).then_some(Clip {
         fps: fps as u32,
+        upright: video.upright(),
         frames,
         keys,
         names,
@@ -964,6 +965,10 @@ impl Studio {
             .unwrap_or_else(|| {
                 // A new edit starts with the bookmarks made while playing.
                 let mut edit = Edit::new(clip.frames, &clip.names);
+                if clip.upright {
+                    // A finished video keeps that, unless another is chosen.
+                    edit.look.shape = "tall".into();
+                }
                 let frame = |at: &f64| (at * f64::from(clip.fps)).round() as i64;
                 edit.markers = (self.bookmarks.iter().map(frame))
                     .filter(|f| (0..clip.frames).contains(f))
@@ -981,6 +986,10 @@ impl Studio {
             });
         // The clip may have become a longer one with a file of its own.
         let settle = |edit: &mut Edit| {
+            edit.look.upright = clip.upright;
+            for cutout in &mut edit.look.cutouts {
+                cutout.upright = clip.upright;
+            }
             edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
                 .map(|(place, file)| inputs::Place { file, ..place });
             edit.look.cam = (edit.look.cam.take().zip(self.filmed.clone()))
@@ -1655,6 +1664,10 @@ impl Studio {
             if name == "Studio-vertical" {
                 (e.look.megabytes, e.look.rate) = (0, 120);
                 (e.look.hdr, e.look.post) = (false, true);
+                if e.look.upright {
+                    // The one of these shapes with soft edges.
+                    e.look.shape = "wide".into();
+                }
             }
             e.look.layers.clear();
             if name != "Studio-format" {
@@ -1823,9 +1836,10 @@ impl Studio {
             .as_ref()
             .filter(|p| p.edit.share)
             .map(|p| p.edit.look.clone());
-        let (ratio, whole) = look
-            .as_ref()
-            .map_or((16. / 9., 0.), |l| (l.ratio(), f32::from(l.blurred)));
+        let upright = self.project.as_ref().is_some_and(|p| p.clip.upright);
+        let (ratio, whole) = look.as_ref().map_or((1. / edit::slope(upright), 0.), |l| {
+            (l.ratio(), f32::from(l.blurred))
+        });
         let grading = self.page == Page::Color && self.project.is_some();
         let free = widgets::arrange(ui.ctx(), None);
         let animate = free && ui.style().animation_time > 0. && !optics::Frame::get(ui.ctx()).light;
@@ -1885,7 +1899,10 @@ impl Studio {
                 Rect::from_center_size(slot.center(), vec2(width, width / ratio))
             };
             if look.is_some() || moving {
-                let usual = edit::Look::default();
+                let usual = edit::Look {
+                    upright,
+                    ..edit::Look::default()
+                };
                 let look = look.as_ref().unwrap_or(&usual);
                 let ratio = out.aspect_ratio();
                 let mut part = look.framed(ratio, plan.whole);
@@ -1918,7 +1935,7 @@ impl Studio {
                     let [_, _, w, h] = part;
                     // Both directions show the same scale of the recording.
                     let across = out.width() / w;
-                    let down = across * 9. / 16.;
+                    let down = across * edit::slope(upright);
                     self.panning = true;
                     let by = vec2(-by.x / across, -by.y / down);
                     if close {
@@ -2190,8 +2207,9 @@ impl Studio {
         let [x, y, w, h] = cutout.area;
         let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(out));
-        let wide = out.width().min(out.height() * 16. / 9.);
-        let whole = Rect::from_center_size(out.center(), vec2(wide, wide * 9. / 16.));
+        let slope = edit::slope(look.upright);
+        let wide = out.width().min(out.height() / slope);
+        let whole = Rect::from_center_size(out.center(), vec2(wide, wide * slope));
         painter.rect_filled(out, 12, Color32::from_black_alpha(235));
         let part = |[x, y, w, h]: [f32; 4]| {
             Rect::from_min_size(
@@ -3705,6 +3723,8 @@ impl Studio {
             parts: vec![],
             copy: false,
             look: Some(edit::Look {
+                shape: if clip.upright { "tall" } else { "wide" }.into(),
+                upright: clip.upright,
                 megabytes: (CHAT / 1_000_000) as u32,
                 ..edit::Look::default()
             }),
@@ -3784,8 +3804,9 @@ impl Studio {
             0
         } else {
             match look.shape.as_str() {
+                "wide" if look.blurred && look.upright => 3,
                 "wide" => 1,
-                "tall" if look.blurred => 3,
+                "tall" if look.blurred && !look.upright => 3,
                 "tall" => 2,
                 "square" => 4,
                 _ => 5,
@@ -3810,7 +3831,10 @@ impl Studio {
             self.change(|e| {
                 e.share = kind > 0;
                 if kind > 0 {
-                    e.look.shape = ["", "wide", "tall", "tall", "square"][kind].into();
+                    // All of the recording between soft edges, in the shape
+                    // that it does not have itself.
+                    let other = if e.look.upright { "wide" } else { "tall" };
+                    e.look.shape = ["", "wide", "tall", other, "square"][kind].into();
                     e.look.blurred = kind == 3;
                 }
             });
@@ -4381,7 +4405,10 @@ impl Studio {
         }
         self.change(|e| {
             e.share = true;
-            e.look.cutouts.push(edit::Cutout::default());
+            e.look.cutouts.push(edit::Cutout {
+                upright: e.look.upright,
+                ..edit::Cutout::default()
+            });
         });
         self.pick = Pick::Cutout(count);
         self.page = Page::Layers;
@@ -5261,6 +5288,7 @@ mod tests {
         let names = ["Game".to_owned(), "Mic".to_owned()];
         let clip = Clip {
             fps: 120,
+            upright: false,
             frames: 1200,
             keys: (0..10).map(|k| k * 120).collect(),
             names: names.to_vec(),

@@ -31,34 +31,37 @@ def clip(path, folder, base, tracks, video, rate=FPS, size='1920:1080', frames=F
            check=True)
 
 
-def convert(path, target, rate):
+def convert(path, target, rate, upright=False):
     # A worker stops when its input closes, so keep that open.
     with sp.Popen([VESPER, '--work', 'append'], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as job:
-        job.stdin.write(json.dumps(dict(first=str(path), next=[], target=str(target), rate=rate))+'\n')
+        job.stdin.write(json.dumps(dict(first=str(path), next=[], target=str(target), rate=rate, upright=upright))+'\n')
         job.stdin.flush()
         job.stdout.read()
         return job.wait()
 
 
 class Timeline(unittest.TestCase):
+    # Of recordings, and of a video from elsewhere.
+    size, other, upright = '1920:1080', '1280:720', False
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.folder = f = Path(cls.temp.name)
         one, two, three = f/"it's one.mp4", f/'two.mp4', f/'three.mov'
-        clip(one, f, 0, ['Mix', 'Game', 'Mic'], '-c:v h264_nvenc -profile:v high')
+        clip(one, f, 0, ['Mix', 'Game', 'Mic'], '-c:v h264_nvenc -profile:v high', size=cls.size)
         # Other headers, and only one track.
-        clip(two, f, 1000, ['Game'], '-c:v libx264 -preset ultrafast -profile:v main -refs 3')
+        clip(two, f, 1000, ['Game'], '-c:v libx264 -preset ultrafast -profile:v main -refs 3', size=cls.size)
         # From elsewhere: another size, rate, codec and sample rate.
-        clip(three, f, 2000, ['Game'], '-c:v libx265 -preset ultrafast -x265-params log-level=none', 60, '1280:720', 240, 44100)
+        clip(three, f, 2000, ['Game'], '-c:v libx265 -preset ultrafast -x265-params log-level=none', 60, cls.other, 240, 44100)
         ready = f/'ready.mp4'
-        assert convert(three, ready, FPS) == 0
+        assert convert(three, ready, FPS, cls.upright) == 0
         cls.files = [one, two, three]
         cls.digests = [hashlib.sha256(p.read_bytes()).digest() for p in cls.files]
         part = lambda p, names, ready=None: dict(path=str(p), clip=p.name, frames=FRAMES, names=names) | (
             dict(ready=str(ready)) if ready else {})
         cls.line = f/'a line.strip'
-        cls.line.write_text(json.dumps(dict(title='', fps=FPS, parts=[
+        cls.line.write_text(json.dumps(dict(title='', fps=FPS, upright=cls.upright, parts=[
             part(one, ['Game', 'Mic']), part(two, ['Game']), part(three, ['Game'], ready), part(one, ['Game', 'Mic'])])))
         # What every frame shows, and where the clicks are.
         cls.shown = [*range(480), *range(1000, 1480), *(2000+i//2 for i in range(480)), *range(480)]

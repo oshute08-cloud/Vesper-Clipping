@@ -25,7 +25,11 @@ pub struct Webcam {
     pictures: Mutex<VecDeque<Picture>>,
     runs: AtomicU32,
     white: Mutex<f32>,
+    /// The light it holds is from an upright recording.
+    upright: AtomicBool,
 }
+/// Whether the capture process makes upright pictures now.
+pub static UPRIGHT: AtomicBool = AtomicBool::new(false);
 /// Pictures of light a second.
 const LIGHTS: f64 = 60.;
 /// From a camera's sensor to here, about: half a picture of light, the way
@@ -45,6 +49,7 @@ impl Webcam {
             pictures: Mutex::default(),
             runs: AtomicU32::new(0),
             white: Mutex::default(),
+            upright: AtomicBool::default(),
         }
     }
     /// `framing` is that of the clips.
@@ -130,10 +135,12 @@ impl Webcam {
         done: &session::Gate,
         seen: &(impl Fn() -> Seen + Sync),
     ) -> Done {
+        let upright = UPRIGHT.load(Ordering::Relaxed);
         // A plain pipe. Rust's own would pass every picture through here.
         let (frames, output) = link()?;
         let mut helper = Command::new(tool("light.exe"))
             .args([game.0.to_string(), self.name.clone()])
+            .args(upright.then_some("upright"))
             .creation_flags(HIDDEN)
             .stdin(Stdio::null())
             .stdout(output)
@@ -152,19 +159,22 @@ impl Webcam {
                 {
                     // Clips have one white. Another one makes a new start.
                     let mut now = self.white.lock().unwrap();
-                    if *now != white {
+                    let turned = self.upright.swap(upright, Ordering::Relaxed) != upright;
+                    if *now != white || turned {
                         self.pictures.lock().unwrap().clear();
                     }
                     *now = white;
                 }
                 let mut args = Self::begin();
                 args.extend(media::words(&format!(
-                    "-f rawvideo -pix_fmt nv12 -s 960x540 -r {LIGHTS} {} -i pipe:0",
+                    "-f rawvideo -pix_fmt nv12 -s {} -r {LIGHTS} {} -i pipe:0",
+                    if upright { "540x960" } else { "960x540" },
                     media::COLOURS
                 )));
                 args.extend(Self::end("", LIGHTS, 20, 8));
                 // Windows change with the game and when it goes to the desktop.
-                let over = || done.is_open() || seen() != game;
+                let turned = || UPRIGHT.load(Ordering::Relaxed) != upright;
+                let over = || done.is_open() || seen() != game || turned();
                 self.collect(args, frames, Some(start), &over)
             }
             None => Err(Fail::Bad("No HDR here")),

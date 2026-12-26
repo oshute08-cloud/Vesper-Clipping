@@ -815,14 +815,20 @@ impl Player {
         // Until the next picture has come, the one to keep is still shown.
         let veil = (self.kept.filter(|_| self.veil > 0. && !self.keep))
             .map(|id| (id, Color32::WHITE.gamma_multiply(self.veil)));
-        // The kept part over the full width. Shorter than the frame when it
-        // holds more than the crop would.
-        let height = out.width() * (h * 9.) / (w * 16.);
-        if height < out.height() - 0.75 {
-            let part = (ratio * 9. / 16.).min(1.);
-            let back = Rect::from_center_size(pos2(x + w * 0.5, y + h * 0.5), vec2(part * h, h));
+        // The kept part as large as fits. Smaller than the frame when it holds
+        // more than the crop would.
+        let own = picture.size.x / picture.size.y;
+        let shape = w * own / h;
+        let fit = vec2(
+            out.width().min(out.height() * shape),
+            out.height().min(out.width() / shape),
+        );
+        if fit.x < out.width() - 0.75 || fit.y < out.height() - 0.75 {
+            // What fills the whole frame, of that part.
+            let part = vec2((ratio / shape).min(1.) * w, (shape / ratio).min(1.) * h);
+            let back = Rect::from_center_size(pos2(x + w * 0.5, y + h * 0.5), part);
             put(out, 12, picture.soft, back, Color32::from_gray(210));
-            let inner = Rect::from_center_size(out.center(), vec2(out.width(), height));
+            let inner = Rect::from_center_size(out.center(), fit);
             put(inner, 0, picture.sharp, rect(x, y, w, h), Color32::WHITE);
             if let Some((id, tint)) = veil {
                 put(inner, 0, id, rect(x, y, w, h), tint);
@@ -958,7 +964,8 @@ impl Player {
         let inputs = (self.inputs).get_or_insert_with(|| overlay::View::find(&self.path));
         if let Some(inputs) = inputs.as_mut().filter(|_| self.fps > 0.) {
             let global = (ui.ctx().layer_transform_to_global(ui.layer_id())).unwrap_or_default();
-            let room = area.width().min(area.height() * 16. / 9.);
+            let own = self.picture.map_or(16. / 9., |p| p.size.x / p.size.y);
+            let room = area.width().min(area.height() * own);
             inputs.show(ui, global.inverse() * video, room, seconds);
         }
         self.keys(ui, blocked);

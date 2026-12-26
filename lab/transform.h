@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include "framing.h"
 #include <map>
+#include <tuple>
 
 // P15/P16. This variant has exactly one writer for each luma sample and
 // UV pair. Each SRV contains only the visible, even-width crop.
@@ -12,9 +13,10 @@ class FusedScale {
     std::array<winrt::com_ptr<ID3D11UnorderedAccessView>,8> y, uv;
     winrt::com_ptr<ID3D11Buffer> mapping;
     unsigned groupWidth;
+    Canvas canvas;
 public:
     FusedScale(ID3D11Device* device, unsigned width, const Framing& frame,
-               unsigned inputWidth,unsigned inputHeight) : groupWidth(width) {
+               unsigned inputWidth,unsigned inputHeight,Canvas size) : groupWidth(width), canvas(size) {
         // An odd source has one padded column, so it always needs the mapping.
         const bool framed=!frame.identity || unsigned(frame.source.right-frame.source.left)!=inputWidth;
         if (framed) {
@@ -43,7 +45,7 @@ float luma(float3 rgb) {return dot(rgb,float3(0.2126,0.7152,0.0722));}
 [numthreads(GROUP_WIDTH,8,1)]
 void main(uint3 thread : SV_DispatchThreadID) {
     uint2 cell = thread.xy;
-    if (cell.x >= 960 || cell.y >= 540) return;
+    if (cell.x >= WIDTH/2 || cell.y >= HEIGHT/2) return;
     float3 average = 0;
     [unroll] for (uint i=0; i<4; i++) {
         uint2 pixel = cell*2 + uint2(i%2,i/2);
@@ -53,7 +55,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         if (all(local>=0) && all(local<1))
             rgb = src.SampleLevel(linearClamp,crop.xy+local*crop.zw,0).rgb;
 #else
-        float2 coords = (float2(pixel)+0.5)/float2(1920,1080);
+        float2 coords = (float2(pixel)+0.5)/float2(WIDTH,HEIGHT);
         float3 rgb = src.SampleLevel(linearClamp,coords,0).rgb;
 #endif
         yPlane[pixel] = (16.0+219.0*luma(rgb))/255.0;
@@ -64,10 +66,11 @@ void main(uint3 thread : SV_DispatchThreadID) {
 }
 )";
         const D3D_SHADER_MACRO defines[] = {{"GROUP_WIDTH",width==8?"8":"16"},
+            {"WIDTH",canvas.upright()?"1080":"1920"},{"HEIGHT",canvas.upright()?"1920":"1080"},
             {framed?"FRAMED":nullptr,"1"},{nullptr,nullptr}};
         // Switching sources rebuilds this object. Compile each variant once.
-        static std::map<std::pair<unsigned,bool>,winrt::com_ptr<ID3DBlob>> compiled;
-        auto& code = compiled[{width,framed}];
+        static std::map<std::tuple<unsigned,bool,bool>,winrt::com_ptr<ID3DBlob>> compiled;
+        auto& code = compiled[{width,framed,canvas.upright()}];
         winrt::com_ptr<ID3DBlob> errors;
         auto hr = code ? S_OK : D3DCompile(program,sizeof(program)-1,"vesper",defines,nullptr,"main","cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
@@ -106,7 +109,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         context->CSSetShaderResources(0,1,&inputView);
         context->CSSetSamplers(0,1,&sampling);
         context->CSSetUnorderedAccessViews(0,2,planes,nullptr);
-        context->Dispatch(960/groupWidth,68,1);
+        context->Dispatch((canvas.w/2+groupWidth-1)/groupWidth,(canvas.h/2+7)/8,1);
         inputView = nullptr;
         planes[0] = planes[1] = nullptr;
         context->CSSetShaderResources(0,1,&inputView);

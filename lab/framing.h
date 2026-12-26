@@ -3,33 +3,43 @@
 #include <cmath>
 #include <stdexcept>
 
+// The picture of a recording. Its long side is always 1920. A source that is
+// clearly upright gets an upright one, so nothing of it is scaled down to fit
+// a wide picture.
+struct Canvas {
+    int w=1920, h=1080;
+    static Canvas of(int w,int h) { return w>0 && w*5<h*4 ? Canvas{1080,1920} : Canvas{}; }
+    bool upright() const { return h>w; }
+    bool operator==(const Canvas& o) const { return w==o.w && h==o.h; }
+};
+
 // Shared by DWM preview, compute conversion and the odd-size video processor.
-// Rectangles are half-open. Destination coordinates are always on the 1080p canvas.
+// Rectangles are half-open. Destination coordinates are on the canvas.
 struct Framing {
     RECT source{}, target{};
     bool identity{};
-    Framing(int w,int h,int mode=0,int zoom=100,int x=50,int y=50) {
+    Framing(int w,int h,int mode=0,int zoom=100,int x=50,int y=50,Canvas canvas={}) {
         if (w<1 || h<1 || mode<0 || mode>2 || zoom<100 || zoom>300 ||
             x<0 || x>100 || y<0 || y>100) throw std::invalid_argument("Invalid framing");
         // Stretching evens out small differences, such as 16:10. An upright
-        // window or screen would become three times as wide, so it fits.
-        if (mode==0 && h>w) mode=1;
-        double sx=1920.0/w, sy=1080.0/h;
+        // window in a wide picture would become three times as wide, so it fits.
+        if (mode==0 && (h>w)!=canvas.upright()) mode=1;
+        double sx=double(canvas.w)/w, sy=double(canvas.h)/h;
         if (mode==1) sx=sy=std::min(sx,sy);
         if (mode==2) sx=sy=std::max(sx,sy);
-        auto axis=[zoom](int size,int canvas,double scale,int anchor,
+        auto axis=[zoom](int size,int whole,double scale,int anchor,
                          LONG& a,LONG& b,LONG& c,LONG& d) {
             scale*=zoom/100.0;
-            auto visible=std::clamp(std::lround(canvas/scale),1L,LONG(size));
-            LONG extent=std::clamp(std::lround(size*scale/2)*2,2L,LONG(canvas));
+            auto visible=std::clamp(std::lround(whole/scale),1L,LONG(size));
+            LONG extent=std::clamp(std::lround(size*scale/2)*2,2L,LONG(whole));
             a=std::lround((size-visible)*(anchor/100.0));
             b=a+visible;
-            c=std::lround((canvas-extent)*(anchor/200.0))*2;
+            c=std::lround((whole-extent)*(anchor/200.0))*2;
             d=c+extent;
         };
-        axis(w,1920,sx,x,source.left,source.right,target.left,target.right);
-        axis(h,1080,sy,y,source.top,source.bottom,target.top,target.bottom);
+        axis(w,canvas.w,sx,x,source.left,source.right,target.left,target.right);
+        axis(h,canvas.h,sy,y,source.top,source.bottom,target.top,target.bottom);
         identity=source.right-source.left==w && source.bottom-source.top==h &&
-                 target.right-target.left==1920 && target.bottom-target.top==1080;
+                 target.right-target.left==canvas.w && target.bottom-target.top==canvas.h;
     }
 };

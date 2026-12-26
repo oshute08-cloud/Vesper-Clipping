@@ -147,7 +147,27 @@ private:
         GetWindowThreadProcessId(front,&owner);
         return owner!=pid;
     }
+    // One screen for the desktop, if the user chose one that is there.
+    std::wstring chosen;
+    HMONITOR fixed{};
+    HMONITOR find() const {
+        struct Search { const std::wstring& name; HMONITOR found; } search{chosen,nullptr};
+        EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR m,HDC,LPRECT,LPARAM data) -> BOOL {
+            auto& s=*reinterpret_cast<Search*>(data);
+            MONITORINFOEXW info{};
+            info.cbSize=sizeof(info);
+            if (!GetMonitorInfoW(m,&info) || s.name!=info.szDevice) return TRUE;
+            s.found=m;
+            return FALSE;
+        },reinterpret_cast<LPARAM>(&search));
+        return search.found;
+    }
     void locate() {
+        if (!chosen.empty()) {
+            MONITORINFO info{sizeof(info)};
+            if (!fixed || !GetMonitorInfoW(fixed,&info)) fixed=find();
+            if (fixed) { monitor=fixed; return; }
+        }
         if (!owned()) return;
         if (const auto found=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)) monitor=found;
     }
@@ -311,6 +331,9 @@ public:
         try {
             cap::GraphicsCaptureAccess::RequestAccessAsync(cap::GraphicsCaptureAccessKind::Borderless).get();
         } catch (const winrt::hresult_error&) {}
+        wchar_t number[8]{};
+        if (GetEnvironmentVariableW(L"VESPER_SCREEN",number,8) && _wtoi(number)>0)
+            chosen=L"\\\\.\\DISPLAY"+std::to_wstring(_wtoi(number));
         locate();
         target=proposed=wantsDesktop(now());
         try { active=open(target); }

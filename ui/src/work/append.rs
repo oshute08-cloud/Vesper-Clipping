@@ -18,6 +18,9 @@ pub struct Wish {
     /// Pictures a second, for one video that goes on a timeline.
     #[serde(default)]
     rate: Option<i64>,
+    /// And whether that timeline is upright.
+    #[serde(default)]
+    upright: bool,
 }
 const MOST: usize = 64;
 pub struct Source {
@@ -29,6 +32,8 @@ pub struct Source {
     pub tracks: HashMap<String, usize>,
     /// Its colours have to be brought back to those of a recording.
     tall: bool,
+    /// Clearly higher than wide.
+    pub upright: bool,
     /// Set for a Vesper recording.
     layout: Option<media::Layout>,
 }
@@ -65,6 +70,7 @@ pub fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
         frames,
         tracks,
         tall: video.tall,
+        upright: video.upright(),
         layout,
     })
 }
@@ -76,18 +82,24 @@ pub struct About {
     /// Its pictures can be shown as they are.
     pub fits: bool,
 }
-pub fn about(path: &Path, rate: i64) -> Done<About> {
+pub fn about(path: &Path, rate: i64, upright: bool) -> Done<About> {
     let source = open(path, Some(rate))?;
     require(source.frames > 0, "The video is empty")?;
     let streams = mp4::read(path)?;
     let fits = source.layout.as_ref().is_some_and(|l| l.fps == rate)
-        && streams.first().is_some_and(|v| strip::suits(v, rate));
+        && streams
+            .first()
+            .is_some_and(|v| strip::suits(v, rate, upright));
     let has = |r: &&str| source.tracks.contains_key(*r);
     Ok(About {
         frames: source.frames,
         names: (sound::ROUTES.into_iter().filter(has).map(Into::into)).collect(),
         fits,
     })
+}
+/// Whether a timeline that starts with this video is upright.
+pub fn upright(path: &Path) -> Done<bool> {
+    Ok(open(path, None)?.upright)
 }
 /// The rate of a timeline that starts with this video.
 pub fn rate(path: &Path) -> Done<i64> {
@@ -102,13 +114,13 @@ pub fn rate(path: &Path) -> Done<i64> {
     Ok(if rate > 75. { 120 } else { 60 })
 }
 /// The first picture of a video from elsewhere, to show until it is converted.
-pub fn poster(path: &Path, rate: i64, target: &Path) -> Done {
+pub fn poster(path: &Path, (rate, upright): (i64, bool), target: &Path) -> Done {
     let mut source = open(path, Some(rate))?;
     source.frames = 1;
     let folder = target.parent().ok_or(Fail::Bad("No folder"))?;
     let part = target.with_extension(format!("{}.tmp", unique()));
     encode_told(
-        converting(&source, rate, &part),
+        converting(&source, (rate, upright), &part),
         (1, rate),
         20,
         Pictures::Files,
@@ -119,7 +131,7 @@ pub fn poster(path: &Path, rate: i64, target: &Path) -> Done {
     Ok(())
 }
 /// A small video of how bright an HDR one is, like those from lab/light.cpp.
-fn keep_light(source: &Source, target: &Path, folder: &Path) -> Done {
+fn keep_light(source: &Source, upright: bool, target: &Path, folder: &Path) -> Done {
     use crate::webcam::{Kind, Part, Track, file};
     let Some(notes) = std::env::var_os("VESPER_NOTES") else {
         return Ok(());
@@ -134,9 +146,11 @@ fn keep_light(source: &Source, target: &Path, folder: &Path) -> Done {
     // In times white, as a logarithm. The space around another shape is dark.
     let level = "st(0,max(max(r(X,Y),g(X,Y)),b(X,Y)));\
                  clip((log(max(ld(0),0.001))/log(2)+.25)/5,0,.95)";
+    let (w, h) = edit::frame(upright);
+    let (w, h) = (w / 2, h / 2);
     args.extend(words(&format!(
         "-map 0:v:0 -an -vf fps=30:start_time=0,\
-         scale=960:540:force_original_aspect_ratio=decrease:flags=bilinear,pad=960:540:-1:-1,setsar=1,\
+         scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,pad={w}:{h}:-1:-1,setsar=1,\
          zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,format=gbrpf32le,\
          geq=r='{level}':g='{level}':b='{level}',\
          format=rgb24,format=yuv420p \
@@ -162,7 +176,7 @@ fn keep_light(source: &Source, target: &Path, folder: &Path) -> Done {
         &about,
         &Track {
             clip: source.path.clone(),
-            wide: 16. / 9.,
+            wide: w as f32 / h as f32,
             parts: vec![part],
             white: 203.,
         },
@@ -211,15 +225,22 @@ pub fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<St
 }
 
 /// Make the pictures of one video fit behind Vesper recordings.
-fn convert(source: &Source, fps: i64, output: &Path, folder: &Path, told: &dyn Fn(i64)) -> Done {
+fn convert(
+    source: &Source,
+    (fps, upright): (i64, bool),
+    output: &Path,
+    folder: &Path,
+    told: &dyn Fn(i64),
+) -> Done {
     let frames = source.frames;
-    let args = converting(source, fps, output);
+    let args = converting(source, (fps, upright), output);
     let limit = 120 + frames / 10;
     encode_told(args, (frames, fps), limit, Pictures::Files, folder, told)?;
     check_frames(output, fps, frames, &[0])
 }
-fn converting(source: &Source, fps: i64, output: &Path) -> Args {
+fn converting(source: &Source, (fps, upright): (i64, bool), output: &Path) -> Args {
     let frames = source.frames;
+    let (w, h) = edit::frame(upright);
     let mut args = words("-v error -xerror -nostdin -n");
     args.extend(words(coder::reader()));
     args.extend(input(&source.path));
@@ -232,8 +253,8 @@ fn converting(source: &Source, fps: i64, output: &Path) -> Args {
     };
     let graph = format!(
         "[0:v:0]fps={fps}:start_time=0,\
-         scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
-         pad=1920:1080:-1:-1,setsar=1,{light}format=yuv420p,tpad=stop_mode=clone:stop=-1,\
+         scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+         pad={w}:{h}:-1:-1,setsar=1,{light}format=yuv420p,tpad=stop_mode=clone:stop=-1,\
          trim=end_frame={frames},setpts=N/({fps}*TB)[v]"
     );
     args.extend(["-filter_complex".into(), graph.into()]);
@@ -268,7 +289,15 @@ pub fn main(wish: &Wish) -> Done {
     for path in &wish.next {
         sources.push(open(path, Some(fps))?);
     }
-    let ready = |s: &Source| s.layout.as_ref().is_some_and(|l| l.fps == fps);
+    // One for a timeline takes its shape, several take that of the first.
+    let upright = match wish.rate {
+        Some(_) => wish.upright,
+        None => sources[0].upright,
+    };
+    let ready = |s: &Source| {
+        let layout = s.layout.as_ref();
+        layout.is_some_and(|l| (l.fps, l.upright) == (fps, upright))
+    };
     let mut starts = vec![];
     let mut total = 0;
     for source in &sources {
@@ -314,7 +343,7 @@ pub fn main(wish: &Wish) -> Done {
                 };
                 say(&format!("{what} · {all}%"));
             };
-            convert(source, fps, &file, &work.0, &told)?;
+            convert(source, (fps, upright), &file, &work.0, &told)?;
             done += source.frames;
         }
         let path = file.to_string_lossy().replace('\\', "/");
@@ -371,7 +400,7 @@ pub fn main(wish: &Wish) -> Done {
         // Only stands in for the original, which has the inputs and a name.
         // How bright an HDR video was is kept, so nobody has to guess later.
         if sources[0].tall {
-            let _ = keep_light(&sources[0], &wish.target, folder);
+            let _ = keep_light(&sources[0], upright, &wish.target, folder);
         }
         return Ok(());
     }
@@ -394,6 +423,7 @@ mod tests {
             frames,
             tracks: tracks.iter().map(|t| t.to_string()).zip(0..).collect(),
             tall: false,
+            upright: false,
             layout: None,
         }
     }

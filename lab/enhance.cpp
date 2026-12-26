@@ -231,7 +231,6 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     if (white > 0 || FAILED(context->VideoProcessorGetStreamExtension(p, 0, &nvidia, sizeof able, &able)) || able != 1) plain = true;
     struct { UINT version, method, enable; } info{4, 3, 1};
     if (!plain && FAILED(context->VideoProcessorSetStreamExtension(p, 0, &nvidia, sizeof info, &info))) plain = true;
-    fprintf(stderr, "hdr=%s\n", white > 0 ? "real" : plain ? "plain" : "rtx");
     com_ptr<ID3D11Texture2D> input;
     // The video processor refuses a texture that only shaders can read.
     D3D11_TEXTURE2D_DESC t{w, tall, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
@@ -255,6 +254,53 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     context->VideoProcessorSetOutputTargetRect(p, TRUE, &all);
     context->VideoProcessorSetStreamColorSpace1(p, 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
     context->VideoProcessorSetOutputColorSpace1(p, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    const auto convert = [&](UINT number) {
+        D3D11_VIDEO_PROCESSOR_STREAM s{};
+        s.Enable = TRUE;
+        s.pInputSurface = from.get();
+        check_hresult(context->VideoProcessorBlt(p, to.get(), number, 1, &s));
+    };
+    // The driver does this for one program at a time. It accepts the wish of
+    // every other one too, and then leaves its pictures as they are. So look
+    // at what becomes of a grey one, and wait a little for a turn.
+    const auto works = [](UINT pixel) {
+        // 469 is this grey in HDR's own scale and no brighter than before,
+        // which is what the others get. 906 has not even that. Lifted it is
+        // near 660.
+        const int value = pixel & 1023;
+        return std::abs(value-469) > 25 && std::abs(value-906) > 25;
+    };
+    const D3D11_TEXTURE2D_DESC one{1, 1, 1, 1, DXGI_FORMAT_R10G10B10A2_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+    const auto lifted = [&] {
+        std::vector<BYTE> grey(size_t(w)*tall*3/2, 128);
+        std::fill_n(grey.begin(), size_t(w)*tall, BYTE(210));
+        gpu.context->UpdateSubresource(input.get(), 0, nullptr, grey.data(), w, 0);
+        convert(0);
+        com_ptr<ID3D11Texture2D> pixel;
+        check_hresult(gpu.device->CreateTexture2D(&one, nullptr, pixel.put()));
+        const D3D11_BOX middle{w/2, tall/2, 0, w/2+1, tall/2+1, 1};
+        gpu.context->CopySubresourceRegion(pixel.get(), 0, 0, 0, 0, shown.t.get(), 0, &middle);
+        D3D11_MAPPED_SUBRESOURCE m;
+        check_hresult(gpu.context->Map(pixel.get(), 0, D3D11_MAP_READ, 0, &m));
+        const UINT value = *static_cast<const UINT*>(m.pData);
+        gpu.context->Unmap(pixel.get(), 0);
+        return works(value);
+    };
+    if (!plain) {
+        const auto until = GetTickCount64()+12000;
+        while (!lifted()) {
+            if (GetTickCount64() > until || FAILED(context->VideoProcessorSetStreamExtension(p, 0, &nvidia, sizeof info, &info))) {
+                plain = true;
+                break;
+            }
+            Sleep(200);
+        }
+        if (plain) {
+            info.enable = 0;
+            context->VideoProcessorSetStreamExtension(p, 0, &nvidia, sizeof info, &info);
+        }
+    }
+    fprintf(stderr, "hdr=%s\n", white > 0 ? "real" : plain ? "plain" : "rtx");
     Tex y = gpu.texture(w, h, DXGI_FORMAT_R16_UNORM), c = gpu.texture(w/2, h/2, DXGI_FORMAT_R16G16_UNORM);
     gpu.args.out[0] = float(w); gpu.args.out[1] = float(h);
     gpu.args.count = white > 0 ? 2 : plain;
@@ -273,8 +319,12 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     if (own) lift = gpu.texture(bw, bh, DXGI_FORMAT_R16_FLOAT);
     Tex raised = gpu.texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     std::vector<BYTE> spots, before;
-    struct Slot { com_ptr<ID3D11Texture2D> y, c; };
+    struct Slot { com_ptr<ID3D11Texture2D> y, c, mark; };
     std::array<Slot, 3> slots;
+    // The driver can give its turn to another program later on. A small patch
+    // of that grey in the strip, away from the label, tells.
+    const bool marked = !plain && strip >= 32;
+    if (marked) for (auto& s : slots) check_hresult(gpu.device->CreateTexture2D(&one, nullptr, s.mark.put()));
     for (auto& s : slots) for (auto [made, src] : {std::pair{&s.y, &y}, std::pair{&s.c, &c}}) {
         src->t->GetDesc(&t);
         t.Usage = D3D11_USAGE_STAGING; t.BindFlags = 0; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -292,6 +342,13 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     const auto collect = [&] {
         Slot& s = slots[sent++%slots.size()];
         BYTE* at = out.data();
+        if (marked) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            check_hresult(gpu.context->Map(s.mark.get(), 0, D3D11_MAP_READ, 0, &m));
+            const UINT value = *static_cast<const UINT*>(m.pData);
+            gpu.context->Unmap(s.mark.get(), 0);
+            if (!works(value)) throw std::runtime_error("RTX Video went to another program");
+        }
         for (auto [tex, rows] : {std::pair{s.y.get(), h}, std::pair{s.c.get(), h/2}}) {
             D3D11_MAPPED_SUBRESOURCE m;
             check_hresult(gpu.context->Map(tex, 0, D3D11_MAP_READ, 0, &m));
@@ -302,11 +359,12 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     };
     const UINT rows = tall-strip;
     while (fill(0, rows, strip) && fill(size_t(w)*tall, rows/2, strip/2)) {
+        if (marked) for (UINT r = 0; r < 24; r++) {
+            memset(in.data()+size_t(r)*w, 210, 24);
+            if (r%2 == 0) memset(in.data()+size_t(tall+r/2)*w, 128, 24);
+        }
         gpu.context->UpdateSubresource(input.get(), 0, nullptr, in.data(), w, 0);
-        D3D11_VIDEO_PROCESSOR_STREAM s{};
-        s.Enable = TRUE;
-        s.pInputSurface = from.get();
-        check_hresult(context->VideoProcessorBlt(p, to.get(), UINT(made), 1, &s));
+        convert(UINT(made));
         if (own) {
             // A cut changes nearly everything at once.
             spots.clear();
@@ -340,6 +398,10 @@ static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
         Slot& slot = slots[made++%slots.size()];
         gpu.context->CopyResource(slot.y.get(), y.t.get());
         gpu.context->CopyResource(slot.c.get(), c.t.get());
+        if (marked) {
+            const D3D11_BOX middle{12, 12, 0, 13, 13, 1};
+            gpu.context->CopySubresourceRegion(slot.mark.get(), 0, 0, 0, 0, shown.t.get(), 0, &middle);
+        }
         gpu.context->Flush();
     }
     while (sent < made) collect();

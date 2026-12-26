@@ -54,8 +54,8 @@ public:
                unsigned slots = 1, unsigned mode = 0, unsigned timedSeconds = 0, bool buffered = false,
                unsigned hz = 120, std::array<int,4> layout = {0,100,50,50},
                const std::filesystem::path& logo = {}, const Conversion* shared = nullptr,
-               bool adaptive = false, std::optional<HdrScreen> hdr = {}) {
-        const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3]);
+               bool adaptive = false, std::optional<HdrScreen> hdr = {}, Canvas canvas = {}) {
+        const Framing frame(width,height,layout[0],layout[1],layout[2],layout[3],canvas);
         crop = frame.source;
         using winrt::check_hresult;
         auto vd = device.as<ID3D11VideoDevice>();
@@ -63,7 +63,7 @@ public:
         rgbOutput = mode == 1;
         if (mode == 8 || mode == 16) {
             if (!adaptive && ((width|height)&1)) throw std::runtime_error("Compute probe needs even dimensions");
-            scale = std::make_unique<FusedScale>(device.get(),mode,frame,width+(width&1),height);
+            scale = std::make_unique<FusedScale>(device.get(),mode,frame,width+(width&1),height,canvas);
         }
         if (timedSeconds) timings = std::make_unique<GpuTimes>(device.get(),timedSeconds);
         video = context.as<ID3D11VideoContext1>();
@@ -74,8 +74,8 @@ public:
         // uses the original visible crop, never the capture pool padding.
         desc.InputWidth = width + (width & 1);
         desc.InputHeight = height;
-        desc.OutputWidth = 1920;
-        desc.OutputHeight = 1080;
+        desc.OutputWidth = canvas.w;
+        desc.OutputHeight = canvas.h;
         desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         winrt::com_ptr<ID3D11VideoProcessorEnumerator> formats;
         check_hresult(vd->CreateVideoProcessorEnumerator(&desc, formats.put()));
@@ -111,8 +111,8 @@ public:
             if (scale) scale->input(device.get(),i,input[i].get());
             else check_hresult(vd->CreateVideoProcessorInputView(input[i].get(), formats.get(), &in, src[i].put()));
         }
-        texture.Width = 1920;
-        texture.Height = 1080;
+        texture.Width = canvas.w;
+        texture.Height = canvas.h;
         texture.Format = outFormat;
         if (scale) texture.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
@@ -125,7 +125,7 @@ public:
             else check_hresult(vd->CreateVideoProcessorOutputView(output[i].get(), formats.get(), &out, dst[i].put()));
         }
         box = {0, 0, 0, width, height, 1};
-        RECT target{0,0,1920,1080};
+        RECT target{0,0,canvas.w,canvas.h};
         auto* p = processor.get();
         video->VideoProcessorSetStreamFrameFormat(p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         video->VideoProcessorSetStreamAutoProcessingMode(p, 0, FALSE);

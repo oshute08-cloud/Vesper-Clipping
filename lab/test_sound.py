@@ -49,7 +49,7 @@ class AudioTests(unittest.TestCase):
             return (track.end-track.packets[0][0])/48000
         feed(0, 60)
         self.assertAlmostEqual(held(), 19, delta=.1)
-        with patch.object(sound, 'SAVE_DELAY', .3):
+        with patch.object(sound, 'SAVE_DELAY', 2):
             audio.hold()
             feed(60, 120)
             self.assertAlmostEqual(held(), 55, delta=.1)

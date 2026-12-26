@@ -291,11 +291,15 @@ struct Player {
 }
 
 extern "C" {
-int vesper_framing(int width,int height,int mode,int zoom,int x,int y,RECT* crop,RECT* canvas) {
+int vesper_framing(int width,int height,int mode,int zoom,int x,int y,RECT* crop,RECT* target,int* wide,int* high) {
     try {
-        const Framing frame(width,height,mode,zoom,x,y);
+        // As the recorder decides when it starts with this source.
+        const auto canvas=Canvas::of(width,height);
+        const Framing frame(width,height,mode,zoom,x,y,canvas);
         *crop=frame.source;
-        *canvas=frame.target;
+        *target=frame.target;
+        *wide=canvas.w;
+        *high=canvas.h;
         return 1;
     } catch (...) { return 0; }
 }

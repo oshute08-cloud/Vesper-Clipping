@@ -160,11 +160,12 @@ pub fn kick(shot: &Shot, view: [f64; 4], t: f64) -> [f64; 4] {
 }
 /// The kept area for a zoom in percent: left, top, width and height from zero
 /// to one. `whole` runs from zero, which fills the frame, to one, which keeps
-/// the full width.
-fn window(zoom: f32, x: f32, y: f32, ratio: f32, whole: f32) -> [f32; 4] {
+/// all of the recording. `slope` is how high that is for its width.
+fn window((zoom, x, y): (f32, f32, f32), ratio: f32, whole: f32, slope: f32) -> [f32; 4] {
     let zoom = zoom / 100.;
-    let part = (ratio * 9. / 16.).min(1.);
-    let (w, h) = ((part + (1. - part) * whole) / zoom, 1. / zoom);
+    let wide = ratio * slope;
+    let [w, h] =
+        [wide.min(1.), (1. / wide).min(1.)].map(|part| (part + (1. - part) * whole) / zoom);
     [(1. - w) * x / 100., (1. - h) * y / 100., w, h]
 }
 /// Which finished second each edit frame falls on.
@@ -338,6 +339,9 @@ pub struct Cutout {
     pub size: f32,
     /// As round as it gets, for maps.
     pub round: bool,
+    /// The recording is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub upright: bool,
 }
 impl Default for Cutout {
     fn default() -> Self {
@@ -347,6 +351,7 @@ impl Default for Cutout {
             y: 14.,
             size: 30.,
             round: false,
+            upright: false,
         }
     }
 }
@@ -358,7 +363,7 @@ impl inputs::Floating for Cutout {
         [self.x, self.y, self.size]
     }
     fn ratio(&self) -> f32 {
-        self.area[2] * 16. / (self.area[3] * 9.)
+        self.area[2] / (self.area[3] * slope(self.upright))
     }
 }
 impl Cutout {
@@ -385,6 +390,15 @@ impl Cutout {
 /// The folder for copies made to be posted, inside the clip folder. Library
 /// doesn't list what is in it.
 pub const TIKTOK: &str = "TikTok";
+/// The size of a recording.
+pub fn frame(upright: bool) -> (i64, i64) {
+    if upright { (1080, 1920) } else { (1920, 1080) }
+}
+/// How high a recording is for its width.
+pub fn slope(upright: bool) -> f32 {
+    let (w, h) = frame(upright);
+    h as f32 / w as f32
+}
 /// How a finished video for sharing differs from the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -445,6 +459,9 @@ pub struct Look {
     /// Only this part of the recording, at this size. For drawing cutouts.
     #[serde(skip)]
     pub cut: Option<([f32; 4], (i64, i64))>,
+    /// The recording is 1080 by 1920. Belongs to the clip, not to the choices.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub upright: bool,
     /// Everything over the picture is drawn in black. For light maps.
     #[serde(skip)]
     pub blank: bool,
@@ -480,6 +497,7 @@ impl Default for Look {
             ending: false,
             cutouts: vec![],
             cut: None,
+            upright: false,
             blank: false,
         }
     }
@@ -501,7 +519,8 @@ impl Look {
     /// The same for a frame that is still changing shape. `whole` runs from
     /// zero, which fills the frame, to one, which keeps the full width.
     pub fn framed(&self, ratio: f32, whole: f32) -> [f32; 4] {
-        window(self.zoom as f32, self.x, self.y, ratio, whole)
+        let place = (self.zoom as f32, self.x, self.y);
+        window(place, ratio, whole, slope(self.upright))
     }
     /// The same for one piece.
     pub fn shot(&self, shot: &Shot, ratio: f32, whole: f32) -> [f32; 4] {
@@ -512,7 +531,7 @@ impl Look {
             (self.x, self.y)
         };
         let zoom = self.zoom as f32 * shot.zoom as f32 / 100.;
-        window(zoom, x, y, ratio, whole)
+        window((zoom, x, y), ratio, whole, slope(self.upright))
     }
     /// Captions were a single line before there were layers.
     pub fn upgraded(mut self) -> Self {

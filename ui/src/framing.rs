@@ -11,6 +11,8 @@ unsafe extern "C" {
         y: i32,
         source: *mut RECT,
         target: *mut RECT,
+        wide: *mut i32,
+        high: *mut i32,
     ) -> i32;
 }
 
@@ -57,6 +59,7 @@ impl Frame {
             right: 0,
             bottom: 0,
         };
+        let (mut wide, mut high) = (0, 0);
         if unsafe {
             vesper_framing(
                 dimensions.x as i32,
@@ -67,12 +70,15 @@ impl Frame {
                 self.y.into(),
                 &mut crop,
                 &mut target,
+                &mut wide,
+                &mut high,
             )
         } == 0
         {
             return None;
         }
-        let size = vec2(1920., 1080.);
+        // An upright source is recorded in an upright picture.
+        let size = vec2(wide as f32, high as f32);
         let scale = (area.width() / size.x).min(area.height() / size.y);
         let origin = area.center() - size * scale * 0.5;
         let r = Rect::from_min_max(
@@ -254,21 +260,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_upright_source_is_never_stretched() {
+    fn an_upright_source_gets_an_upright_picture() {
         let canvas = rect(0., 0., 1920., 1080.);
         let stretch = Frame {
             mode: 0,
             ..Frame::default()
         };
-        for size in [vec2(1080., 1920.), vec2(1440., 2560.), vec2(800., 900.)] {
+        for size in [vec2(1080., 1920.), vec2(1440., 2560.), vec2(1200., 1920.)] {
             let (crop, shown) = stretch.map(size, canvas).unwrap();
             assert_eq!((crop.right, crop.bottom), (size.x as i32, size.y as i32));
-            assert!(
-                (shown.aspect_ratio() - size.x / size.y).abs() < 0.01,
-                "{shown:?}"
-            );
+            // All of it, as 9:16 in the middle of the preview.
+            assert!((shown.aspect_ratio() - 9. / 16.).abs() < 0.001, "{shown:?}");
             assert!((shown.height() - 1080.).abs() < 0.1 && shown.center() == canvas.center());
         }
+        // Nearly square is not upright. It keeps its shape in a wide picture.
+        let (_, shown) = stretch.map(vec2(900., 1000.), canvas).unwrap();
+        assert!((shown.aspect_ratio() - 0.9).abs() < 0.01, "{shown:?}");
         // A screen that is only a little different still fills the picture.
         for size in [vec2(1920., 1200.), vec2(1280., 1024.), vec2(3440., 1440.)] {
             assert_eq!(stretch.map(size, canvas).unwrap().1, canvas);

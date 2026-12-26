@@ -358,6 +358,8 @@ pub(super) struct Recorder {
     /// The game gives no pictures. The desktop is recorded instead.
     #[serde(skip)]
     silent: bool,
+    /// The running session records 1080 by 1920.
+    upright: bool,
 }
 
 /// Show a folder in Explorer.
@@ -658,6 +660,7 @@ impl Recorder {
             "VESPER_AUTO_SWITCH",
             if self.automation.follow { "1" } else { "0" },
         );
+        command.env("VESPER_SCREEN", self.automation.screen.to_string());
         let detect = self.automation.follow && self.automation.detect;
         command.env("VESPER_DETECT", if detect { "1" } else { "0" });
         command.env(
@@ -1008,6 +1011,8 @@ impl Recorder {
                 "view-game" => (self.desktop, self.silent) = (false, false),
                 "view-desktop" => self.desktop = true,
                 "game-silent" => self.silent = true,
+                "canvas upright" => self.upright = true,
+                "canvas wide" => self.upright = false,
                 "game none" => {
                     self.identity = None;
                     self.chosen = None;
@@ -1956,7 +1961,12 @@ impl Recorder {
                     19.,
                     WHITE,
                 );
-                text(ui, x, 552., "H.264   ·   1920 × 1080", 18., MUTED);
+                let size = if self.active && self.upright {
+                    "H.264   ·   1080 × 1920"
+                } else {
+                    "H.264   ·   1920 × 1080"
+                };
+                text(ui, x, 552., size, 18., MUTED);
                 text(
                     ui,
                     x,
@@ -2371,6 +2381,7 @@ mod tests {
             automation: detect::Automation {
                 detect: true,
                 follow: true,
+                screen: 0,
             },
             hotkey: hotkey::Hotkey::parse(Key::F9, Modifiers::CTRL | Modifiers::SHIFT).unwrap(),
             routes: Routes([false; TRACKS.len()]),

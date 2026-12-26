@@ -197,15 +197,18 @@ int wmain(int argc, wchar_t** argv) try {
     const auto shownIn=[&] { return hdrScreen(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST)); };
     const auto bright=continuous && !switching ? shownIn() : std::nullopt;
     std::shared_ptr<Conversion> conversion;
+    // Decided by what the session starts with. The encoder keeps it.
+    Canvas canvas=continuous ? Canvas::of(size.Width,size.Height) : Canvas{};
     std::unique_ptr<SourceSwitch> sources;
     bool previewReady=false, liveReady=false, airReady=false, shutterReady=false;
     if (switching) {
         sources = std::make_unique<SourceSwitch>(window,pid,f,interval,hz,gameFirst,
             inspectable.as<dx::Direct3D11::IDirect3DDevice>(),signal,
             [&](int w,int h,bool desktop,std::optional<HdrScreen> hdr) {
+                if (!conversion) canvas=Canvas::of(w,h);
                 // Show the whole screen. A game crop makes no sense there.
                 auto made=std::make_shared<Conversion>(d3d,w,h,true,slots,mode,0u,true,hz,
-                    desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true,hdr);
+                    desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true,hdr,canvas);
                 if (previewReady) made->subscribe(preview);
                 if (liveReady) made->subscribeLive(liveView);
                 if (airReady) made->subscribeAir(airView);
@@ -216,7 +219,7 @@ int wmain(int argc, wchar_t** argv) try {
         size = sources->size();
     } else if (argc >= 8) conversion = std::make_shared<Conversion>(d3d, size.Width, size.Height, paced,
                                                             slots, selected && ((size.Width|size.Height)&1) ? 0 : mode, timed ? seconds : 0, selected,hz,layout,logo,
-                                                            nullptr,false,bright);
+                                                            nullptr,false,bright,canvas);
     winrt::handle stopRequest, saveRequest, recordRequest, pauseRequest, splitRequest, fileTimer, replayRequest;
     if (continuous) {
         const auto prefix = L"Local\\Vesper-" + dir.filename().wstring();
@@ -244,7 +247,7 @@ int wmain(int argc, wchar_t** argv) try {
             SetEvent(replayRequest.get());
             ResetEvent(recordRequest.get());
         }
-        const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3]);
+        const Framing framing(size.Width,size.Height,layout[0],layout[1],layout[2],layout[3],canvas);
         previewReady=preview.init(prefix,d3d.get(),size.Width,size.Height,framing.source);
         if (previewReady) conversion->subscribe(preview);
         liveReady=liveView.init(prefix+L"-live",d3d.get(),size.Width,size.Height,{0,0,size.Width,size.Height});
@@ -337,7 +340,21 @@ int wmain(int argc, wchar_t** argv) try {
     unsigned timerWakes = 0, frameWakes = 0, timeouts = 0;
     bool announced = false;
     bool stopping = false;
-    Tick nextControlCheck = start, nextScreenCheck = start+f;
+    if (continuous) fprintf(stderr,"CANVAS %d %d\n",canvas.w,canvas.h);
+    Tick nextControlCheck = start, nextScreenCheck = start+f, nextTurnCheck = start+f, turnedAt = 0;
+    // A source of the other orientation is shown smaller. A new start gives it
+    // a picture of its own, but empties the replay. So a game gets it soon, for
+    // it has hardly been recorded, and the desktop once nothing else is left in
+    // the replay. A recording to disk always goes on as it is.
+    const auto turned=[&](Tick t) {
+        if (t<nextTurnCheck) return false;
+        nextTurnCheck=t+f/2;
+        const auto shown=sources->size();
+        const bool busy=WaitForSingleObject(recordRequest.get(),0)==WAIT_OBJECT_0 || sink->awaiting();
+        if (busy || Canvas::of(shown.Width,shown.Height)==canvas) { turnedAt=0; return false; }
+        if (!turnedAt) turnedAt=t;
+        return t-turnedAt>=f*(sources->desktop() ? length : 3);
+    };
     const auto control = GetStdHandle(STD_INPUT_HANDLE);
     const auto leave = [&] {
         sources->leave();
@@ -366,6 +383,7 @@ int wmain(int argc, wchar_t** argv) try {
     while (now() < end && (!picker || !picker->done())) {
         if (continuous) sink->reportRecording();
         if (sources && !stopping && !sources->poll(now())) leave();
+        if (sources && !stopping && turned(now())) throw std::runtime_error("Source turned");
         const DWORD result = keys
             ? MsgWaitForMultipleObjectsEx(eventCount,events,100,QS_HOTKEY,MWMO_INPUTAVAILABLE)
             : WaitForMultipleObjects(native ? 4 : usesTimer ? 3 : 2, events, FALSE, 100);

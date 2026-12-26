@@ -45,6 +45,7 @@ pub fn budget(megabytes: u32, seconds: f64) -> Option<(i64, i64, i64)> {
 
 /// What the graphics tool does with the recorded frames.
 pub struct Plan {
+    source: (i64, i64),
     pub size: (i64, i64),
     crop: [i64; 4],
     step: f64,
@@ -78,15 +79,23 @@ pub fn plan(
     total: i64,
 ) -> Option<Plan> {
     let (ratio, zoom) = (width as f64 / height as f64, f64::from(look.zoom) / 100.);
-    let whole = 16. / 9.;
-    let (crop, height) = if look.blurred && (ratio - whole).abs() > 0.01 {
-        // The whole width of the recording, between blurred edges.
-        ((1920., 1080.), even(width as f64 * 9. / 16.))
+    // The recording's own size.
+    let source = edit::frame(look.upright);
+    let (across, down) = (source.0 as f64, source.1 as f64);
+    let whole = across / down;
+    let (crop, (width, height)) = if look.blurred && (ratio - whole).abs() > 0.01 {
+        // All of the recording, between blurred edges.
+        let inner = if ratio < whole {
+            (width, even(width as f64 / whole))
+        } else {
+            (even(height as f64 * whole), height)
+        };
+        ((across, down), inner)
     } else if ratio > whole {
-        ((1920., 1920. / ratio), height)
+        ((across, across / ratio), (width, height))
     } else {
         // The largest area with the output's shape, then closer by the zoom.
-        ((1080. * ratio, 1080.), height)
+        ((down * ratio, down), (width, height))
     };
     let (w, h) = (even(crop.0 / zoom), even(crop.1 / zoom));
     let place = |full: i64, part: i64, at: f32| {
@@ -95,9 +104,9 @@ pub fn plan(
     // A cutout keeps its place, whatever the picture around it does.
     let fixed = look.cut.map(|([x, y, w, h], _)| {
         let side = |v: f32, full: f64| even(f64::from(v) * full).max(16);
-        let (w, h) = (side(w, 1920.), side(h, 1080.));
+        let (w, h) = (side(w, across), side(h, down));
         let left = |v: f32, full: i64, own: i64| even(f64::from(v) * full as f64).min(full - own);
-        [left(x, 1920, w), left(y, 1080, h), w, h]
+        [left(x, source.0, w), left(y, source.1, h), w, h]
     });
     let step = fps as f64 * f64::from(look.speed) / 100. / rate as f64;
     let mut pieces = vec![];
@@ -112,7 +121,7 @@ pub fn plan(
             pieces.push(Piece {
                 frames: part.span[1] - part.span[0],
                 step: step * f64::from(part.shot.speed) / 100.,
-                view: fixed.map_or([x * 1920., y * 1080., w * 1920., h * 1080.], |f| {
+                view: fixed.map_or([x * across, y * down, w * across, h * down], |f| {
                     f.map(|v| v as f64)
                 }),
                 joined: last == Some(part.span[0]),
@@ -126,7 +135,7 @@ pub fn plan(
         }
     }
     let same =
-        fixed.is_none() && (w, h, width, height) == (1920, 1080, 1920, 1080) && step.fract() == 0.;
+        fixed.is_none() && (w, h) == source && (width, height) == source && step.fract() == 0.;
     let grade = (!look.grade.plain()).then(|| {
         let cube = look.grade.file.as_deref().and_then(grade::Cube::load);
         look.grade.table(cube.as_ref())
@@ -141,8 +150,9 @@ pub fn plan(
         at
     });
     Some(Plan {
+        source,
         size: (width, height),
-        crop: fixed.unwrap_or([place(1920, w, look.x), place(1080, h, look.y), w, h]),
+        crop: fixed.unwrap_or([place(source.0, w, look.x), place(source.1, h, look.y), w, h]),
         step,
         shutter: step * f64::from(look.blur) / 100.,
         total,
@@ -175,8 +185,10 @@ impl Plan {
     pub fn arguments(&self, size: (i64, i64), work: &Path) -> Done<Args> {
         let [x, y, w, h] = self.crop;
         let mut args = words(&format!(
-            "in 1920,1080 out {},{} crop {x},{y},{w},{h} step {} shutter {} frames {} \
+            "in {},{} out {},{} crop {x},{y},{w},{h} step {} shutter {} frames {} \
              sharpen {} scaler {}",
+            self.source.0,
+            self.source.1,
             size.0,
             size.1,
             self.step,
@@ -262,8 +274,8 @@ impl Plan {
             made += count;
             let mixed = ((self.shutter / self.step * p.step).round() as i64).clamp(1, 64);
             let [w, h] = [p.view[2], p.view[3]].map(even);
-            let x = (p.view[0] as i64).clamp(0, 1920 - w);
-            let y = (p.view[1] as i64).clamp(0, 1080 - h);
+            let x = (p.view[0] as i64).clamp(0, self.source.0 - w);
+            let y = (p.view[1] as i64).clamp(0, self.source.1 - h);
             format!(
                 "tmix=frames={mixed},crop={w}:{h}:{x}:{y},scale={}:{}:flags=lanczos,\
                  setpts=PTS/{},fps={rate},tpad=start_mode=clone:start={still}:\
@@ -654,18 +666,24 @@ fn pressed(
     })?;
     Ok(([x, y].map(|v| v.round() as i64), output))
 }
-/// A soft copy of the picture around one that keeps its full width.
+/// A soft copy of the picture around one that keeps all of itself.
 pub fn backdrop((width, height): (i64, i64), inner: (i64, i64)) -> String {
     if inner == (width, height) {
         return "null".into();
     }
-    let edge = even(inner.1 as f64 * width as f64 / height as f64);
+    let ratio = width as f64 / height as f64;
+    // The part of the picture that fills the whole frame.
+    let edge = if inner.0 == width {
+        (even(inner.1 as f64 * ratio), inner.1)
+    } else {
+        (inner.0, even(inner.0 as f64 / ratio))
+    };
     let small = (even(width as f64 / 8.), even(height as f64 / 8.));
     format!(
-        "split[back][front];[back]crop={edge}:{},scale={}:{},gblur=sigma=6,\
+        "split[back][front];[back]crop={}:{},scale={}:{},gblur=sigma=6,\
          scale={width}:{height},eq=brightness=-.1[soft];\
          [soft][front]overlay=(W-w)/2:(H-h)/2",
-        inner.1, small.0, small.1
+        edge.0, edge.1, small.0, small.1
     )
 }
 /// Change the pace of sound without its pitch. One step goes to half speed.
@@ -810,6 +828,43 @@ mod tests {
             ..tall
         };
         assert_eq!(make(&soft, (1080, 1920)).unwrap().size, (1080, 608));
+    }
+    /// An upright recording mirrors everything a wide one does.
+    #[test]
+    fn upright_recordings_keep_every_pixel_they_can() {
+        let make = |look: &Look, size| {
+            let parts = [Part {
+                span: [0, 120],
+                fades: vec![],
+                shot: Default::default(),
+            }];
+            plan(look, size, (&[[0, 120]], &parts), 120, 60, 60)
+        };
+        let own = Look {
+            shape: "tall".into(),
+            upright: true,
+            ..Look::default()
+        };
+        // The same shape needs no work at all.
+        assert!(make(&own, (1080, 1920)).is_none());
+        // Cropped to a wide video: the full width, from its middle.
+        let wide = Look {
+            shape: "wide".into(),
+            ..own.clone()
+        };
+        let made = make(&wide, (1920, 1080)).unwrap();
+        assert_eq!((made.crop, made.size), ([0, 656, 1080, 608], (1920, 1080)));
+        // All of it between soft edges, which are at its sides now.
+        let soft = Look {
+            blurred: true,
+            ..wide
+        };
+        let made = make(&soft, (1920, 1080)).unwrap();
+        assert_eq!((made.crop, made.size), ([0, 0, 1080, 1920], (608, 1080)));
+        assert!(backdrop((1920, 1080), made.size).contains("crop=608:342"));
+        assert_eq!(soft.window(), [0., 0., 1., 1.]);
+        let args = made.arguments(made.size, Path::new("")).unwrap();
+        assert!(args[1] == "1080,1920", "{args:?}");
     }
     #[test]
     fn pieces_have_their_own_step_and_view() {
