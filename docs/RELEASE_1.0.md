@@ -103,8 +103,8 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | C1 | P1 | Accuracy of the colour tools was never measured | fixed (measured): the table for grading is off by 0.02 on average and 1.3 at most in CIEDE2000, 16 colours come through recording and export within 0.5, and the preview differs from the export by 0.02 (`lab/colour_check.py`) |
 | C2 | P1 | Motion blur was compared with other methods only once, on few clips | fixed: compared on five real clips against real blur (`lab/blur_check.py`). Vesper 36.6 dB, average of light 35.6, average of pictures 35.4, FFmpeg minterpolate 35 to 41 at 0.4 pictures a second. Found and removed on the way: speckles beside bright letters over a moving background |
 | U1 | P1 | Look at every screen at 100, 125 and 150%, in narrow and wide windows | fixed: all 49 screens rendered in five windows (1000×860, 1280×720, 1600×900, 1920×1080 at 125%, 2560×1300 at 150%). Fixed there: the page menu of Colour was covered, a slider had no room, and Home showed an empty field without a game |
-| F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | open |
-| F2 | P0 | Install, update, settings from older versions and uninstall | open |
+| F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | fixed: a refused clip was only reported with the next one, now at once. `lab/trouble_check.py`: a full disk keeps the replay, and a crash costs only the part that was being written, ten seconds at most. `lab/failure_check.py`: capture that fails is started again three times, then says so. A lost sound device comes back by itself, manual M12 |
+| F2 | P0 | Install, update, settings from older versions and uninstall | fixed: `lab/install_check.py` installs, updates 0.9.3 to 1.0.0, reads and backs up the settings of a real profile without changing any, and uninstalls. Settings and foreign files stay |
 | P1 | P1 | Profile capture to export and fix the largest costs | fixed: the open window drew in bursts of about 16 pictures at every timer, on every page, for as long as a replay ran. It now draws only when something changed (`lab/window_cost.py`). Sound levels are no longer written to disk when nobody looks. The recorder itself needs 0.2 ms for each captured picture |
 | R1 | P2 | The program is not signed, so Windows may warn | deferred: needs a certificate that only the owner can buy |
 | R2 | P2 | Vesper's own code has no licence | deferred: the owner's decision |
@@ -126,6 +126,9 @@ Nothing here is claimed to work until someone has done it.
 | M9 | A PC with AMD or Intel graphics, or a laptop | Install, finish the tour, read the card with the suggestions, press **Apply**, record a minute of a game | The parts are named right, the game stays smooth, the clip plays |
 | M10 | Your own PC | Open Vesper 1.0 for the first time | The window looks as before. The screens were off while this was made, so only its own pictures were looked at |
 | M11 | A game | Set `Ctrl+]` as the clip shortcut in Settings, Shortcuts, and save a clip in a game | The clip is saved. `]` alone is refused with the reason |
+| M12 | A headset or USB microphone | While replay runs, unplug it, wait five seconds, plug it in again, save a clip | The clip plays. The voice is missing only while it was unplugged |
+| M13 | A published 1.0.0 | In 0.9.3 choose Settings, This PC, Check for updates | It finds 1.0.0, updates itself, and everything is as before |
+| M14 | A receiver of your own, or a private broadcast | Go live for a minute with camera and sound | Picture and sound arrive together, the panic button hides both |
 
 ## Progress
 
@@ -135,3 +138,4 @@ Nothing here is claimed to work until someone has done it.
 - **26 December.** Switching between desktop and game: timed, tested in quick succession, with a fallback and the source on every page.
 - **26 December.** SDR to HDR reworked on real frames of two games and a scene with known light. 68 pictures a second in 1080p here, 51 before.
 - **26 December.** Hardware setup built. While the screens are off, Windows shows nothing of a new OpenGL window, in 0.9.3 as well, so the look of pages was checked in the pictures that Vesper makes of itself.
+- **26 December.** Failures and setup checked. Rehearsed an AMD card with a stand-in for its encoder: all exports work, and one without ten bits says that it cannot make HDR.
