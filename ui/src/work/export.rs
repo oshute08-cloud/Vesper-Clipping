@@ -869,6 +869,12 @@ pub fn main(order: &Order) -> Done {
     }
     let shelf = folder.join("GIFs");
     let target = match gif {
+        _ if order.save.is_some() => {
+            // The window puts it in the place of its clip.
+            let target = crate::studio::waiting(folder, &format!("{name}.mp4"));
+            let _ = fs::remove_file(&target);
+            target
+        }
         Some(_) => {
             fs::create_dir_all(&shelf)?;
             shelf.join(format!("{name}.gif"))
@@ -882,7 +888,8 @@ pub fn main(order: &Order) -> Done {
     };
     let post = look
         .as_ref()
-        .is_some_and(|l| l.post && l.rate >= 60 && !(l.hdr || l.av1 || l.gif));
+        .is_some_and(|l| l.post && l.rate >= 60 && !(l.hdr || l.av1 || l.gif))
+        && order.save.is_none();
     if target.exists() {
         tell();
         if post && for_tiktok(&target, folder)? {
@@ -946,7 +953,7 @@ pub fn main(order: &Order) -> Done {
         None => output,
     };
     finish(&output, &target)?;
-    if gif.is_none() {
+    if gif.is_none() && order.save.is_none() {
         credit(&target);
         if look.is_none() {
             // Still a clip to edit again, so its inputs go along.

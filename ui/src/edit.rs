@@ -707,6 +707,12 @@ impl Edit {
         self.look = self.look.upgraded();
         self
     }
+    /// Nothing about the sound or the pieces was changed.
+    pub fn untouched(&self) -> bool {
+        self.sounds.iter().all(|s| !s.muted && s.level == 100)
+            && self.fades.iter().flatten().all(|f| *f == [0, 0])
+            && self.shots.iter().all(|s| *s == Shot::default())
+    }
     /// Saved edits are only used with a clip they fit.
     pub fn fits(&self, frames: i64, names: &[String]) -> bool {
         // Pieces can be in any order, and show the same moment again.

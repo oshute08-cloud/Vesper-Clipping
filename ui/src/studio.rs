@@ -27,6 +27,8 @@ const CLOSEST: f64 = 60.;
 mod bright;
 mod line;
 mod origin;
+mod save;
+pub use save::{Save, waiting};
 
 /// What an edit needs to know about its recording.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -374,6 +376,13 @@ pub struct Studio {
     before: Option<Edit>,
     /// Open the folder with the copies for TikTok.
     show_posts: bool,
+    /// The file that was opened, which can be a finished video.
+    opened: Option<PathBuf>,
+    swap: Option<save::Swap>,
+    /// Export was pressed, or Save. The app asks when a game is open.
+    pub asked: Option<bool>,
+    /// The same, and the game to ask about.
+    pub sure: Option<(bool, String)>,
     note: String,
     page: Page,
     /// The section on screen, when it came and from which side.
@@ -737,6 +746,7 @@ impl Studio {
     /// Take this clip, or the one that a finished video was made from.
     fn choose_clip(&mut self, path: PathBuf, title: String) {
         self.origin = None;
+        self.opened = Some(path.clone());
         self.unable = "Studio opens unchanged Vesper recordings for now.";
         // An exported clip can have an edit of its own by now.
         let own = identity(&path).is_some_and(|(id, _)| self.home.join(file_name(&id)).is_file());
@@ -1489,6 +1499,10 @@ impl Studio {
                 Err(()) => "Could not save this frame".into(),
             };
         }
+        if self.swap.is_some() {
+            // Its files change places. Nothing may open them meanwhile.
+            return;
+        }
         self.wake(ctx);
         self.receive();
         self.added(ctx);
@@ -1777,7 +1791,7 @@ impl Studio {
                 let over = self.frozen.is_none() && movie.resting().is_some();
                 if over && since > Duration::from_millis(1500) {
                     trial.end = head;
-                    self.export(folder);
+                    self.export(folder, false, false);
                     next(3);
                 }
             }
@@ -3658,7 +3672,9 @@ impl Studio {
             }
         }
     }
-    fn export(&mut self, folder: &Path) {
+    /// Make the video, or save the changes to the clip. `later` waits until no
+    /// game is open.
+    pub fn export(&mut self, folder: &Path, save: bool, later: bool) {
         self.finish();
         if !self.whole() {
             return;
@@ -3675,18 +3691,31 @@ impl Studio {
         }
         let songs = fitted(&p.edit, &self.tunes, p.clip.fps);
         let clip = (&*p.path, &*p.title, p.bytes);
+        let save = (self.saves_to().filter(|_| save)).map(|target| Save {
+            target: target.into(),
+            edit: p.edit.clone(),
+        });
+        let folder = (save.as_ref())
+            .and_then(|s| s.target.parent())
+            .unwrap_or(folder)
+            .to_owned();
         let order = export::Order {
             game: self.game.clone(),
             tell: tell.clone(),
-            ..origin::order(clip, &p.clip, &p.edit, songs, folder)
+            later,
+            save,
+            ..origin::order(clip, &p.clip, &p.edit, songs, &folder)
         };
         // So the finished video can be opened and changed again.
-        if let Some(video) = work::name_of(&order) {
+        if order.save.is_none()
+            && let Some(video) = work::name_of(&order)
+        {
             let origin = origin::Origin {
                 video,
                 source: p.path.clone(),
                 clip: p.id.clone(),
                 edit: p.edit.clone(),
+                own: String::new(),
             };
             origin::remember(&self.home, &origin);
         }
@@ -3730,6 +3759,8 @@ impl Studio {
             }),
             game,
             tell: Some(tell.clone()),
+            later: false,
+            save: None,
             source,
         });
         self.sending = Sending::Making(tell);
@@ -5020,8 +5051,21 @@ impl Studio {
                 String::new()
             };
         }
-        if button(ui, rect(x, foot - 104., w, 44.), label, true) {
-            self.export(folder);
+        let own = self.saves_to().is_some();
+        // The clip itself can have the changes, or a new video.
+        let wide = if own { (w - 8.) * 0.56 } else { w };
+        if own {
+            let r = rect(x + wide + 8., foot - 104., w - wide - 8., 44.);
+            if button(ui, r, "Save to clip", false) {
+                if self.changed() {
+                    self.asked = Some(true);
+                } else {
+                    self.note = "Nothing has changed yet".into();
+                }
+            }
+        }
+        if button(ui, rect(x, foot - 104., wide, 44.), label, true) {
+            self.asked = Some(false);
         }
         let busy = self.queue.busy();
         // Puts a finished GIF on the clipboard.
@@ -5033,8 +5077,10 @@ impl Studio {
         } else {
             self.note.clone()
         };
+        let restore = self.has_original() && !busy;
         let status = if status.is_empty() {
             match self.page {
+                _ if restore => "The original clip is kept.".into(),
                 Page::Edit if self.plain => {
                     "Playback keeps the recorded sound levels. Export uses yours.".into()
                 }
@@ -5077,6 +5123,10 @@ impl Studio {
             recorder::short(&status, 34)
         };
         text(ui, x, foot - 30., status, 15., MUTED);
+        let r = rect(x + w - 146., foot - 48., 146., 36.);
+        if restore && button(ui, r, "Restore original", false) {
+            self.restore(ui.ctx());
+        }
         if busy
             && button(
                 ui,
@@ -5383,7 +5433,7 @@ mod tests {
         p.key.clone_from(&p.id);
         p.edit.share = true;
         let made = p.edit.clone();
-        s.export(&dir);
+        s.export(&dir, false, false);
         let order = origin::order(
             (&source, "", 1),
             &s.project.as_ref().unwrap().clip,

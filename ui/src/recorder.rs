@@ -57,6 +57,10 @@ pub(super) struct Found {
     pub path: String,
 }
 impl Found {
+    /// What the window calls itself.
+    pub fn title(&self) -> &str {
+        &self.window.title
+    }
     pub fn handle(&self) -> usize {
         self.window.handle
     }

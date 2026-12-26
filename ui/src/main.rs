@@ -1710,7 +1710,8 @@ impl App {
     fn studio(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf {
-            let blocked = self.confirm_stop || self.recorder.controls;
+            let asking = self.desk.sure.is_some();
+            let blocked = self.confirm_stop || self.recorder.controls || asking;
             self.desk.owner = lib.owner;
             self.desk.root.clone_from(&lib.root);
             let dropped: Vec<_> = ui.input(|i| {
@@ -1736,6 +1737,13 @@ impl App {
                 self.desk.game = lib.game_of(&strip::first(&movie.path));
             }
             let away = self.desk.show(ui, &lib.root, blocked);
+            if let Some(save) = self.desk.asked.take() {
+                // An export takes much of the graphics card.
+                match lib.details.game_open() {
+                    Some(game) => self.desk.sure = Some((save, game)),
+                    None => self.desk.export(&lib.root, save, false),
+                }
+            }
             // Files held over the window.
             if !blocked && ui.input(|i| !i.raw.hovered_files.is_empty()) {
                 let area = ui.max_rect().shrink2(vec2(24., 86.));
@@ -1932,6 +1940,63 @@ impl App {
         });
         if away {
             self.confirm_stop = false;
+        }
+    }
+    /// Asks before an export while a game is open.
+    #[cfg(windows)]
+    fn export_dialog(&mut self, ctx: &Context) {
+        let Some((save, game)) = self.desk.sure.clone() else {
+            return;
+        };
+        let game = match recorder::short(&game, 30) {
+            name if name.trim().is_empty() => "A game".into(),
+            name => name,
+        };
+        // None while nothing is chosen, then whether to wait for the game.
+        let mut chosen = None;
+        let away = bloom::dialog(ctx, "confirm-export", |ui| {
+            ui.set_width(430.);
+            ui.label(
+                RichText::new(format!("{game} is still open"))
+                    .size(23.)
+                    .color(WHITE),
+            );
+            ui.add_space(10.);
+            let what = if save { "Saving" } else { "Exporting" };
+            let words = format!(
+                "{what} works your graphics card hard, so the game may stutter until it is done. \
+                 Go ahead now, or let it start when you close the game?"
+            );
+            ui.label(RichText::new(words).size(16.).color(MUTED));
+            ui.add_space(22.);
+            ui.horizontal(|ui| {
+                let now = if save { "Save now" } else { "Export now" };
+                let now = Button::new(RichText::new(now).size(17.))
+                    .fill(Color32::from_gray(64))
+                    .corner_radius(14);
+                let now = ui.add_sized([140., 42.], now);
+                if ui.memory(|m| m.focused().is_none()) {
+                    now.request_focus();
+                }
+                let later =
+                    Button::new(RichText::new("After the game").size(17.)).corner_radius(14);
+                let later = ui.add_sized([160., 42.], later);
+                let no = Button::new(RichText::new("Cancel").size(17.)).corner_radius(14);
+                let no = ui.add_sized([104., 42.], no);
+                if now.clicked() {
+                    chosen = Some(Some(false));
+                } else if later.clicked() {
+                    chosen = Some(Some(true));
+                } else if no.clicked() {
+                    chosen = Some(None);
+                }
+            });
+        });
+        if away || chosen.is_some() {
+            self.desk.sure = None;
+        }
+        if let (Some(Some(later)), Some(lib)) = (chosen, &self.shelf) {
+            self.desk.export(&lib.root, save, later);
         }
     }
     fn editor(&mut self, ui: &mut Ui, mut d: Draft) {
@@ -2203,8 +2268,8 @@ impl eframe::App for App {
                     lib.sleep();
                     self.desk.close();
                     // Exports go on while the window is minimised.
+                    self.desk.exports(ctx, lib);
                     let busy = self.recorder.playing();
-                    self.desk.queue.tick(ctx, busy);
                     lib.study(ctx, busy);
                 }
                 if let Some(screen) = &mut self.cinema {
@@ -2418,8 +2483,8 @@ impl App {
                 if self.review.is_none() {
                     self.live_scene.air.tick(ctx, self.recorder.session());
                 }
+                self.desk.exports(ctx, lib);
                 let busy = self.recorder.playing();
-                self.desk.queue.tick(ctx, busy);
                 lib.study(ctx, busy);
             }
         }
@@ -2655,6 +2720,10 @@ impl App {
         glass::tidy(ctx);
         if self.confirm_stop {
             self.stop_dialog(ctx);
+        }
+        #[cfg(windows)]
+        if self.desk.sure.is_some() && !self.confirm_stop {
+            self.export_dialog(ctx);
         }
         #[cfg(windows)]
         if self.recorder.editor.open && !self.confirm_stop {

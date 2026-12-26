@@ -12,6 +12,10 @@ pub struct Origin {
     pub source: PathBuf,
     pub clip: String,
     pub edit: Edit,
+    /// Name, size and time of a clip that got its changes under its own name.
+    /// Another file with that name has nothing to do with this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub own: String,
 }
 pub enum Found {
     Here(Box<Origin>),
@@ -32,6 +36,12 @@ pub fn remember(home: &Path, origin: &Origin) {
         // Without it the video only opens as it is.
         let _ = library::store(&place(home, &origin.video), origin);
     }
+}
+/// The clip is its own recording again.
+pub fn forget(home: &Path, clip: &Path) {
+    let video = clip.file_name().unwrap_or_default().to_string_lossy();
+    let _ = std::fs::remove_file(place(home, &video));
+    let _ = std::fs::remove_file(home.join(file_name(&key(&video))));
 }
 /// What the exporter is asked for. `songs` have an end where their files do.
 pub fn order(
@@ -60,6 +70,8 @@ pub fn order(
         }),
         game: String::new(),
         tell: None,
+        later: false,
+        save: None,
     }
 }
 /// The clip with this name, size and time. A copy can have another time.
@@ -78,14 +90,16 @@ pub fn find(home: &Path, video: &Path) -> Found {
     else {
         return Found::Unknown;
     };
-    if home.as_os_str().is_empty()
-        || !["Edit-", "Share-", "Vertical-"]
-            .iter()
-            .any(|s| name.starts_with(s))
-    {
+    if home.as_os_str().is_empty() {
         return Found::Unknown;
     }
-    let kept = library::read::<Origin>(&place(home, name)).filter(|o| o.video == name);
+    let same = |own: &str| identity(video).is_some_and(|(id, _)| id == own);
+    let kept = library::read::<Origin>(&place(home, name))
+        .filter(|o| o.video == name && (o.own.is_empty() || same(&o.own)));
+    let made = ["Edit-", "Share-", "Vertical-"];
+    if kept.is_none() && !made.iter().any(|s| name.starts_with(s)) {
+        return Found::Unknown;
+    }
     let Some(mut origin) = kept else {
         return match guess(home, name, folder) {
             Some(origin) => {
@@ -135,6 +149,7 @@ fn guess(home: &Path, video: &str, folder: &Path) -> Option<Origin> {
                 source,
                 clip: id,
                 edit,
+                own: String::new(),
             });
         }
     }

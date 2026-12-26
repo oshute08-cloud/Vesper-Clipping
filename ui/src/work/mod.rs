@@ -45,6 +45,7 @@ mod webcam;
 pub use coder::{nvenc as nvidia, tall, upscaling};
 pub use export::name_of;
 pub use look::budget;
+pub use save::publish;
 pub use session::{Gate, Target};
 
 /// Detached helpers need no console host. Each one costs a few megabytes.

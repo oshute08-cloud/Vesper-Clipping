@@ -1116,6 +1116,24 @@ impl Library {
             self.error = "Could not save this game.".into();
         }
     }
+    /// Nothing here may hold a file that is about to be replaced.
+    pub fn release(&mut self, path: &Path) {
+        if self.player.as_ref().is_some_and(|m| m.path == path) {
+            self.player = None;
+        }
+        self.parked = None;
+    }
+    /// A clip got its changes. It keeps its star and what it was named.
+    pub fn replaced(&mut self, path: &Path, was: &str, now: &str, ctx: &Context) {
+        if self.favorites.contains(was) {
+            self.star(was);
+            self.star(now);
+        }
+        self.details.moved(was, now);
+        if self.clips.iter().any(|c| c.path == path) {
+            self.refresh(ctx);
+        }
+    }
     fn star(&mut self, id: &str) {
         let mut changed = self.favorites.clone();
         if !changed.remove(id) {

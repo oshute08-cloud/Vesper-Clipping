@@ -64,7 +64,8 @@ pub struct Details {
     listed: Option<Instant>,
     known: detect::Known,
     /// When games were last looked for, and whether one was open.
-    gaming: Option<(Instant, bool)>,
+    /// When windows were last looked at, and the game among them.
+    gaming: Option<(Instant, Option<String>)>,
     worker: worker::Worker,
 }
 
@@ -313,7 +314,7 @@ impl Details {
         if self.waiting.is_empty() && self.running.is_none() {
             return;
         }
-        let busy = capturing || self.game_open();
+        let busy = capturing || self.game_open().is_some();
         if busy {
             // Look again even when nothing else redraws the window.
             draw_after(ctx, GAMES);
@@ -375,19 +376,31 @@ impl Details {
             ctx.request_repaint();
         });
     }
-    /// Whether a game is open, minimised ones included.
-    fn game_open(&mut self) -> bool {
+    /// The game that is open, minimised ones included.
+    pub fn game_open(&mut self) -> Option<String> {
         if cfg!(test) {
-            return false;
+            return None;
         }
-        if let Some((at, open)) = self.gaming
+        if let Some((at, open)) = &self.gaming
             && at.elapsed() < GAMES
         {
-            return open;
+            return open.clone();
         }
-        let open = self.known.best(recorder::windows(true), None).is_some();
-        self.gaming = Some((Instant::now(), open));
+        let found = self.known.best(recorder::windows(true), None);
+        let open = found.map(|f| f.title().to_owned());
+        self.gaming = Some((Instant::now(), open.clone()));
         open
+    }
+    /// The same clip after its file was changed. What the user gave it stays.
+    pub fn moved(&mut self, was: &str, now: &str) {
+        if let Some(title) = self.titles.remove(was) {
+            self.titles.insert(now.into(), title);
+            self.store("titles.json", &self.titles);
+        }
+        if let Some(game) = self.games.remove(was) {
+            self.games.insert(now.into(), game);
+            self.store("clip-games.json", &self.games);
+        }
     }
     fn list<'a>(&mut self, clips: impl Iterator<Item = (&'a str, &'a Path)>) {
         self.listed = Some(Instant::now());

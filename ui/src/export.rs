@@ -25,15 +25,22 @@ pub struct Order {
     /// A file that gets the path of the finished video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tell: Option<PathBuf>,
+    /// Wait until no game is open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
+    /// The video takes the place of this clip, instead of becoming a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<studio::Save>,
 }
 #[derive(Default)]
 pub struct Queue {
     /// Empty in tests, which never write.
     file: PathBuf,
     waiting: Vec<Order>,
+    /// The first of them is the one that runs.
     job: Option<join::Job>,
-    /// Capture stopped the running job, which starts again afterwards.
-    held: bool,
+    /// A video that now has to take the place of its clip.
+    pub finished: Option<Order>,
     note: String,
 }
 fn outcome(code: i32) -> &'static str {
@@ -62,18 +69,33 @@ impl Queue {
         }
     }
     pub fn add(&mut self, order: Order) {
-        if self.waiting.contains(&order) {
+        let same = |o: &Order| {
+            Order {
+                later: order.later,
+                ..o.clone()
+            } == order
+        };
+        if let Some(i) = self.waiting.iter().position(same) {
+            // Asked for again, so perhaps now instead of later.
+            self.waiting[i].later &= order.later;
             self.note = "Already in the queue".into();
+            self.store();
             return;
         }
         self.waiting.push(order);
         self.note.clear();
         self.store();
     }
-    /// Cancel the current export, or the next one while capture holds them.
+    /// Whether one of them waits for a game to close.
+    pub fn waits(&self) -> bool {
+        self.waiting.iter().any(|o| o.later)
+    }
+    pub fn say(&mut self, note: &str) {
+        self.note = note.into();
+    }
+    /// Cancel the current export, or the next one that waits.
     pub fn cancel(&mut self) {
         if let Some(job) = &self.job {
-            self.held = false;
             job.cancel();
         } else if !self.waiting.is_empty() {
             self.waiting.remove(0);
@@ -81,38 +103,42 @@ impl Queue {
             self.store();
         }
     }
-    pub fn tick(&mut self, ctx: &Context, capturing: bool) {
-        if let Some(job) = &self.job {
-            if let Some(code) = job.code() {
-                self.job = None;
-                // Interrupted by capture. Keep it for later.
-                if !(code == 6 && std::mem::take(&mut self.held)) {
-                    let order = self.waiting.remove(0);
-                    let gif = order.look.as_ref().is_some_and(|l| l.gif);
-                    // Not made where the video has only 30 frames a second.
-                    let post = order.look.as_ref().is_some_and(|l| l.post)
-                        && work::name_of(&order).is_some_and(|name| {
-                            order.folder.join(edit::TIKTOK).join(name).is_file()
-                        });
-                    self.note = match code {
-                        0 if gif => "GIF ready to paste · Also in the GIFs folder",
-                        0 if post => "Saved · Copy to post is in the TikTok folder",
-                        7 if gif => "A GIF can be 20 seconds long at most",
-                        _ => outcome(code),
-                    }
-                    .into();
-                    self.store();
-                }
-                self.held = false;
-            } else if capturing && !self.held {
-                self.held = true;
-                job.cancel();
-            }
-        }
-        if self.job.is_none()
-            && !capturing
-            && let Some(order) = self.waiting.first()
+    /// `gaming` only matters to exports that wait for a game to close. One that
+    /// runs is never interrupted.
+    pub fn tick(&mut self, ctx: &Context, gaming: bool) {
+        if let Some(job) = &self.job
+            && let Some(code) = job.code()
         {
+            self.job = None;
+            let order = self.waiting.remove(0);
+            let gif = order.look.as_ref().is_some_and(|l| l.gif);
+            // Not made where the video has only 30 frames a second.
+            let post = order.look.as_ref().is_some_and(|l| l.post)
+                && work::name_of(&order)
+                    .is_some_and(|name| order.folder.join(edit::TIKTOK).join(name).is_file());
+            self.note = match code {
+                0 if order.save.is_some() => "Changes saved · The original is kept",
+                0 if gif => "GIF ready to paste · Also in the GIFs folder",
+                0 if post => "Saved · Copy to post is in the TikTok folder",
+                7 if gif => "A GIF can be 20 seconds long at most",
+                _ => outcome(code),
+            }
+            .into();
+            self.finished = Some(order).filter(|o| code == 0 && o.save.is_some());
+            self.store();
+        }
+        if self.waits() {
+            // Look again even when nothing else redraws the window.
+            draw_after(ctx, Duration::from_secs(5));
+        }
+        // One after the other, also while a clip gets its changes.
+        if self.job.is_none()
+            && self.finished.is_none()
+            && let Some(next) = self.waiting.iter().position(|o| !(o.later && gaming))
+        {
+            let order = self.waiting.remove(next);
+            self.waiting.insert(0, order);
+            let order = &self.waiting[0];
             let input = serde_json::to_vec(order).expect("serialize export");
             self.note.clear();
             self.job = Some(join::Job::launch_for(
@@ -135,9 +161,8 @@ impl Queue {
             n => format!("   ·   {} waiting", n - 1),
         };
         match &self.job {
-            Some(_) if self.held => format!("Paused while you play{more}"),
             Some(job) => job.status().0 + &more,
-            None if self.busy() => format!("Paused while you play{more}"),
+            None if self.busy() => format!("Exports when you close the game{more}"),
             None => self.note.clone(),
         }
     }
@@ -161,23 +186,34 @@ mod tests {
             look: None,
             game: String::new(),
             tell: None,
+            later: false,
+            save: None,
         }
     }
     #[test]
-    fn queue_survives_a_restart_and_waits_for_capture() {
+    fn queue_survives_a_restart_and_waits_for_a_game() {
         let dir = std::env::temp_dir().join(format!("vesper-queue-{}", std::process::id()));
         let file = dir.join("exports.json");
         let ctx = Context::default();
         let mut queue = Queue::load(file.clone());
-        queue.add(order(10));
-        queue.add(order(10));
-        queue.add(order(20));
+        let later = |end| Order {
+            later: true,
+            ..order(end)
+        };
+        queue.add(later(10));
+        queue.add(later(10));
+        queue.add(later(20));
         queue.tick(&ctx, true);
-        assert!(queue.job.is_none() && queue.status().starts_with("Paused"));
+        assert!(queue.job.is_none() && queue.waits());
+        assert!(queue.status().starts_with("Exports when you close"));
         let mut queue = Queue::load(file.clone());
         assert_eq!(queue.waiting.len(), 2);
         queue.cancel();
-        assert_eq!(Queue::load(file).waiting[0].spans, [[0, 20]]);
+        let mut queue = Queue::load(file);
+        assert_eq!(queue.waiting[0].spans, [[0, 20]]);
+        // Asked for once more, and now without waiting.
+        queue.add(order(20));
+        assert!(queue.waiting.len() == 1 && !queue.waits());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

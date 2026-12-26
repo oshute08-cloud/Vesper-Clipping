@@ -303,7 +303,12 @@ impl Dialog {
         emath::TSTransform::new(at.to_vec2() - self.goal.center().to_vec2() * scale, scale)
     }
 }
-const DIALOGS: [&str; 3] = ["confirm-stop", "clip-key", "window-controls"];
+const DIALOGS: [&str; 4] = [
+    "confirm-stop",
+    "clip-key",
+    "window-controls",
+    "confirm-export",
+];
 fn key(name: &str) -> Id {
     Id::new(("dialog", name))
 }
