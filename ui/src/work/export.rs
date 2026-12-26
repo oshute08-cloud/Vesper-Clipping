@@ -920,7 +920,7 @@ pub fn main(order: &Order) -> Done {
         None if tall.is_some() => {
             let look = look.as_ref().unwrap();
             let light = lit(&job, look, spans, &work.0)?;
-            brighten(&output, &work.0, tall.unwrap_or(0), light)?
+            brighten(&output, &work.0, tall.unwrap_or(0), light, look.lift)?
         }
         None => output,
     };
@@ -955,21 +955,15 @@ fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(Path
         let at = (f as f64 + 0.5) / fps as f64;
         track.parts.iter().any(|p| p.from <= at && at < p.to)
     };
-    // Two frames at the edges are no reason to guess all of it.
-    let edges = |f: &i64| *f > 1 && *f < frames - 2;
-    if !spans
-        .iter()
-        .flat_map(|[a, b]| *a..*b)
-        .filter(edges)
-        .all(known)
-    {
+    // Where it is not known, the picture says so and the light is guessed.
+    if !spans.iter().flat_map(|[a, b]| *a..*b).any(known) {
         return Ok(None);
     }
     say("Finding the light");
     // First like the recording: the same frames, so the same edit fits.
     let length = frames as f64 / fps as f64;
     let mut inputs = words(&format!(
-        "-f lavfi -i color=black:s=960x540:r={fps}:d={length:.4}"
+        "-f lavfi -i color=white:s=960x540:r={fps}:d={length:.4}"
     ));
     let mut graph = "[0:v]format=yuv420p[a0]".to_string();
     for (i, part) in track.parts.iter().enumerate() {
@@ -1043,6 +1037,7 @@ fn brighten(
     work: &Path,
     megabytes: u32,
     light: Option<(PathBuf, f32)>,
+    lift: edit::Lift,
 ) -> Done<PathBuf> {
     let streams = mp4::read(video)?;
     let (picture, sounds) = streams.split_first().ok_or(Fail::Bad("No streams"))?;
@@ -1063,8 +1058,12 @@ fn brighten(
             let graph = format!("[1:v:0]scale={w}:{h}:flags=bilinear[l];[0:v:0][l]vstack[v]");
             (graph, format!("hdr real in {w},{h} white {white}"))
         }
-        None => ("[0:v:0]null[v]".into(), format!("hdr rtx in {w},{h}")),
+        None => {
+            let way = if lift.own { "plain" } else { "rtx" };
+            ("[0:v:0]null[v]".into(), format!("hdr {way} in {w},{h}"))
+        }
     };
+    let tool = format!("{tool} strength {} peak {}", lift.strength, lift.peak);
     let (graph, tool) = (vec![graph], words(&tool));
     for _ in 0..3 {
         say("Making it HDR");

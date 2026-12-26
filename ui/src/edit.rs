@@ -293,6 +293,35 @@ impl Song {
             && (0.0..=10.).contains(&self.fade)
     }
 }
+/// How an ordinary picture becomes HDR.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lift {
+    /// In percent. At zero only the kind of file is HDR.
+    pub strength: u32,
+    /// The brightest light in nits.
+    pub peak: u32,
+    /// Vesper's own way also where NVIDIA's RTX Video could do it.
+    pub own: bool,
+}
+impl Default for Lift {
+    fn default() -> Self {
+        Self {
+            strength: 100,
+            peak: 1000,
+            own: false,
+        }
+    }
+}
+impl Lift {
+    pub const PEAKS: [u32; 3] = [400, 600, 1000];
+    fn usual(&self) -> bool {
+        *self == Self::default()
+    }
+    fn fits(&self) -> bool {
+        self.strength <= 100 && Self::PEAKS.contains(&self.peak)
+    }
+}
 /// The most cutouts in one video.
 pub const MOST_CUTOUTS: usize = 4;
 /// A part of the recording, such as a map or the score, that shows again
@@ -383,9 +412,11 @@ pub struct Look {
     /// A short silent GIF instead of a video.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gif: bool,
-    /// Ten bits, with the brightness of lights guessed by RTX Video.
+    /// Ten bits, with lights brighter than white.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hdr: bool,
+    #[serde(skip_serializing_if = "Lift::usual")]
+    pub lift: Lift,
     pub caption: String,
     pub place: u32,
     /// Edits had a single song before there were several.
@@ -431,6 +462,7 @@ impl Default for Look {
             av1: false,
             gif: false,
             hdr: false,
+            lift: Lift::default(),
             caption: String::new(),
             place: 88,
             song: None,
@@ -505,6 +537,7 @@ impl Look {
             && [720, 1080, 1440, 2160].contains(&self.height)
             && [30, 60, 120].contains(&self.rate)
             && self.megabytes <= 4000
+            && self.lift.fits()
             && (100..=300).contains(&self.zoom)
             && (0.0..=100.).contains(&self.x)
             && (0.0..=100.).contains(&self.y)

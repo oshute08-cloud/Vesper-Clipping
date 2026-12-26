@@ -189,36 +189,124 @@ float dither(uint2 p) { return (frac(52.9829189*frac(dot(float2(p), float2(.0671
 }
 
 // From an ordinary picture to HDR. The driver's RTX Video gives PQ in BT.2020.
-// `Count` is one without it, and then bright parts are lifted by a fixed curve.
+// `Count` is one without it, and then lights are lifted by Vesper's own way.
 // The result is HLG for a screen of 1000 nits, as phones record it.
 Texture2D<float4> Shown : register(t0);
-RWTexture2D<float> TallY : register(u0);
-RWTexture2D<float2> TallC : register(u1);
+RWTexture2D<float4> TallOut : register(u0);
 static const float3 Weight2020 = {.2627, .678, .0593};
+float most(float3 c) { return max(c.r, max(c.g, c.b)); }
+float3 shown(int2 p) { return Shown[clamp(p, 0, int2(OutSize)-1)+int2(0, int(First))].rgb; }
+
+// Vesper's own way looks at blocks first. `Level` is their side in pixels and
+// `LevelSize` their number. For each: how much of it is bright, its light, how
+// much hard edge of something bright it has.
+[numthreads(8,8,1)] void Survey(uint3 id : SV_DispatchThreadID) {
+    float bright = 0, all = 0, hard = 0;
+    const int2 from = int2(id.xy)*Level;
+    [loop] for (int y = 0; y < 4; y++) [loop] for (int x = 0; x < 4; x++) {
+        int2 p = from+int2(x, y)*Level/4;
+        float3 c = shown(p);
+        float m = most(c);
+        bright += smoothstep(.7, .95, m)/16;
+        all += luma(c)/16;
+        // Two pixels apart. A light glows into the dark, letters do not.
+        float a = most(shown(p+int2(2, 0))), b = most(shown(p+int2(0, 2)));
+        hard += (smoothstep(.35, .6, abs(a-m))*smoothstep(.7, .9, max(a, m))
+                +smoothstep(.35, .6, abs(b-m))*smoothstep(.7, .9, max(b, m)))/32;
+    }
+    OutColor[id.xy] = float4(bright, all, hard, 0);
+}
+Texture2D<float4> Now : register(t0);
+Texture2D<float4> Last : register(t1);
+Texture2D<float4> Held : register(t2);
+int2 inside(int2 p) { return clamp(p, 0, int2(LevelSize)-1); }
+// Spread over what is near, one direction after the other. The fourth number
+// is how much the light changes there.
+[numthreads(8,8,1)] void Spread(uint3 id : SV_DispatchThreadID) {
+    float4 sum = 0;
+    float weight = 0;
+    [loop] for (int i = -9; i <= 9; i++) {
+        int2 p = inside(int2(id.xy)+(int(Total) ? int2(0, 2*i) : int2(2*i, 0)));
+        float4 v = Now[p];
+        if (!int(Total)) v.w = smoothstep(.006, .03, abs(v.y-Last[p].y));
+        float w = exp(-i*i/32.);
+        sum += v*w;
+        weight += w;
+    }
+    OutColor[id.xy] = sum/weight;
+}
+// What stands still while everything around it moves belongs to the screen and
+// not to the world: a score, a map, names. `Noise` is one after a cut, and
+// `Step` tells how surely the whole view moves.
+Texture2D<float4> Near : register(t3);
+[numthreads(8,8,1)] void Judge(uint3 id : SV_DispatchThreadID) {
+    float4 now = Now[id.xy], near = Near[id.xy];
+    float held = Held[id.xy].x;
+    // Many hard edges on little area look like letters, before anything moves.
+    float letters = smoothstep(.25, .6, near.z/max(near.x, .02))*smoothstep(.004, .02, near.z);
+    float edge = smoothstep(.02, .1, now.z), changed = 0;
+    [unroll] for (int y = -1; y < 2; y++) [unroll] for (int x = -1; x < 2; x++) {
+        int2 p = inside(int2(id.xy)+int2(x, y));
+        changed = max(changed, abs(Now[p].x-Last[p].x)+abs(Now[p].z-Last[p].z));
+    }
+    float still = 1-smoothstep(.06, .2, changed), moves = max(smoothstep(.15, .5, near.w), Step);
+    held += edge*still*moves*(1-held)*.12;
+    held -= edge*(1-still)*held*.3;
+    // Nothing bright here any more.
+    held *= lerp(.8, 1, saturate(now.x*20+edge));
+    if (Noise > 0) held = 0;
+    OutColor[id.xy] = float4(held, letters, 0, 0);
+}
+// How much a light may be lifted here, from 0 to 1.
+[numthreads(8,8,1)] void Allow(uint3 id : SV_DispatchThreadID) {
+    float still = 0, letters = 0, weight = 0;
+    [unroll] for (int y = -2; y < 3; y++) [unroll] for (int x = -2; x < 3; x++) {
+        float2 v = Held[inside(int2(id.xy)+int2(x, y))].xy;
+        // One sure edge speaks for the letter that it is part of.
+        still = max(still, v.x*(1-.12*max(abs(x), abs(y))));
+        float w = exp(-(x*x+y*y)/3.);
+        letters += v.y*w;
+        weight += w;
+    }
+    // Snow, a sky or a menu is bright all over. It would only blind if it were
+    // lifted as much as a lamp or a spark.
+    float alone = lerp(1, .2, smoothstep(.12, .7, Near[id.xy].x));
+    OutLuma[id.xy] = alone*(1-.93*max(smoothstep(.25, .8, still), .8*letters/weight));
+}
+
+Texture2D<float> Lift : register(t1);
+// Eight bits become steps once they are pulled apart. Where everything around
+// is within two steps, the average of it is what was meant.
+float3 even(int2 p, float3 c) {
+    static const int2 Ring[12] = {int2(5,2), int2(-2,5), int2(-5,-2), int2(2,-5), int2(9,8), int2(-8,9), int2(-9,-8), int2(8,-9),
+                                 int2(19,-3), int2(3,19), int2(-19,3), int2(-3,-19)};
+    float3 sum = c, low = c, high = c;
+    [unroll] for (int i = 0; i < 12; i++) {
+        float3 n = shown(p+Ring[i]);
+        sum += n; low = min(low, n); high = max(high, n);
+    }
+    float3 room = high-low;
+    return lerp(sum/13, c, smoothstep(2.6/255, 4./255, most(room)));
+}
 float3 hlg(uint2 at) {
     // The strip above the picture only holds the driver's label.
     float3 c = Shown[at+uint2(0, uint(First))].rgb, nits;
     static const float3x3 Wide = {.6274, .3293, .0433, .0691, .9195, .0114, .0164, .0880, .8956};
-    if (Count == 2) {
+    // White where nobody knows how bright it was. Then it is guessed.
+    float known = Count == 2 ? Shown[at+uint2(0, uint(OutSize.y))].r : 1;
+    if (Count == 2 && known < .97) {
         // Below the picture lies how bright it was, from light.cpp. The capture
         // left everything darker than 85% of white as it was, and so does this.
         c = c <= .04045 ? c/12.92 : pow((c+.055)/1.055, 2.4);
-        float most = max(c.r, max(c.g, c.b));
-        float real = exp2(Shown[at+uint2(0, uint(OutSize.y))].r*5-.25);
-        c *= lerp(most, max(real, most), smoothstep(.8, .9, most))/max(most, 1e-4);
-        nits = mul(Wide, c)*Step;
-    } else if (Count == 1) {
-        c = light(c);
-        float most = max(c.r, max(c.g, c.b)), up = smoothstep(.5, 1, most);
-        // A lamp or a spark is brighter than what is around it. Snow, a sky or
-        // a menu is not, and would only blind if it were lifted as much.
-        float around = 0;
-        const int2 far = max(int2(OutSize.yy)/90, 2), end = int2(OutSize)-1;
-        [unroll] for (int y = -2; y < 3; y++) [unroll] for (int x = -2; x < 3; x++) {
-            float3 n = Shown[clamp(int2(at)+int2(x, y)*far, 0, end)+int2(0, int(First))].rgb;
-            around += smoothstep(.7, 1, max(n.r, max(n.g, n.b)))/25;
-        }
-        c *= 203*(1+lerp(3.4, .7, smoothstep(.1, .8, around))*up*up);
+        float top = most(c);
+        float real = exp2(known*5-.25);
+        c *= lerp(top, max(real, top), smoothstep(.8, .9, top))/max(top, 1e-4);
+        nits = mul(Wide, c)*Total;
+    } else if (Count) {
+        c = light(even(at, c));
+        // White is 203 nits. `Step` is how many times more a lamp gets.
+        float up = smoothstep(.5, 1, most(c));
+        c *= 203*(1+Step*Lift.SampleLevel(Smooth, (at+.5)/(LevelSize*Level), 0)*up*up);
         nits = mul(Wide, c);
     } else {
         float3 p = pow(c, 1/78.84375);
@@ -228,16 +316,23 @@ float3 hlg(uint2 at) {
     float3 e = f*pow(max(dot(f, Weight2020), 1e-6), -.2/1.2);
     return e <= 1./12 ? sqrt(3*e) : .17883277*log(max(12*e-.28466892, 1e-6))+.55991073;
 }
+[numthreads(8,8,1)] void Raise(uint3 id : SV_DispatchThreadID) {
+    TallOut[id.xy] = float4(hlg(id.xy), 1);
+}
+
+Texture2D<float4> Tall : register(t0);
+RWTexture2D<float> TallY : register(u0);
+RWTexture2D<float2> TallC : register(u1);
 [numthreads(8,8,1)] void TallPack(uint3 id : SV_DispatchThreadID) {
-    TallY[id.xy] = round(64+876*dot(hlg(id.xy), Weight2020))*64/65535;
+    TallY[id.xy] = round(64+876*dot(Tall[id.xy].rgb, Weight2020)+dither(id.xy))*64/65535;
 }
 [numthreads(8,8,1)] void TallColor(uint3 id : SV_DispatchThreadID) {
-    int2 p = id.xy*2, most = int2(OutSize)-1;
+    int2 p = id.xy*2, end = int2(OutSize)-1;
     float3 c = 0;
     [unroll] for (int y = 0; y < 2; y++) [unroll] for (int x = -1; x < 2; x++)
-        c += hlg(clamp(p+int2(x, y), 0, most))*(x ? .125 : .25);
+        c += Tall[clamp(p+int2(x, y), 0, end)].rgb*(x ? .125 : .25);
     float l = dot(c, Weight2020);
-    TallC[id.xy] = round(512+896*float2((c.b-l)/1.8814, (c.r-l)/1.4746))*64/65535;
+    TallC[id.xy] = round(512+896*float2((c.b-l)/1.8814, (c.r-l)/1.4746)+dither(id.xy+7))*64/65535;
 }
 
 // Resize with a round window. Enlarging keeps edges inside their neighbours,

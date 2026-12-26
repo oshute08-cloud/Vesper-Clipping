@@ -24,6 +24,7 @@ const LANE: f32 = 44.;
 /// The timeline never zooms in further than this many frames.
 const CLOSEST: f64 = 60.;
 
+mod bright;
 mod line;
 mod origin;
 
@@ -398,6 +399,7 @@ pub struct Studio {
     /// A timeline of which a clip was converted just now.
     stale: Option<PathBuf>,
     unfit: Vec<PathBuf>,
+    bright: bright::Bright,
     /// Its index is being read, before the player opens it.
     priming: Option<Receiver<bool>>,
     /// Clips of the chosen timeline that are not where they were.
@@ -1517,7 +1519,7 @@ impl Studio {
     /// Show one of the pages for review renders.
     pub fn pose(&mut self, name: &str) {
         let page = match name {
-            "Studio-format" | "Studio-vertical" => Page::Share,
+            "Studio-format" | "Studio-vertical" | "Studio-bright" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
             "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" | "Studio-webcam"
@@ -1525,6 +1527,15 @@ impl Studio {
             "Studio-piece" => Page::Picture,
             _ => return,
         };
+        if name == "Studio-bright" {
+            self.page = page;
+            self.touch(|e| {
+                e.share = true;
+                e.look.shape = "wide".into();
+                (e.look.hdr, e.look.av1, e.look.lift.own) = (true, false, true);
+            });
+            return;
+        }
         if name == "Studio-inputs" || name == "Studio-pad" {
             let file = self.home.join(format!("{name}.json"));
             if self.pressed.as_ref() == Some(&file) {
@@ -1928,6 +1939,7 @@ impl Studio {
             }
             if look.is_some() && self.project.is_some() {
                 self.cover(&viewer, out, blocked);
+                self.show_light(&viewer, out);
             }
         }
         if self.project.is_none() {
@@ -3723,11 +3735,20 @@ impl Studio {
         now: Option<T>,
         list: &[(&str, T)],
     ) -> Option<T> {
+        Self::row(ui, rect(x, y, w, 34.), now, list)
+    }
+    fn row<T: Copy + PartialEq>(
+        ui: &mut Ui,
+        r: Rect,
+        now: Option<T>,
+        list: &[(&str, T)],
+    ) -> Option<T> {
+        let (x, y, w, h) = (r.left(), r.top(), r.width(), r.height());
         let step = (w + 6.) / list.len() as f32;
         let mut picked = None;
         for (i, &(name, value)) in list.iter().enumerate() {
             let lit = now == Some(value);
-            if button(ui, rect(x + i as f32 * step, y, step - 6., 34.), name, lit) && !lit {
+            if button(ui, rect(x + i as f32 * step, y, step - 6., h), name, lit) && !lit {
                 picked = Some(value);
             }
         }
@@ -3758,6 +3779,13 @@ impl Studio {
                 _ => 5,
             }
         };
+        // HDR has one more row, so they come a little closer.
+        let (step, high) = if share && look.hdr {
+            (33., 29.)
+        } else {
+            (40., 34.)
+        };
+        let line = |n: usize, wide: f32| rect(x, 214. + n as f32 * step, wide, high);
         let kinds = [
             ("Clip", 0),
             ("Wide", 1),
@@ -3765,7 +3793,7 @@ impl Studio {
             ("Blurred", 3),
             ("Square", 4),
         ];
-        if let Some(kind) = Self::choices(ui, (x, 214., w), Some(now), &kinds) {
+        if let Some(kind) = Self::row(ui, line(0, w), Some(now), &kinds) {
             self.change(|e| {
                 e.share = kind > 0;
                 if kind > 0 {
@@ -3818,7 +3846,7 @@ impl Studio {
             ("50 MB", 50),
             ("100 MB", 100),
         ];
-        if let Some(size) = Self::choices(ui, (x, 254., w), Some(look.megabytes), &limits) {
+        if let Some(size) = Self::row(ui, line(1, w), Some(look.megabytes), &limits) {
             self.change(|e| e.look.megabytes = size);
         }
         let sizes = [
@@ -3827,14 +3855,14 @@ impl Studio {
             ("1440p", 1440),
             ("4K", 2160),
         ];
-        if let Some(height) = Self::choices(ui, (x, 294., w), Some(look.height), &sizes) {
+        if let Some(height) = Self::row(ui, line(2, w), Some(look.height), &sizes) {
             self.change(|e| e.look.height = height);
         }
         let rates = [("30 fps", 30), ("60 fps", 60), ("120 fps", 120)];
         // One kind of file at a time.
         let kinds = [("HDR", look.hdr), ("AV1", look.av1), ("GIF", look.gif)];
         for (i, (name, on)) in kinds.into_iter().enumerate() {
-            let r = rect(x + w - 180. + i as f32 * 62., 334., 56., 34.);
+            let r = rect(x + w - 180. + i as f32 * 62., line(3, w).top(), 56., high);
             if button(ui, r, name, on) {
                 if name == "HDR" && !on && !work::tall() {
                     self.note = "This graphics card cannot make HDR videos".into();
@@ -3846,8 +3874,11 @@ impl Studio {
                 });
             }
         }
-        if let Some(rate) = Self::choices(ui, (x, 334., w - 186.), Some(look.rate), &rates) {
+        if let Some(rate) = Self::row(ui, line(3, w - 186.), Some(look.rate), &rates) {
             self.change(|e| e.look.rate = rate);
+        }
+        if look.hdr {
+            self.lift_row(ui, line(4, w), look.lift);
         }
         if look.megabytes > 0 {
             if work::budget(look.megabytes, seconds).is_none() {
@@ -3855,6 +3886,52 @@ impl Studio {
             } else if self.note == "Too long for this file size" {
                 self.note.clear();
             }
+        }
+    }
+    /// How lights get brighter than white, and a look at the difference.
+    fn lift_row(&mut self, ui: &mut Ui, all: Rect, lift: edit::Lift) {
+        let (x, w) = (all.left(), all.width() + 6.);
+        let rtx = work::nvidia();
+        let mut left = x;
+        let mut place = |wide: f32| {
+            let r = rect(left, all.top(), wide - 6., all.height());
+            left += wide;
+            r
+        };
+        let (peaks, more) = ((w * 0.36).min(210.), (w * 0.2).min(110.));
+        let ways = if rtx { (w * 0.17).min(90.) } else { 0. };
+        // On NVIDIA's cards there are two ways. RTX has no strength.
+        if rtx {
+            let label = if lift.own { "Vesper" } else { "RTX" };
+            if button(ui, place(ways), label, false) {
+                self.change(|e| e.look.lift.own = !lift.own);
+            }
+        }
+        let own = lift.own || !rtx;
+        let r = place(w - peaks - more - ways);
+        if own {
+            let value = lift.strength as f32;
+            if let Some(v) = Self::slide(ui, r, "Strength", value, 0. ..=100., (5., 100.)) {
+                self.touch(|e| e.look.lift.strength = v as u32);
+            }
+            let step = peaks / 3.;
+            for nits in edit::Lift::PEAKS {
+                if button(ui, place(step), nits.to_string(), lift.peak == nits) {
+                    self.change(|e| e.look.lift.peak = nits);
+                }
+            }
+        } else {
+            text(ui, r.left(), r.center().y, "Lights by NVIDIA", 15., MUTED);
+            place(peaks);
+        }
+        let open = self.bright.open();
+        if button(
+            ui,
+            place(more),
+            if open { "Close" } else { "Compare" },
+            open,
+        ) {
+            self.compare_light(ui.ctx());
         }
     }
     /// One labelled slider. Double-click returns it to `usual`.
@@ -4793,7 +4870,9 @@ impl Studio {
         let title = recorder::short(&p.title, ((all - 10.) / 7.8) as usize);
         text(ui, x, 163., title, 16., WHITE);
         let library = button(ui, rect(x + all - 100., 102., 100., 38.), "Library", false);
-        if self.timelines(ui, rect(x + all - 230., 102., 120., 38.)) {
+        // Close to the menu of pages where the panel is narrow.
+        let wide = (all - 306.).clamp(98., 120.);
+        if self.timelines(ui, rect(x + all - 108. - wide, 102., wide, 38.)) {
             return library;
         }
         let p = self.project.as_ref().unwrap();

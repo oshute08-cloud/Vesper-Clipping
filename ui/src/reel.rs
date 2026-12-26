@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 50] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 51] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -41,6 +41,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 50] = [
     ("Studio-timelines", false, Some(pos2(1282., 155.))),
     ("Studio-choose", false, None),
     ("Studio-format", false, None),
+    ("Studio-bright", false, None),
     ("Studio-vertical", false, None),
     ("Studio-look", false, None),
     ("Studio-colour", false, None),
@@ -236,6 +237,9 @@ impl App {
                 self.reel.as_mut().unwrap().since = None;
             } else if let Some(s) = shot {
                 self.desk.pose(s.0);
+                if s.0 == "Studio-bright" && !self.desk.bright_ready(ctx) {
+                    self.reel.as_mut().unwrap().since = None;
+                }
                 if s.0 == "Studio-timelines" {
                     self.desk.pose_lines(false);
                 }

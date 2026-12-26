@@ -206,8 +206,9 @@ static std::array<double, 4> kicked(std::array<double, 4> v, int kick, double t)
 // NVIDIA's app can make the driver write "RTX HDR" into the top right corner.
 // So the picture gets a strip above it, which takes the label and is cut off.
 // With `white` in nits the frames are twice as high, and their lower half tells
-// how bright the light really was. Then nothing is guessed.
-static int brighten(UINT w, UINT h, bool plain, float white = 0) {
+// how bright the light really was. White there means that nobody knows.
+// Without RTX Video, `gain` is how many times brighter than white a lamp gets.
+static int brighten(UINT w, UINT h, bool plain, float white, float gain) {
     const UINT strip = white > 0 ? 0 : (h/8+15)/16*16, tall = white > 0 ? 2*h : h+strip;
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
@@ -257,8 +258,21 @@ static int brighten(UINT w, UINT h, bool plain, float white = 0) {
     Tex y = gpu.texture(w, h, DXGI_FORMAT_R16_UNORM), c = gpu.texture(w/2, h/2, DXGI_FORMAT_R16G16_UNORM);
     gpu.args.out[0] = float(w); gpu.args.out[1] = float(h);
     gpu.args.count = white > 0 ? 2 : plain;
-    gpu.args.step = white;
+    gpu.args.step = gain;
     gpu.args.first = float(strip);
+    // What Vesper's own way knows about the picture, in blocks.
+    const bool own = plain;
+    const int side = std::max(2, int(std::lround(std::min(w, h)/270.)));
+    const UINT bw = (w+side-1)/side, bh = (h+side-1)/side;
+    gpu.args.depth = side;
+    gpu.args.noise = 1;
+    gpu.args.level[0] = float(bw); gpu.args.level[1] = float(bh);
+    const auto map = [&] { return own ? gpu.texture(bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT) : Tex{}; };
+    std::array<Tex, 2> survey{map(), map()}, held{map(), map()};
+    Tex half = map(), near_by = map(), lift;
+    if (own) lift = gpu.texture(bw, bh, DXGI_FORMAT_R16_FLOAT);
+    Tex raised = gpu.texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    std::vector<BYTE> spots, before;
     struct Slot { com_ptr<ID3D11Texture2D> y, c; };
     std::array<Slot, 3> slots;
     for (auto& s : slots) for (auto [made, src] : {std::pair{&s.y, &y}, std::pair{&s.c, &c}}) {
@@ -293,8 +307,35 @@ static int brighten(UINT w, UINT h, bool plain, float white = 0) {
         s.Enable = TRUE;
         s.pInputSurface = from.get();
         check_hresult(context->VideoProcessorBlt(p, to.get(), UINT(made), 1, &s));
-        gpu.run("TallPack", {shown.srv.get()}, {y.uav.get()}, w, h);
-        gpu.run("TallColor", {shown.srv.get()}, {nullptr, c.uav.get()}, w/2, h/2);
+        if (own) {
+            // A cut changes nearly everything at once.
+            spots.clear();
+            for (UINT r = strip+8; r < strip+h; r += h/36) for (UINT x = 8; x < w; x += w/64) spots.push_back(in[size_t(r)*w+x]);
+            size_t other = 0, moved = 0;
+            for (size_t i = 0; i < before.size(); i++) {
+                const int by = std::abs(int(spots[i])-int(before[i]));
+                other += by > 24;
+                moved += by > 2;
+            }
+            const bool cut = before.empty() || other*2 > spots.size();
+            before = spots;
+            const auto &now = survey[made%2], &last = survey[(made+1)%2], &old = held[(made+1)%2], &fresh = held[made%2];
+            gpu.run("Survey", {shown.srv.get()}, {now.uav.get()}, bw, bh);
+            gpu.args.noise = cut;
+            gpu.args.step = before.empty() ? 0 : std::clamp((float(moved)/float(spots.size())-.15f)/.25f, 0.f, 1.f);
+            gpu.args.total = 0;
+            gpu.run("Spread", {now.srv.get(), cut ? now.srv.get() : last.srv.get()}, {half.uav.get()}, bw, bh);
+            gpu.args.total = 1;
+            gpu.run("Spread", {half.srv.get(), nullptr}, {near_by.uav.get()}, bw, bh);
+            gpu.run("Judge", {now.srv.get(), cut ? now.srv.get() : last.srv.get(), old.srv.get(), near_by.srv.get()}, {fresh.uav.get()}, bw, bh);
+            gpu.run("Allow", {nullptr, nullptr, fresh.srv.get(), near_by.srv.get()}, {nullptr, lift.uav.get()}, bw, bh);
+            gpu.args.noise = 1;
+            gpu.args.step = gain;
+        }
+        gpu.args.total = white;
+        gpu.run("Raise", {shown.srv.get(), lift.srv.get()}, {raised.uav.get()}, w, h);
+        gpu.run("TallPack", {raised.srv.get()}, {y.uav.get()}, w, h);
+        gpu.run("TallColor", {raised.srv.get()}, {nullptr, c.uav.get()}, w/2, h/2);
         if (made-sent == static_cast<long long>(slots.size())) collect();
         Slot& slot = slots[made++%slots.size()];
         gpu.context->CopyResource(slot.y.get(), y.t.get());
@@ -324,7 +365,9 @@ int main(int argc, char** argv) try {
     if (const auto size = list("in"); !given["hdr"].empty() && size.size() == 2) {
         const UINT w = UINT(size[0]), h = UINT(size[1]);
         if (w%2 || h%2 || w < 64 || h < 64 || w > 4096 || h > 4096) return 2;
-        return brighten(w, h, given["hdr"] == "plain", float(number("white", 0)));
+// Lamps reach nine tenths of the screen's peak at full strength.
+        const double peak = std::clamp(number("peak", 1000), 300., 1000.), strength = std::clamp(number("strength", 100), 0., 100.);
+        return brighten(w, h, given["hdr"] == "plain", float(number("white", 0)), float((peak*.9/203-1)*strength/100));
     }
     if (in.size() != 2 || out.size() != 2) {
         fprintf(stderr, "enhance in W,H out W,H [crop X,Y,W,H] [step N] [shutter N] [cuts A,B] [frames N] [sharpen 0..1] [lut FILE] [scaler rtx|clean]\n");

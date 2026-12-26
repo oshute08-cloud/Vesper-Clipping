@@ -129,7 +129,7 @@ class Timeline(unittest.TestCase):
         sp.run([FF, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=60:d=1', '-pix_fmt', 'yuv420p', '-c:v', 'h264_nvenc',
                 '-b:v', '40M', *colours, sdr], check=True)
         for curve in ('arib-std-b67', 'smpte2084'):
-            sp.run([FF, '-v', 'error', '-y', '-i', sdr, '-vf', 'zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=linear:npl=203,format='
+            sp.run([FF, '-v', 'error', '-y', '-i', sdr, '-vf', 'zscale=tin=iec61966-2-1:min=bt709:pin=bt709:rin=tv:t=linear:npl=203,format='
                     f'gbrpf32le,zscale=p=bt2020:t={curve}:m=bt2020nc:r=tv:npl=203,format=p010le', '-c:v', 'hevc_nvenc', '-profile:v',
                     'main10', '-b:v', '40M', '-color_primaries', 'bt2020', '-color_trc', curve, '-colorspace', 'bt2020nc', tall], check=True)
             back.unlink(missing_ok=True)
@@ -137,6 +137,37 @@ class Timeline(unittest.TestCase):
             text = sp.run([FF, '-hide_banner', '-i', back, '-i', sdr, '-lavfi', 'psnr', '-an', '-f', 'null', '-'], capture_output=True,
                           text=True).stderr
             self.assertGreater(float(text.split('average:')[1].split()[0]), 32, curve)
+
+    def test_an_hdr_clip_shines_as_before(self):
+        """Its light is kept while it is converted, and is there again in an HDR export."""
+        import os
+        import test_tall
+        f = self.folder/'light'
+        f.mkdir()
+        notes, tall, ready, line = f/'clip-notes.jsonl', f/'tall.mp4', f/'0a1b.mp4', f/'7.strip'
+        # From left to right 40, 203, 500 and 850 nits.
+        lum = '+'.join(f'between(X,{480*i},{480*i+479})*{n/10000}' for i, n in enumerate((40, 203, 500, 850)))
+        sp.run([FF, '-v', 'error', '-f', 'lavfi', '-i', f"color=black:s=1920x1080:r=60:d=2,format=gbrpf32le,trim=end_frame=1,geq=r='{lum}':g='{lum}'"
+                f":b='{lum}',setparams=color_trc=linear:color_primaries=bt2020:colorspace=gbr,zscale=t=smpte2084:m=bt2020nc:r=tv:npl=10000,"
+                "format=p010le,loop=119:1:0,setpts=N/60/TB", '-c:v', 'hevc_nvenc', '-profile:v', 'main10', '-b:v', '40M', '-color_primaries',
+                'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-frames:v', '120', tall], check=True)
+        os.environ['VESPER_NOTES'] = str(notes)
+        try:
+            self.assertEqual(convert(tall, ready, 60), 0)
+            about = json.loads((f/'light/tall.mp4.json').read_text())
+            self.assertEqual((about['white'], len(about['parts'])), (203, 1))
+            line.write_text(json.dumps(dict(title='', fps=60, parts=[dict(path=str(tall), clip='', frames=120, names=[], ready=str(ready))])))
+            (f/'light/7.strip.json').write_text(json.dumps(about))
+            out = export(dict(source=str(line), folder=str(f), bytes=0, title='', fps=60, frames=120, spans=[[10, 100]], copy=False, sounds=[],
+                              parts=[], look=dict(hdr=True)))
+        finally:
+            del os.environ['VESPER_NOTES']
+        raw = sp.run([FF, '-v', 'error', '-ss', '0.5', '-i', out, '-frames:v', '1', '-pix_fmt', 'p010le', '-f', 'rawvideo', 'pipe:1'], check=True,
+                     stdout=sp.PIPE).stdout
+        at = 540*1920*2
+        found = [test_tall.light(int.from_bytes(raw[at+2*x:at+2*x+2], 'little') >> 6) for x in (240, 720, 1200, 1680)]
+        for v, wanted in zip(found, (40, 203, 500, 850)):
+            self.assertLess(abs(v-wanted)/wanted, .08, found)
 
     def test_a_missing_clip_is_not_left_out(self):
         text = self.line.read_text()

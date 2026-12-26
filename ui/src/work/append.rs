@@ -118,6 +118,57 @@ pub fn poster(path: &Path, rate: i64, target: &Path) -> Done {
     fs::rename(part, target)?;
     Ok(())
 }
+/// A small video of how bright an HDR one is, like those from lab/light.cpp.
+fn keep_light(source: &Source, target: &Path, folder: &Path) -> Done {
+    use crate::webcam::{Kind, Part, Track, file};
+    let Some(notes) = std::env::var_os("VESPER_NOTES") else {
+        return Ok(());
+    };
+    let about = file(Path::new(&notes), Kind::Light, &source.path).ok_or(Fail::Bad("No name"))?;
+    let made = target.with_extension("light.mp4");
+    let streams = mp4::read(&source.path)?;
+    let seconds = streams.first().map_or(0., |v| v.seconds);
+    let mut args = words("-v error -xerror -nostdin -y");
+    args.extend(words(coder::reader()));
+    args.extend(input(&source.path));
+    // In times white, as a logarithm. The space around another shape is dark.
+    let level = "st(0,max(max(r(X,Y),g(X,Y)),b(X,Y)));\
+                 clip((log(max(ld(0),0.001))/log(2)+.25)/5,0,.95)";
+    args.extend(words(&format!(
+        "-map 0:v:0 -an -vf fps=30:start_time=0,\
+         scale=960:540:force_original_aspect_ratio=decrease:flags=bilinear,pad=960:540:-1:-1,setsar=1,\
+         zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,format=gbrpf32le,\
+         geq=r='{level}':g='{level}':b='{level}',\
+         format=rgb24,format=yuv420p \
+         -c:v h264_nvenc -preset p3 -rc vbr -cq 16 -b:v 0 -bf 0 -g 30 {COLOURS} -f mp4"
+    )));
+    args.push(made.clone().into());
+    let frames = (seconds * 30.) as i64;
+    encode_told(
+        args,
+        (frames, 30),
+        120 + frames,
+        Pictures::Files,
+        folder,
+        &|_| {},
+    )?;
+    let part = Part {
+        file: made,
+        at: 0.,
+        from: 0.,
+        to: seconds,
+    };
+    crate::library::store(
+        &about,
+        &Track {
+            clip: source.path.clone(),
+            wide: 16. / 9.,
+            parts: vec![part],
+            white: 203.,
+        },
+    )?;
+    Ok(())
+}
 /// Every track that one of them has, with a Mix when there are several.
 pub fn names(sources: &[Source]) -> Vec<&'static str> {
     let mut all: Vec<_> = sound::ROUTES
@@ -175,7 +226,7 @@ fn converting(source: &Source, fps: i64, output: &Path) -> Args {
     // White stays white, and only what is brighter than that gets less so.
     let light = if source.tall {
         "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,\
-         tonemap=mobius:param=0.9:desat=0,zscale=t=bt709:m=bt709:r=tv,"
+         tonemap=mobius:param=0.9:desat=0,zscale=t=iec61966-2-1:m=bt709:r=tv,"
     } else {
         ""
     };
@@ -318,6 +369,10 @@ pub fn main(wish: &Wish) -> Done {
     finish(&output, &wish.target)?;
     if wish.rate.is_some() {
         // Only stands in for the original, which has the inputs and a name.
+        // How bright an HDR video was is kept, so nobody has to guess later.
+        if sources[0].tall {
+            let _ = keep_light(&sources[0], &wish.target, folder);
+        }
         return Ok(());
     }
     credit(&wish.target);

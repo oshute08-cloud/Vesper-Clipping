@@ -93,10 +93,10 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | S4 | P1 | Refresh rate, HDR and monitor changes during a session | fixed in code, manual M4–M6: a change of size, HDR or a lost monitor opens the source again while the last picture stays. Only sizes could be tested here |
 | S5 | P1 | Fall back to the desktop when a game cannot be captured | fixed: a game that gives no picture for 1.5 s, or refuses three times, is replaced by the desktop, and tried again after 10 s. Tested with a window that Windows hides from capture |
 | S6 | P1 | The active source must be visible | fixed: the top of the window names it on every page, and Capture says when a game gives no picture |
-| H1 | P0 | SDR to HDR must work well without NVIDIA: maths, banding, hue, blacks, flicker, HUD text | open |
-| H2 | P1 | Peak brightness, strength and a comparison with the original | open |
-| H3 | P1 | The preview must match the export | open |
-| H4 | P1 | HDR input must never be converted again, and cards without 10-bit encoding need a clear fallback | open |
+| H1 | P0 | SDR to HDR must work well without NVIDIA: maths, banding, hue, blacks, flicker, HUD text | fixed: text and maps that stand still over the game no longer glow (894 to 253 nits in the test, lamps stay at 901), surroundings are judged smoothly, skies are evened out, and it is a third faster. `lab/test_tall.py` checks light, hue, black, grey, steps, flicker and letters. The file is HLG in BT.2020 with ten bits, which needs no metadata and also plays on SDR screens; PQ is only read |
+| H2 | P1 | Peak brightness, strength and a comparison with the original | fixed: strength, peak of 400, 600 or 1000 nits, RTX or Vesper, and **Compare** with a line that follows the pointer |
+| H3 | P1 | The preview must match the export | fixed: **Compare** shows two real exports of the moment under the playhead |
+| H4 | P1 | HDR input must never be converted again, and cards without 10-bit encoding need a clear fallback | fixed: the light of an HDR clip is kept when it is added and restored in an HDR export (40, 203, 500 and 850 nits come back within 8%). Cards without a ten bit HEVC encoder are told so and keep SDR |
 | A1 | P1 | Hardware detection with suggested settings, once after setup and on request | open |
 | L1 | P2 | Smart Titles knows two games. Aces, clutches and overtime goals were never seen | open |
 | K1 | P1 | Shortcuts refuse keys without saying why, and do not take Insert, Pause, F13–F24 or punctuation with Ctrl or Alt | open |
@@ -121,6 +121,8 @@ Nothing here is claimed to work until someone has done it.
 | M4 | A screen that can change its rate | While replay runs in a game, change the refresh rate in Windows, then the resolution in the game | Replay goes on, the clip plays through both changes |
 | M5 | An HDR screen | While replay runs, press Win+Alt+B twice, in a game and on the desktop | Colours in the clip stay right before, between and after |
 | M6 | Two screens | Move the game to the other screen, then unplug or switch off a screen while the desktop is recorded | Replay goes on with the screen that is left |
+| M7 | An AMD card (RX 6000 or newer) | Studio, Format, HDR, **Compare**, then export 10 seconds at 1080p and 4K. Play the file in Windows and on a phone with HDR | Both exports finish, lamps and flashes are brighter than white, text and maps are not, no bands in the sky |
+| M8 | A screen or phone in HDR | Play the same export next to the SDR one | White and faces look alike in both. Only lights are brighter |
 
 ## Progress
 
@@ -128,3 +130,4 @@ Nothing here is claimed to work until someone has done it.
 - **26 December.** Instant timeline built (`ui/src/strip.rs`, `joined.h`, `studio/line.rs`, `work/line.rs`). Memory with five real clips is that of one (about 116 MB in the check). Found and fixed on the way: exporting the same piece twice failed, the storage limit could recycle a clip that a timeline uses, and Library never found the waveforms that Studio had kept.
 - **26 December.** Profiled recording, the window and exports. The window was the largest cost by far, and is now at rest. The numbers for recording vary with the card's clock speed from run to run, so ranges are given.
 - **26 December.** Switching between desktop and game: timed, tested in quick succession, with a fallback and the source on every page.
+- **26 December.** SDR to HDR reworked on real frames of two games and a scene with known light. 68 pictures a second in 1080p here, 51 before.

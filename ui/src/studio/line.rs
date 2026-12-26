@@ -648,7 +648,13 @@ impl Studio {
                 .collect();
             let made = std::fs::read_dir(home.join("converted"));
             for file in made.into_iter().flatten().flatten() {
-                if !used.contains(&file.path()) {
+                // A converted clip can have its light in a file beside it.
+                let name = file.file_name().to_string_lossy().into_owned();
+                let kept = |u: &PathBuf| {
+                    let stem = u.file_stem().unwrap_or_default().to_string_lossy();
+                    name.starts_with(stem.split('.').next().unwrap_or_default())
+                };
+                if !used.iter().any(kept) {
                     // A player can still have it open. Then it goes next time.
                     let _ = std::fs::remove_file(file.path());
                 }
