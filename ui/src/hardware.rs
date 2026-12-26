@@ -153,6 +153,10 @@ impl Hardware {
             Class::Low if self.threads < 6 => 30,
             _ => 60,
         };
+        // Finer pictures are up to the user, except where they cost the game.
+        if class == Class::Low {
+            best.profile.lines = now.profile.lines.min(1080);
+        }
         best.profile.mbps = match class {
             Class::Low => 25,
             _ => now.profile.mbps.max(40),
@@ -217,6 +221,13 @@ impl Hardware {
             fps(&best.profile),
             &why,
             |c, b| c.profile.fps = b.profile.fps,
+        );
+        add(
+            "Resolution",
+            now.profile.name(),
+            best.profile.name(),
+            "Larger pictures take a lot from the game on this card",
+            |c, b| c.profile.lines = b.profile.lines,
         );
         let why = if best.profile.mbps < now.profile.mbps {
             "Less work for the disk and the encoder"

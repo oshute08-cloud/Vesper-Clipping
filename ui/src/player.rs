@@ -675,14 +675,6 @@ impl Player {
         self.aim = Some(frame.clamp(0, self.frames() - 1));
         self.settle(false);
     }
-    /// Fetch the frame on screen once more, after something else was there.
-    pub fn redraw(&mut self) {
-        (self.picture, self.kept) = (None, None);
-        if self.state == 3 && self.aim.is_none() && self.sent.is_none() && self.restore.is_none() {
-            self.command(2, (self.shown as f64 + 0.5) / self.fps);
-            self.sent = Some((self.shown, Instant::now()));
-        }
-    }
     fn seek(&mut self, seconds: f64) {
         self.show_frame((seconds * self.fps + 0.02).floor() as i64);
     }

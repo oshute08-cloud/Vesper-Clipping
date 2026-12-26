@@ -39,6 +39,8 @@ Leaving the page or minimising closes the decoder and drops the waveforms. The e
 Choosing a frame shape under **Format** moves the player to that shape. The timeline and tools follow in one spring motion, which respects the Windows animation setting.
 
 - **Motion blur** uses real shutter maths. `enhance.exe` estimates motion between neighbouring frames and averages many positions along it for the time the shutter is open. Light, Natural and Full are shutter lengths. This is a different method from tools that blend whole frames, which leave separate ghost images on fast motion. In `test_export` the result had less than 4 levels of RMS error against a mathematically exact open shutter, and was closer than frame blending.
+- **Numbers** beside every slider can be typed. Click one, type, press Enter. Values outside the slider's range become its lowest or highest one.
+- **Presets** at the top of every page sets a look in one click, as one step to undo: TikTok at 120 fps with its copy, TikTok in HDR, YouTube, TikTok, Reels and Shorts at 60 fps, and Discord under 10 MB. **Save this look…** keeps shape, size, speed, colours and effects under a name of yours, in `%LOCALAPPDATA%\Vesper\studio\presets.json`. Words, songs, pictures, the webcam and the part of the picture in view stay with their clip.
 - **Upscaling** to 1440p or 4K uses NVIDIA RTX Video super resolution when the driver offers it, AMD's video upscaler on AMD cards (not tried on one yet), and a sharp EWA (jinc) scaler otherwise. The result does not depend on Video2X or a model download.
 - **Colour** has exposure, contrast, temperature and other sliders, wheels for shadows, midtones and highlights, eight styles and `.cube` LUT files with a strength. The preview and the export use the same 33-point 3D LUT.
 - **Size** presets keep the file under 10, 20, 50 or 100 MB.
@@ -76,7 +78,7 @@ Ctrl+C copies how the piece under the playhead looks and sounds: speed, zoom, st
 
 ## Several clips on one timeline
 
-**+ Clip** on the timeline or on the Layers page opens a chooser with the clips in your Library. Click them in the order they should play, or pick files from a folder. All of them are added in one go after the last piece, up to 64 pieces and one hour in total. Videos can also be dropped on Studio from another window. Without a clip open, the first one starts the timeline. An MP4 or MOV from elsewhere is converted to 1080p at 60 or 120 frames a second first.
+**+ Clip** on the timeline or on the Layers page opens a chooser with the clips in your Library. Press a picture to watch the clip, and the circles in the order the clips should play, or pick files from a folder. All of them are added in one go after the last piece, up to 64 pieces and one hour in total. Videos can also be dropped on Studio from another window. Without a clip open, the first one starts the timeline. An MP4 or MOV from elsewhere is converted to 1080p at 60 or 120 frames a second first. A timeline has the size of its first clip, so a 1080p clip on a 1440p timeline is converted too.
 
 Vesper writes one longer recording, `Studio-….mp4`, and moves the whole edit over to it: pieces, fades, layers and sounds. The originals stay as they are. Undo starts again from there.
 

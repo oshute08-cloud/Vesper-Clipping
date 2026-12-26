@@ -388,8 +388,6 @@ pub struct Studio {
     presets: Vec<presets::Preset>,
     /// The name being typed for a new one.
     pub naming: Option<String>,
-    /// Another clip was on the screen, so this one has to be drawn again.
-    pub peeked: bool,
     note: String,
     page: Page,
     /// The section on screen, when it came and from which side.
@@ -1266,12 +1264,6 @@ impl Studio {
         let at = p.edit.place_in(source, self.here);
         self.save();
         self.go(at as i64);
-    }
-    /// The preview of another clip used the same textures.
-    pub fn look_again(&mut self) {
-        if let Some(movie) = &mut self.movie {
-            movie.redraw();
-        }
     }
     /// The playhead in edit frames.
     fn position(&self) -> f64 {

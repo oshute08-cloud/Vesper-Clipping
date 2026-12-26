@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 54] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 55] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -42,7 +42,8 @@ const SHOTS: [(&str, bool, Option<Pos2>); 54] = [
     ("Studio-sections", false, Some(pos2(949., 146.))),
     ("Studio-timelines", false, Some(pos2(1282., 155.))),
     ("Studio-choose", false, None),
-    ("Studio-presets", false, Some(pos2(1282., 206.))),
+    ("Studio-watch", false, None),
+    ("Studio-presets", false, Some(pos2(1406., 201.))),
     ("Studio-format", false, None),
     ("Studio-bright", false, None),
     ("Studio-vertical", false, None),
@@ -245,7 +246,8 @@ impl App {
                 if s.0 == "Studio-timelines" {
                     self.desk.pose_lines(false);
                 }
-                if s.0 != "Studio-choose" {
+                let watch = s.0 == "Studio-watch";
+                if s.0 != "Studio-choose" && !watch {
                     self.desk.choosing = None;
                 } else if self.desk.choosing.is_none()
                     && let Some(lib) = &self.shelf
@@ -253,6 +255,12 @@ impl App {
                     self.desk.choose();
                     if let Some(chooser) = &mut self.desk.choosing {
                         lib.pose_choice(chooser);
+                    }
+                }
+                if let Some(lib) = self.shelf.as_mut().filter(|_| watch) {
+                    lib.pose_watch();
+                    if lib.player.as_ref().is_none_or(|m| m.sharp().is_none()) {
+                        self.reel.as_mut().unwrap().since = None;
                     }
                 }
                 // Wait for the pictures of the first rows.

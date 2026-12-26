@@ -9,8 +9,8 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 ## What it does
 
 **Capture**
-- Instant replay at 1080p and up to 240 fps, and normal recordings beside it
-- Portrait screens and windows are recorded upright at 1080 × 1920
+- Instant replay in 720p, 1080p, 1440p or 4K, at up to 240 fps (120 in 4K), and normal recordings beside it
+- Portrait screens and windows are recorded upright
 - Separate tracks for game, microphone, Discord and media
 - Finds your games and switches to them in about a fifth of a second, or records the desktop
 - Optional input overlay, kept apart from the clip so you can move it or take it off later
@@ -28,6 +28,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Colour wheels, looks and LUTs, motion blur and upscaling
 - Vertical and square shapes, exports sized for sharing, SDR to HDR on NVIDIA and AMD cards, and a copy for TikTok that keeps 120 fps
 - Open a finished video again and all its edits can still be changed
+- Presets for TikTok, YouTube, Discord and your own looks
 - Save changes to the clip itself. The original is kept and can be brought back
 
 **Live**

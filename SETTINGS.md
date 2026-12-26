@@ -5,7 +5,7 @@ Choose **Settings** in the header. The page grows out of the cog and folds back 
 | Section | What is there |
 | --- | --- |
 | General | Start with Windows, start replay by itself, Smart Titles, sounds, notes on screen, clips without overlap, keep what came before a recording, frame number on the timeline, length of the short clip, the tour |
-| Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, adaptive quantisation, pointer, priority, game detection |
+| Recording | Frame rate, resolution, bitrate, replay length, encoder effort, picture quality, adaptive quantisation, pointer, priority, game detection |
 | Sound | Four tracks, voice clean-up, bitrate, the mixer |
 | Shortcuts | Six keys, and those that work inside the window |
 | Storage | Folder, limit, space used by each game |
@@ -23,6 +23,8 @@ Opening Vesper while it runs brings up the one that is there.
 `lab/start_check.py` measured 6 MB for Vesper with no window. The replay itself took 246 MB.
 
 ## Encoder options
+
+**Resolution** is 720p, 1080p, 1440p or 4K, and 1080p unless you change it. A clip never has more lines than the game's screen, because enlarging it would only cost space: with 4K chosen, a 1440p screen gives 1440p clips. Each size brings the bitrate that suits it (25, 40, 60 and 120 Mbps), which can be changed after. The page says how much memory the replay may take, and a replay that would need more than 900 MB is made shorter. 4K goes up to 120 fps. `lab/size_check.py` records a test window at every size. NVIDIA's encoder on the RTX 4070 SUPER here was busy for 5% of the time in 720p, 13% in 1080p, 20% in 1440p and 44% in 4K, all at 120 fps, and lost no frame. AMD and Intel cards were not tried above 1080p.
 
 `lab/effort_check.py` ran each option for 8 seconds in a real replay of a 240 fps test window at 1080p120, 40 Mbps. No option lost or repeated a frame.
 

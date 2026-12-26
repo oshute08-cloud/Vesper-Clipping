@@ -388,6 +388,11 @@ struct App {
     #[cfg(windows)]
     #[serde(skip)]
     cinema: Option<cinema::Screen>,
+    /// The same for a clip that is watched before it is added in Studio, so
+    /// the picture of the open one stays.
+    #[cfg(windows)]
+    #[serde(skip)]
+    aside: Option<cinema::Screen>,
     #[cfg(windows)]
     #[serde(skip)]
     reel: Option<reel::Reel>,
@@ -550,6 +555,8 @@ impl App {
             glass_program: None,
             #[cfg(windows)]
             cinema: None,
+            #[cfg(windows)]
+            aside: None,
             #[cfg(windows)]
             reel: None,
             // A hidden review window never has focus. Adaptive would render Light.
@@ -1741,12 +1748,7 @@ impl App {
                         self.desk.gather(ui.ctx(), files);
                     }
                 }
-                // Watching one of them takes over the screen of the open clip.
-                self.desk.peeked |= lib.player.is_some();
                 return;
-            }
-            if std::mem::take(&mut self.desk.peeked) {
-                self.desk.look_again();
             }
             if let Some(movie) = &self.desk.movie {
                 self.desk.game = lib.game_of(&strip::first(&movie.path));
@@ -2287,7 +2289,7 @@ impl eframe::App for App {
                     let busy = self.recorder.playing();
                     lib.study(ctx, busy);
                 }
-                if let Some(screen) = &mut self.cinema {
+                for screen in [&mut self.cinema, &mut self.aside].into_iter().flatten() {
                     screen.release();
                 }
                 self.measure_switches(ctx);
@@ -2429,28 +2431,37 @@ impl App {
         let Some(lib) = &mut self.shelf else {
             return;
         };
-        let editing = self.tab == 3 && lib.player.is_none();
+        let aside = self.tab == 3 && lib.player.is_some();
+        let editing = self.tab == 3 && !aside;
+        let cinema = if aside {
+            &mut self.aside
+        } else {
+            if let Some(screen) = &mut self.aside {
+                screen.release();
+            }
+            &mut self.cinema
+        };
         let movie = if editing {
             &mut self.desk.movie
         } else {
             &mut lib.player
         };
         let Some(movie) = movie else {
-            if let Some(screen) = &mut self.cinema {
+            if let Some(screen) = cinema {
                 screen.release();
             }
             return;
         };
-        if self.cinema.is_none() {
-            self.cinema = cinema::Screen::new(frame);
+        if cinema.is_none() {
+            *cinema = cinema::Screen::new(frame);
         }
-        if let Some(screen) = &mut self.cinema {
+        if let Some(screen) = cinema {
             screen.editing = editing;
             if editing {
                 screen.grade(&self.desk.shown);
             }
         }
-        movie.advance(self.cinema.as_mut());
+        movie.advance(cinema.as_mut());
         let failed = movie.failed();
         if editing {
             self.desk.warm();

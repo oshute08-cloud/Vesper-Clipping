@@ -178,7 +178,7 @@ impl App {
             w,
             y: 182. + lift,
             // This section has one row more than fits otherwise.
-            step: if self.section == 1 { 54. } else { STEP },
+            step: if self.section == 1 { 53. } else { STEP },
             locked: None,
         };
         match self.section {

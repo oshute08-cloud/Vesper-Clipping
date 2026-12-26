@@ -19,7 +19,7 @@ const READY: [(&str, &str, Ready); 5] = [
     ("TikTok, 120 fps", "vertical, with the copy", Ready::TikTok),
     ("TikTok, HDR", "vertical, bright lights", Ready::Bright),
     ("YouTube", "wide, 1440p, 60 fps", Ready::YouTube),
-    ("Shorts and Reels", "vertical, 60 fps", Ready::Shorts),
+    ("TikTok, Reels, Shorts", "vertical, 60 fps", Ready::Shorts),
     ("Discord", "10 MB, 60 fps", Ready::Discord),
 ];
 impl Ready {

@@ -41,7 +41,9 @@ While a clip plays, the window is drawn once for each frame of the clip, and at 
 
 ## Highlight reel
 
-**Library → Highlight reel** joins the best six seconds of up to eight clips from the current page into one 1080p60 video with short blends. Filter by game, search or show Favourites first to choose the clips. Each part uses a bookmark, else what Smart Titles saw, else the loudest moment. Clips are only read. On this PC a 46-second reel from eight clips took 14 seconds.
+**Select** puts a circle on every tile. The circle and the words below a clip select it, and its picture still plays, with **Select this clip** beside it.
+
+**Library → Highlight reel** joins the best six seconds of up to eight clips from the current page into one video at 60 fps with short blends. Filter by game, search or show Favourites first to choose the clips. Each part uses a bookmark, else what Smart Titles saw, else the loudest moment. A reel is as fine as the coarsest clip in it. Clips are only read. On this PC a 46-second reel from eight clips took 14 seconds.
 
 ## Stepping aside for games
 

@@ -41,6 +41,17 @@ impl Library {
             }
         }
     }
+    /// Watch the first of those clips, for review renders.
+    pub fn pose_watch(&mut self) {
+        if self.player.is_none()
+            && let Some(clip) = self.clips.get(5)
+        {
+            self.open(clip.path.clone());
+            if let Some(movie) = &mut self.player {
+                movie.silence();
+            }
+        }
+    }
     /// A clip that is being watched before it is chosen.
     fn preview(&mut self, ui: &mut Ui, chooser: &mut Chooser, blocked: bool) {
         let Some(movie) = &mut self.player else {

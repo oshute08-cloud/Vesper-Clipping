@@ -1393,7 +1393,12 @@ impl Library {
         play_sign(ui, r, hover);
         let game = self.details.game(&id, &clip.path).to_owned();
         if !game.is_empty() {
-            let label = recorder::short(&game, ((r.width() * 0.6) / 8.) as usize);
+            // The circle that chooses a clip needs the other corner.
+            let room = match self.picked {
+                Some(_) => (r.width() - 88.).min(r.width() * 0.6),
+                None => r.width() * 0.6,
+            };
+            let label = recorder::short(&game, (room / 8.) as usize);
             let words = ui
                 .painter()
                 .layout_no_wrap(label, FontId::proportional(15.), WHITE);
