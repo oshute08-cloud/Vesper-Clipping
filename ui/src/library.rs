@@ -1215,7 +1215,8 @@ impl Library {
         if !changed.remove(id) {
             changed.insert(id.into());
         }
-        if store(&settings().join("favorites.json"), &changed).is_ok() {
+        // Tests leave the stars of this PC alone.
+        if cfg!(test) || store(&settings().join("favorites.json"), &changed).is_ok() {
             self.favorites = changed;
         } else {
             self.error = "Could not update favourites.".into();
@@ -1377,6 +1378,9 @@ impl Library {
             response.id.with("clip"),
             response.hovered() || response.has_focus(),
         );
+        // Only what is drawn rises. Controls stay where they are, or a click
+        // would be lost when they move between press and release.
+        let still = r;
         let r = r.translate(vec2(0., -2.0 * hover));
         if let Some(back) = self.returning.as_mut().filter(|b| b.path == clip.path) {
             let map = ui.ctx().layer_transform_to_global(ui.layer_id());
@@ -1403,7 +1407,10 @@ impl Library {
                 .painter()
                 .layout_no_wrap(label, FontId::proportional(15.), WHITE);
             let tag = rect(r.left() + 12., r.top() + 12., words.size().x + 26., 28.);
-            let hit = (!compact).then(|| interaction(ui, tag, &format!("Show only {game}")));
+            let hit = (!compact).then(|| {
+                let place = tag.translate(still.min - r.min);
+                interaction(ui, place, &format!("Show only {game}"))
+            });
             let over = hit.as_ref().is_some_and(|h| h.hovered() || h.has_focus());
             let p = ui.painter();
             p.rect(
@@ -1423,7 +1430,7 @@ impl Library {
                 self.scroll = 0.;
             }
         }
-        let choosing = !compact && self.pickable_tile(ui, &id, r, &response);
+        let choosing = !compact && self.pickable_tile(ui, &id, (still, r), &response);
         self.pull(ui, &id, choosing, &response);
         if compact {
             let tag = rect(r.left() + 12., r.bottom() - 42., 116., 30.);
@@ -1489,9 +1496,9 @@ impl Library {
         if button(
             ui,
             if narrow {
-                rect(r.right() - 62., r.bottom() + 28., 62., 28.)
+                rect(still.right() - 62., still.bottom() + 28., 62., 28.)
             } else {
-                rect(r.right() - 92., r.bottom() + 7., 92., 36.)
+                rect(still.right() - 92., still.bottom() + 7., 92., 36.)
             },
             if favorite { "Starred" } else { "Star" },
             favorite,

@@ -185,6 +185,8 @@ impl Library {
         let ctrl = hit.clicked() && ui.input(|i| i.modifiers.ctrl);
         let place = chooser.place(&path);
         let lit = tween(ui, hit.id.with("lit"), place.is_some());
+        // What takes clicks stays where it is.
+        let still = r;
         let r = r.translate(vec2(0., -2. * hover));
         if let Some(back) = self.returning.as_mut().filter(|b| b.path == path) {
             let map = ui.ctx().layer_transform_to_global(ui.layer_id());
@@ -192,7 +194,7 @@ impl Library {
         }
         let length = self.cover(ui, index, r, hover, hit.id);
         play_sign(ui, r, hover);
-        if (picking::mark(ui, r, 32., "Choose this clip") || ctrl) && !blocked {
+        if (picking::mark(ui, still, 32., "Choose this clip") || ctrl) && !blocked {
             chooser.press(&path);
         } else if hit.clicked() && !blocked {
             self.open_from(ui, path.clone(), &id, r);

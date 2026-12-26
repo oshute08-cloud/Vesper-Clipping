@@ -438,6 +438,15 @@ impl Details {
         details.studies.insert(id.into(), study);
         details
     }
+    /// Give a clip a game without storing it.
+    #[cfg(test)]
+    pub fn pretend(&mut self, id: &str, game: &str) {
+        let study = Study {
+            game: game.into(),
+            ..Study::default()
+        };
+        self.studies.insert(id.into(), study);
+    }
 }
 impl Drop for Details {
     fn drop(&mut self) {

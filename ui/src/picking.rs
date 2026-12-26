@@ -2,7 +2,8 @@
 use super::*;
 
 /// The places of a tile that choose its clip: the circle in its corner and
-/// what is written below. True when one of them was clicked.
+/// what is written below. True when one of them was clicked. `r` is where the
+/// tile rests, not where it is drawn while the pointer is on it.
 pub(super) fn mark(ui: &Ui, r: Rect, below: f32, words: &str) -> bool {
     let spot = Rect::from_center_size(r.right_top() + vec2(-24., 24.), Vec2::splat(46.));
     let title = Rect::from_min_size(r.left_bottom(), vec2(r.width(), below));
@@ -33,9 +34,16 @@ impl Library {
     }
     /// Draws the circle that chooses a clip, while some are being chosen. The
     /// words below the picture do the same, and the picture itself still plays.
-    pub(super) fn pickable_tile(&mut self, ui: &Ui, id: &str, r: Rect, hit: &Response) -> bool {
+    pub(super) fn pickable_tile(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        (still, r): (Rect, Rect),
+        hit: &Response,
+    ) -> bool {
         let ctrl = hit.clicked() && ui.input(|i| i.modifiers.ctrl);
-        if ctrl || self.picked.is_some() && mark(ui, r, shelf::WORDS - 14., "Select this clip") {
+        if ctrl || self.picked.is_some() && mark(ui, still, shelf::WORDS - 14., "Select this clip")
+        {
             self.pick(id);
             ui.ctx().request_repaint();
         }
@@ -331,28 +339,80 @@ mod tests {
             assert_eq!(shelf.picked.as_deref(), Some(picked));
             assert!(shelf.error.is_empty());
         }
-        // While choosing, the picture still plays. The circle and the words
-        // below choose.
-        let shapes = [app.shelf.as_ref().unwrap().clips[0].shape; 9];
-        let line = &shelf::lines(&shapes, 1342., 3)[0];
-        let (_, tile) = shelf::tiles(line, &shapes, 25., 210. + line.top)
-            .next()
-            .unwrap();
-        let press = |app: &mut App, at: Pos2| {
-            draw(app, vec![Event::PointerMoved(at)]);
-            draw(app, vec![button(at, true)]);
-            draw(app, vec![button(at, false)]);
-            draw(app, vec![]);
+    }
+    /// A tile rises a little under the pointer. What lies on it has to take a
+    /// click whether that is animated, sudden or still under way.
+    #[test]
+    fn everything_on_a_tile_takes_a_click_at_any_speed_of_animation() {
+        for speed in [0., 0.03, 0.05, 0.1, 0.155, 0.3] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx);
+            ctx.all_styles_mut(|s| s.animation_time = speed);
+            app.go(1);
+            let mut lib = Library::load();
+            lib.last = Some(Instant::now() + Duration::from_secs(3600));
+            for i in 0..9 {
+                let name = format!("missing {i}.mp4");
+                lib.previews.insert(name.clone(), (None, 1.));
+                let clip = super::super::tests::clip(&name, 1, i);
+                lib.details.pretend(&clip.id, "Game");
+                lib.clips.push(clip);
+            }
+            let shapes = [lib.clips[0].shape; 9];
+            let line = &shelf::lines(&shapes, 1342., 3)[0];
+            let (_, tile) = shelf::tiles(line, &shapes, 25., 210. + line.top)
+                .next()
+                .unwrap();
+            app.shelf = Some(lib);
+            let draw = |app: &mut App, events: Vec<Event>| {
+                let input = RawInput {
+                    events,
+                    screen_rect: Some(rect(0., 0., 1400., 860.)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.draw(ctx));
+            };
+            // From the middle of the tile, where it has risen.
+            let press = |app: &mut App, at: Pos2| {
+                let button = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for _ in 0..20 {
+                    draw(app, vec![Event::PointerMoved(tile.center())]);
+                }
+                draw(app, vec![Event::PointerMoved(at)]);
+                draw(app, vec![button(true)]);
+                draw(app, vec![button(false)]);
+                draw(app, vec![]);
+                let shelf = app.shelf.as_mut().unwrap();
+                let chosen = shelf.picked.as_ref().map(Vec::len);
+                (chosen, std::mem::take(&mut shelf.error))
+            };
+            for _ in 0..20 {
+                draw(&mut app, vec![]);
+            }
+            // The words of the game show only its clips.
+            press(&mut app, tile.left_top() + vec2(30., 26.));
             let shelf = app.shelf.as_mut().unwrap();
-            let chosen = shelf.picked.as_ref().map(Vec::len);
-            (chosen, std::mem::take(&mut shelf.error))
-        };
-        app.shelf.as_mut().unwrap().picked = Some(vec![]);
-        let circle = tile.right_top() + vec2(-24., 24.);
-        let words = tile.left_bottom() + vec2(60., 20.);
-        assert_eq!(press(&mut app, tile.center()), (Some(0), UNPLAYABLE.into()));
-        assert_eq!(press(&mut app, circle), (Some(1), String::new()));
-        assert_eq!(press(&mut app, words), (Some(0), String::new()));
+            assert_eq!(shelf.game.take().as_deref(), Some("Game"), "tag, {speed}");
+            let before = shelf.favorites.len();
+            press(&mut app, tile.right_bottom() + vec2(-40., 24.));
+            let shelf = app.shelf.as_mut().unwrap();
+            assert_ne!(shelf.favorites.len(), before, "star, {speed}");
+            // While choosing, the picture still plays. The circle and the
+            // words below choose.
+            shelf.picked = Some(vec![]);
+            let circle = tile.right_top() + vec2(-24., 24.);
+            let words = tile.left_bottom() + vec2(60., 20.);
+            let none = String::new();
+            let plays = (Some(0), UNPLAYABLE.to_owned());
+            assert_eq!(press(&mut app, tile.center()), plays, "{speed}");
+            assert_eq!(press(&mut app, circle), (Some(1), none.clone()), "{speed}");
+            assert_eq!(press(&mut app, words), (Some(0), none), "{speed}");
+        }
     }
     #[test]
     fn clips_leave_the_page_at_once_and_return_if_windows_refuses() {
