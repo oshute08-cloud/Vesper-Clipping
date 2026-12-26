@@ -66,6 +66,13 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
     if(!timer) return 4;
     printf("hwnd=%llu frequency=%lld\n",reinterpret_cast<unsigned long long>(window),f); fflush(stdout);
+    // Like a game that draws nothing at first each time it comes back, or one
+    // that Windows gives no pictures of.
+    char dark[8]{}, hidden[2]{};
+    GetEnvironmentVariableA("VESPER_COUNTER_DARK",dark,8);
+    if (GetEnvironmentVariableA("VESPER_COUNTER_HIDDEN",hidden,2)) SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE);
+    const Tick darkness=atoi(dark)*f/1000;
+    Tick front=0;
     const Tick start=now();
     bool interrupted=false, minimized=false;
     for(int slot=0;slot<hz*seconds;++slot) {
@@ -132,6 +139,9 @@ int wmain(int argc, wchar_t** argv) {
             ctx->ClearView(view.Get(),black,&field,1);
             ctx->ClearView(view.Get(),white,cross,2);
         }
+        if (GetForegroundWindow()!=window) front=0;
+        else if (!front) front=now();
+        if (darkness && (!front || now()-front<darkness)) ctx->ClearRenderTargetView(view.Get(),black);
         Tick before=now(); HRESULT hr=swap->Present(0,0);
         trace.push_back({slot,start+slot*f/hz,before,now(),hr});
         if(FAILED(hr)) break;

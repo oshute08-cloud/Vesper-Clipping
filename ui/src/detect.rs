@@ -61,7 +61,7 @@ const ENGINES: [&str; 8] = [
 // These libraries are also used by ordinary apps, so they must fill the screen.
 const TOOLKITS: [&str; 4] = ["SDL_app", "GLFW30", "LWJGL", "Engine"];
 // Store clients, tools sold in game stores and apps Windows mistakes for games.
-const APPS: [&str; 40] = [
+const APPS: &[&str] = &[
     "steam.exe",
     "steamwebhelper.exe",
     "epicgameslauncher.exe",
@@ -102,10 +102,58 @@ const APPS: [&str; 40] = [
     "windowsterminal.exe",
     "applicationframehost.exe",
     "claude.exe",
+    // Clients that live in a folder of games.
+    "leagueclient.exe",
+    "leagueclientux.exe",
+    "leagueclientuxrender.exe",
+    "riotclientuxrender.exe",
+    "rockstarservice.exe",
+    "socialclubhelper.exe",
+    "epiconlineservices.exe",
+    "eosoverlayrenderer-win64-shipping.exe",
+    "xboxpcapp.exe",
+    "gamingservices.exe",
+    "steamerrorreporter.exe",
+    "gameoverlayui.exe",
+    "heroic.exe",
+    "itch.exe",
+    "playnite.desktopapp.exe",
+    "playnite.fullscreenapp.exe",
+    "curseforge.exe",
+    "modrinth app.exe",
+    "faceit.exe",
+    "faceitclient.exe",
+    "start_protected_game.exe",
+    // Overlays and tools which cover or accompany a game.
+    "gamebar.exe",
+    "gamebarftserver.exe",
+    "nvidia overlay.exe",
+    "nvidia app.exe",
+    "nvidia share.exe",
+    "radeonsoftware.exe",
+    "overwolf.exe",
+    "overwolfbrowser.exe",
+    "medal.exe",
+    "medalencoder.exe",
+    "rtss.exe",
+    "msiafterburner.exe",
+    "crosshairx.exe",
+    "borderlessgaming.exe",
+    "soundpad.exe",
+    "voicemod.exe",
+    "lively.exe",
+    "livelywpf.exe",
+    "streamlabs obs.exe",
+    "xsplit.core.exe",
+    "vesper.exe",
 ];
-const NOT_GAMES: [&str; 10] = [
+const NOT_GAMES: [&str; 14] = [
     "riotclient",
     "launcher",
+    "webhelper",
+    "cefprocess",
+    "overlay",
+    "errorreport",
     "crash",
     "setup",
     "install",
@@ -299,18 +347,22 @@ pub fn watch(
     let mut known = Known::default();
     let mut renewed = Instant::now();
     let mut last = None;
-    let mut seen = 0;
-    while !done.wait(Duration::from_millis(400)) {
+    // The game that was in front last, and another window which was looked at.
+    let (mut seen, mut other, mut asked) = (0, 0, Instant::now());
+    // Asking which window is in front costs next to nothing. Looking into it
+    // does, so another program is only asked again once a second.
+    while !done.wait(Duration::from_millis(100)) {
         // Games picked in the app meanwhile count too.
         if renewed.elapsed() > Duration::from_secs(20) {
             known = Known::default();
             renewed = Instant::now();
-            seen = 0;
+            (seen, other) = (0, 0);
         }
         let front = unsafe { GetForegroundWindow() } as usize;
-        if front == seen {
+        if front == seen || front == other && asked.elapsed() < Duration::from_secs(1) {
             continue;
         }
+        (other, asked) = (front, Instant::now());
         let Some(window) = recorder::inspect_window(front as HWND, false)
             .and_then(|window| known.best(vec![window], None))
         else {
@@ -360,8 +412,30 @@ mod tests {
             r"c:\program files\epic games\launcher\epicgameslauncher.exe",
             r"d:\steamapps\common\game\unitycrashhandler64.exe",
             r"c:\program files\google\chrome\application\chrome.exe",
+            r"c:\riot games\league of legends\leagueclientux.exe",
+            r"d:\epic games\launcher\engine\binaries\win64\epicwebhelper.exe",
+            r"c:\program files\epic games\epic online services\managedartifacts\eosoverlayrenderer-win64-shipping.exe",
+            r"d:\rockstar games\launcher\rockstarservice.exe",
+            r"d:\steamapps\common\elden ring\game\start_protected_game.exe",
+            r"d:\steamapps\common\cyberpunk 2077\redprelauncher.exe",
+            r"d:\steamapps\common\overwolf\overwolf.exe",
+            r"d:\steamapps\common\game\easyanticheat\easyanticheat_eos_setup.exe",
+            r"c:\program files\nvidia corporation\nvidia app\cef\nvidia overlay.exe",
+            r"c:\xboxgames\gamebar.exe",
         ] {
             assert_eq!(score(app, "UnrealWindow", true, true, true), None, "{app}");
+        }
+        // Names that look a little like those, but are games.
+        for game in [
+            r"c:\riot games\league of legends\game\league of legends.exe",
+            r"c:\riot games\valorant\live\shootergame\binaries\win64\valorant-win64-shipping.exe",
+            r"d:\steamapps\common\tom clancy's rainbow six siege\rainbowsix_vulkan.exe",
+            r"d:\epic games\rocketleague\binaries\win64\rocketleague.exe",
+            r"d:\steamapps\common\apex legends\r5apex_dx12.exe",
+            r"d:\steamapps\common\counter-strike global offensive\game\bin\win64\cs2.exe",
+            r"c:\xboxgames\forza horizon 5\content\forzahorizon5.exe",
+        ] {
+            assert_eq!(score(game, "", true, false, false), Some(110), "{game}");
         }
     }
 

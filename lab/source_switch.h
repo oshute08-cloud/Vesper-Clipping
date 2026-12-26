@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
@@ -7,6 +8,54 @@
 // session. The old source stays on screen until the new one delivers a frame,
 // so the replay timeline has no gap. Everything runs on the capture thread.
 class SourceSwitch {
+    // A few dots of a picture, read without waiting for the graphics card. A
+    // game that has drawn nothing yet gives black ones.
+    class Dots {
+        static constexpr UINT W=8, H=5;
+        winrt::com_ptr<ID3D11Texture2D> copy;
+        winrt::com_ptr<ID3D11DeviceContext> context;
+        bool light{};
+        static float half(uint16_t v) {
+            const int power=(v>>10)&31;
+            return v&0x8000 ? 0.f : std::ldexp(float((v&1023)+(power ? 1024 : 0)),(power ? power : 1)-25);
+        }
+    public:
+        bool asked() const { return copy!=nullptr; }
+        void ask(ID3D11Texture2D* from,UINT width,UINT height) {
+            winrt::com_ptr<ID3D11Device> card;
+            from->GetDevice(card.put());
+            card->GetImmediateContext(context.put());
+            D3D11_TEXTURE2D_DESC d{};
+            from->GetDesc(&d);
+            light=d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
+            width=std::min(width,d.Width); height=std::min(height,d.Height);
+            d.Width=W; d.Height=H; d.MipLevels=d.ArraySize=1;
+            d.Usage=D3D11_USAGE_STAGING; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            d.BindFlags=d.MiscFlags=0;
+            if (FAILED(card->CreateTexture2D(&d,nullptr,copy.put()))) { copy=nullptr; return; }
+            for (UINT y=0;y<H;++y) for (UINT x=0;x<W;++x) {
+                const UINT at=width*(2*x+1)/(2*W), down=height*(2*y+1)/(2*H);
+                const D3D11_BOX box{at,down,0,at+1,down+1,1};
+                context->CopySubresourceRegion(copy.get(),0,x,y,0,from,0,&box);
+            }
+            context->Flush();
+        }
+        // Empty while the card has not answered yet.
+        std::optional<bool> bright() {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const auto hr=context->Map(copy.get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
+            if (hr==DXGI_ERROR_WAS_STILL_DRAWING) return std::nullopt;
+            bool found=FAILED(hr);  // Better a dark frame than none.
+            for (UINT y=0;y<H && !found;++y) {
+                const auto* row=static_cast<const BYTE*>(m.pData)+size_t(y)*m.RowPitch;
+                for (UINT i=0;i<W*4 && !found;++i)
+                    if (i%4!=3) found=light ? half(reinterpret_cast<const uint16_t*>(row)[i])>.01f : row[i]>12;
+            }
+            if (SUCCEEDED(hr)) context->Unmap(copy.get(),0);
+            copy=nullptr;
+            return found;
+        }
+    };
 public:
     using Build = std::function<std::shared_ptr<Conversion>(int width,int height,bool desktop,std::optional<HdrScreen> hdr)>;
     using Size = winrt::Windows::Graphics::SizeInt32;
@@ -23,11 +72,17 @@ private:
         cap::GraphicsCaptureSession session{nullptr};
         cap::Direct3D11CaptureFramePool::FrameArrived_revoker arrived;
         bool stale = false;
+        // While it waits for its turn: when it was opened, its newest frame,
+        // and when the first one came.
+        Tick opened{}, first{};
+        cap::Direct3D11CaptureFrame held{nullptr};
+        Dots dots;
         Source(bool screen,HWND game) : desktop(screen), window(screen ? nullptr : game) {}
         Source(const Source&) = delete;
         ~Source() {
             // A lost display can make teardown fail. There is nothing to keep.
             try { arrived.revoke(); } catch (...) {}
+            try { if (held) held.Close(); } catch (...) {}
             try { if (session) session.Close(); } catch (...) {}
             try { if (pool) pool.Close(); } catch (...) {}
         }
@@ -49,8 +104,14 @@ private:
     Size hint{};
     bool hintDesktop{}, target{}, proposed{}, announced{}, lastView{};
     Tick proposedAt{}, nextCheck{}, retryAt{}, lostAt{};
-    unsigned switches{}, failures{}, opens{};
+    unsigned switches{}, failures{}, opens{}, dark{}, fallbacks{}, refused{};
     Tick slowest{};
+    // When the wish for another view began, and how long the last ones took.
+    Tick wishedAt{};
+    std::vector<double> took;
+    // A game that gives no pictures. The desktop is shown for a while instead.
+    HWND mute{};
+    Tick muteUntil{};
 
     bool owned() const {
         DWORD owner{};
@@ -75,7 +136,8 @@ private:
         },reinterpret_cast<LPARAM>(&search));
         return search.best;
     }
-    bool wantsDesktop() const {
+    bool wantsDesktop(Tick t) const {
+        if (mute && window==mute && t<muteUntil) return true;
         if (!owned() || !IsWindowVisible(window) || IsIconic(window)) return true;
         const auto front=GetForegroundWindow();
         // Windows briefly has no foreground window during activation.
@@ -133,6 +195,7 @@ private:
         wchar_t shown[2];
         const bool hidden=GetEnvironmentVariableW(L"VESPER_CURSOR",shown,2)==1 && shown[0]==L'0';
         s->session.IsCursorCaptureEnabled(desktop && !hidden);
+        s->opened=now();
         try {
             if (auto border=s->session.try_as<cap::IGraphicsCaptureSession3>()) border.IsBorderRequired(false);
         } catch (const winrt::hresult_error&) {}
@@ -153,37 +216,91 @@ private:
     }
     void announce() {
         if (announced && lastView==active->desktop) return;
-        if (announced) ++switches;
+        if (announced) {
+            ++switches;
+            // From the change on screen to the first picture of the new view.
+            const double ms=wishedAt ? (now()-wishedAt)*1000./frequency : 0;
+            if (took.size()<4096) took.push_back(ms);
+            fprintf(stderr,"SWITCH %s %.0f\n",active->desktop ? "desktop" : "game",ms);
+        }
         announced=true;
         lastView=active->desktop;
         fprintf(stderr,"%s\n",lastView ? "VIEW_DESKTOP" : "VIEW_GAME");
     }
+    bool same(Source& s,const cap::Direct3D11CaptureFrame& frame) {
+        const auto content=frame.ContentSize();
+        if (content==s.size) return true;
+        // Keep showing the last good frame until a resized source opens.
+        s.stale=true;
+        hint=content;
+        hintDesktop=s.desktop;
+        return false;
+    }
     // Returns false once this source has no more frames to give.
-    bool pull(Source& s,bool promote,DeadlinePicker& picker,size_t& seen) {
+    bool pull(Source& s,DeadlinePicker& picker,size_t& seen) {
         for (int i=0;i<4;++i) {
             auto frame=s.pool.TryGetNextFrame();
             if (!frame) return false;
             const auto acquired=now();
-            const auto content=frame.ContentSize();
-            if (content!=s.size) {
-                // Keep showing the last good frame until a resized source opens.
-                s.stale=true;
-                hint=content;
-                hintDesktop=s.desktop;
-                frame.Close();
-                return false;
-            }
-            if (promote) {
-                promote=false;
-                active=std::move(pending);
-                picker.use(active->gpu,active->desktop);
-                announce();
-            }
-            picker.receive(*active->gpu,frame,seen,frame.SystemRelativeTime().count(),acquired);
+            if (!same(s,frame)) { frame.Close(); return false; }
+            picker.receive(*s.gpu,frame,seen,frame.SystemRelativeTime().count(),acquired);
             frame.Close();
             ++seen;
         }
         return true;
+    }
+    // Whether the waiting source has something to show. A game can be black
+    // while it starts or comes back, and the old view is better than that.
+    bool shows(Source& s,Tick t) {
+        if (s.desktop) return true;
+        // Then it really is a dark scene.
+        if (t-s.first>frequency*7/10) { ++dark; return true; }
+        if (!s.dots.asked()) {
+            const auto access=s.held.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            winrt::com_ptr<ID3D11Texture2D> texture;
+            winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture.put())));
+            s.dots.ask(texture.get(),UINT(s.size.Width),UINT(s.size.Height));
+            return false;
+        }
+        return s.dots.bright().value_or(false);
+    }
+    // The source that waits takes over with its newest frame.
+    void take_over(DeadlinePicker& picker,size_t& seen) {
+        auto& s=*pending;
+        while (auto frame=s.pool.TryGetNextFrame()) {
+            if (s.held) s.held.Close();
+            s.held=nullptr;
+            if (!same(s,frame)) { frame.Close(); return; }
+            s.held=frame;
+            if (!s.first) s.first=now();
+        }
+        const Tick t=now();
+        if (!s.held || !shows(s,t)) return;
+        active=std::move(pending);
+        picker.use(active->gpu,active->desktop);
+        announce();
+        auto frame=std::exchange(active->held,nullptr);
+        picker.receive(*active->gpu,frame,seen,frame.SystemRelativeTime().count(),t);
+        frame.Close();
+        ++seen;
+    }
+    void failed(Tick t) {
+        pending.reset();
+        ++failures;
+        retryAt=t+frequency/2;
+        // The game's last picture must not stay for long.
+        if (!target && ++refused>=3) { refused=0; give_up(t); }
+    }
+    // Show the desktop for a while instead of this game.
+    void give_up(Tick t) {
+        mute=window;
+        muteUntil=t+10*frequency;
+        ++fallbacks;
+        fprintf(stderr,"GAME_SILENT\n");
+        pending.reset();
+        target=proposed=true;
+        wishedAt=t;
+        retryAt=0;
     }
 public:
     SourceSwitch(HWND game,DWORD process,Tick f,int step,int rate,bool relaxed,
@@ -195,7 +312,7 @@ public:
             cap::GraphicsCaptureAccess::RequestAccessAsync(cap::GraphicsCaptureAccessKind::Borderless).get();
         } catch (const winrt::hresult_error&) {}
         locate();
-        target=proposed=wantsDesktop();
+        target=proposed=wantsDesktop(now());
         try { active=open(target); }
         catch (...) {
             if (target) throw;
@@ -218,12 +335,14 @@ public:
     // Follow another game from now on. Its picture appears once it has focus.
     void adopt(HWND game,DWORD process,bool relaxed) {
         window=game; pid=process; gameFirst=relaxed;
+        mute=nullptr;
         lostAt=retryAt=nextCheck=0;
         locate();
     }
     // The game has closed. Stay on the desktop until the next one.
     void leave() {
         window=nullptr; pid=0;
+        if (!target) wishedAt=now();
         target=proposed=true;
         lostAt=retryAt=nextCheck=0;
     }
@@ -253,11 +372,16 @@ public:
         MONITORINFO info{sizeof(info)};
         if (monitor && active->desktop && !GetMonitorInfoW(monitor,&info)) monitor=nullptr;
         // Ignore focus flickers, such as a tooltip or notification.
-        const bool want=wantsDesktop();
+        const bool want=wantsDesktop(t);
         if (want!=proposed) { proposed=want; proposedAt=t; }
-        if (want!=target && t-proposedAt>=frequency*3/20) { target=want; retryAt=0; }
+        if (want!=target && t-proposedAt>=frequency*3/20) { target=want; retryAt=0; wishedAt=proposedAt; }
         if (matches(*active)) { pending.reset(); return true; }
-        if (pending && matches(*pending)) return true;
+        if (pending && matches(*pending)) {
+            // A held frame may only wait for the graphics card's answer.
+            if (pending->held) SetEvent(signal->event.get());
+            else if (!pending->desktop && t-pending->opened>frequency*3/2) give_up(t);
+            return true;
+        }
         if (t<retryAt) return true;
         retryAt=t+frequency/8;
         pending.reset();
@@ -265,22 +389,28 @@ public:
         try {
             pending=open(target);
             pending->session.StartCapture();
+            refused=0;
         } catch (const winrt::hresult_error&) {
-            pending.reset(); ++failures; retryAt=t+frequency/2;
+            failed(t);
         } catch (const std::runtime_error&) {
-            pending.reset(); ++failures; retryAt=t+frequency/2;
+            failed(t);
         }
         slowest=std::max(slowest,now()-begin);
         return true;
     }
     void drain(DeadlinePicker& picker,size_t& seen) {
-        if (pending) pull(*pending,true,picker,seen);
+        if (pending && !pending->stale) take_over(picker,seen);
         // Leave the signal set if a burst outlasted one bounded pass.
-        if (!active->stale && pull(*active,false,picker,seen)) SetEvent(signal->event.get());
+        if (!active->stale && pull(*active,picker,seen)) SetEvent(signal->event.get());
     }
     void close() { pending.reset(); active.reset(); }
     void report() const {
-        printf("\"view_switches\":%u,\"switch_failures\":%u,\"source_opens\":%u,\"hdr\":%s,\"slowest_switch_ms\":%.2f,",
-               switches,failures,opens,cache[0].hdr||cache[1].hdr ? "true" : "false",slowest*1000.0/frequency);
+        auto all=took;
+        std::sort(all.begin(),all.end());
+        const auto at=[&](double part) { return all.empty() ? 0. : all[size_t((all.size()-1)*part)]; };
+        printf("\"view_switches\":%u,\"switch_failures\":%u,\"switch_fallbacks\":%u,\"dark_views\":%u,\"source_opens\":%u,"
+               "\"hdr\":%s,\"slowest_switch_ms\":%.2f,\"switch_ms\":[%.0f,%.0f,%.0f],",
+               switches,failures,fallbacks,dark,opens,cache[0].hdr||cache[1].hdr ? "true" : "false",
+               slowest*1000.0/frequency,at(0),at(.5),at(1));
     }
 };

@@ -87,12 +87,12 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | T3 | P1 | Clips from other recorders block the timeline while they are converted | fixed: they show after half a second with their first picture and are converted once in the background. HDR keeps its colours |
 | T4 | P1 | A clip that was moved or deleted cannot be linked again | fixed: Studio names it and offers **Find it** and **Look in a folder**. Another video is not accepted |
 | T5 | P1 | Old `Studio-…` videos stay in the Library after they were replaced | fixed: no new ones are made. Earlier ones are ordinary clips, because edits may still use them |
-| S1 | P0 | Trace the switch between desktop and game both ways, and log how long it takes | open |
-| S2 | P0 | No black, frozen, stretched or wrong frames when a game starts, exits, is minimised or changes its size | open |
-| S3 | P0 | Launchers and overlays must not count as games, and quick changes must not flap | open |
-| S4 | P1 | Refresh rate, HDR and monitor changes during a session | open |
-| S5 | P1 | Fall back to the desktop when a game cannot be captured | open |
-| S6 | P1 | The active source must be visible | open |
+| S1 | P0 | Trace the switch between desktop and game both ways, and log how long it takes | fixed: every change is logged with its time (`switches.txt` in the session folder, smallest, middle and largest in its report). About 180 ms each way, 150 ms of which wait for a real change of focus. 16 ms when the game ends |
+| S2 | P0 | No black, frozen, stretched or wrong frames when a game starts, exits, is minimised or changes its size | fixed: the old view stays until the new one has a picture that is not empty. `lab/source_check.py` changes 32 times in 22 s, crashes, minimises and resizes a test game: no black, late or missing pictures |
+| S3 | P0 | Launchers and overlays must not count as games, and quick changes must not flap | fixed: 45 more clients, overlays and tools are known, and focus that is gone within 150 ms changes nothing. A new game is seen after 0.1 s instead of 0.4 s |
+| S4 | P1 | Refresh rate, HDR and monitor changes during a session | fixed in code, manual M4–M6: a change of size, HDR or a lost monitor opens the source again while the last picture stays. Only sizes could be tested here |
+| S5 | P1 | Fall back to the desktop when a game cannot be captured | fixed: a game that gives no picture for 1.5 s, or refuses three times, is replaced by the desktop, and tried again after 10 s. Tested with a window that Windows hides from capture |
+| S6 | P1 | The active source must be visible | fixed: the top of the window names it on every page, and Capture says when a game gives no picture |
 | H1 | P0 | SDR to HDR must work well without NVIDIA: maths, banding, hue, blacks, flicker, HUD text | open |
 | H2 | P1 | Peak brightness, strength and a comparison with the original | open |
 | H3 | P1 | The preview must match the export | open |
@@ -116,9 +116,15 @@ Nothing here is claimed to work until someone has done it.
 | ID | Needs | Steps | Expected |
 | --- | --- | --- | --- |
 | M1 | Ears | Studio, add three clips of your own with **+ Clip**, play across both joins | No gap, click or drift. Lips and shots stay with their sound |
+| M2 | A real game | Start replay on the desktop, open the game from its launcher, play a minute, Alt+Tab five times, close the game, save a clip of each part | The top of the window follows within a quarter of a second. Launcher and splash screen are recorded as desktop. No black or frozen part |
+| M3 | A game in exclusive fullscreen | The same, with fullscreen instead of borderless | As M2. While the game is minimised the desktop is recorded |
+| M4 | A screen that can change its rate | While replay runs in a game, change the refresh rate in Windows, then the resolution in the game | Replay goes on, the clip plays through both changes |
+| M5 | An HDR screen | While replay runs, press Win+Alt+B twice, in a game and on the desktop | Colours in the clip stay right before, between and after |
+| M6 | Two screens | Move the game to the other screen, then unplug or switch off a screen while the desktop is recorded | Replay goes on with the screen that is left |
 
 ## Progress
 
 - **26 December.** Audit written, baselines recorded (`runs/baseline-start.json`).
 - **26 December.** Instant timeline built (`ui/src/strip.rs`, `joined.h`, `studio/line.rs`, `work/line.rs`). Memory with five real clips is that of one (about 116 MB in the check). Found and fixed on the way: exporting the same piece twice failed, the storage limit could recycle a clip that a timeline uses, and Library never found the waveforms that Studio had kept.
 - **26 December.** Profiled recording, the window and exports. The window was the largest cost by far, and is now at rest. The numbers for recording vary with the card's clock speed from run to run, so ranges are given.
+- **26 December.** Switching between desktop and game: timed, tested in quick succession, with a fallback and the source on every page.

@@ -355,6 +355,9 @@ pub(super) struct Recorder {
     last_read: Option<Instant>,
     #[serde(skip)]
     watch: Option<news::Watch>,
+    /// The game gives no pictures. The desktop is recorded instead.
+    #[serde(skip)]
+    silent: bool,
 }
 
 impl Recorder {
@@ -495,6 +498,15 @@ impl Recorder {
     /// The running session's folder, where a stream is asked for.
     pub fn session(&self) -> Option<PathBuf> {
         (self.active && self.id != 0).then(|| self.folder())
+    }
+    /// What is being recorded now, in a few words for the top of the window.
+    pub fn showing(&self) -> String {
+        if self.on_desktop() || self.desktop {
+            return "DESKTOP".into();
+        }
+        // Some titles go on about the graphics interface.
+        let name = self.title().split(['(', '[']).next().unwrap_or_default();
+        short(name.trim(), 24).to_uppercase()
     }
     /// No game is open or selected, and the desktop is recorded instead.
     pub fn on_desktop(&self) -> bool {
@@ -960,6 +972,7 @@ impl Recorder {
     }
     fn apply(&mut self, log: &str) {
         let mut count = 0;
+        self.silent = false;
         let mut refused = String::new();
         let conflict = format!("{} unavailable. Change clip shortcut.", self.hotkey.label());
         let mut reason = "Capture failed. Check GPU and source.";
@@ -975,8 +988,9 @@ impl Recorder {
                     }
                 }
                 s if s.starts_with("preview ") => self.preview_pid = s[8..].parse().unwrap_or(0),
-                "view-game" => self.desktop = false,
+                "view-game" => (self.desktop, self.silent) = (false, false),
                 "view-desktop" => self.desktop = true,
+                "game-silent" => self.silent = true,
                 "game none" => {
                     self.identity = None;
                     self.chosen = None;
@@ -1113,6 +1127,9 @@ impl Recorder {
                 }
                 _ => {}
             }
+        }
+        if self.armed && self.silent && self.status.starts_with("Buffering") {
+            self.status = "The game gives no picture · Recording the desktop".into();
         }
         if self.replay_off && self.status.starts_with("Buffering") {
             self.status = "Recording without replay".into();

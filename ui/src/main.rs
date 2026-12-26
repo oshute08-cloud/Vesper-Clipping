@@ -737,10 +737,14 @@ impl App {
         #[cfg(not(windows))]
         let badge: Option<String> = None;
         let real = cfg!(windows) && self.has_library();
+        #[cfg(windows)]
+        let showing = self.recorder.showing();
+        #[cfg(not(windows))]
+        let showing = String::new();
         let label = if let Some(badge) = &badge {
             badge.as_str()
         } else if self.window_active() {
-            "WINDOW REPLAY"
+            showing.as_str()
         } else if real || self.tab < 2 {
             "LOCAL"
         } else {

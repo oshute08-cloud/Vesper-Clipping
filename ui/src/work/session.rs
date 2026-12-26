@@ -61,6 +61,8 @@ struct State {
     window: String,
     mic: String,
     keys: String,
+    /// The game gives no pictures, so the desktop is shown.
+    silent: String,
     /// The newest snapshot, while the disk does not accept it.
     pending: Option<String>,
 }
@@ -80,7 +82,13 @@ impl State {
         }
         match message {
             "hotkey" | "source" | "gap" => set(&mut self.reason),
-            "view-game" | "view-desktop" => set(&mut self.view),
+            "view-game" | "view-desktop" => {
+                set(&mut self.view);
+                if message == "view-game" {
+                    self.silent.clear();
+                }
+            }
+            "game-silent" => set(&mut self.silent),
             "mic-muted" | "mic-on" => set(&mut self.mic),
             "armed" | "stopping" | "recovering" => set(&mut self.phase),
             _ => match message.split_once(' ') {
@@ -92,6 +100,7 @@ impl State {
                 Some(("game", _)) => {
                     set(&mut self.game);
                     self.window.clear();
+                    self.silent.clear();
                 }
                 Some(("extra-keys", _)) => set(&mut self.keys),
                 _ => {}
@@ -100,7 +109,7 @@ impl State {
         // A bounded snapshot. A long session never grows a log which the
         // window would have to read again on every refresh.
         self.pending = Some(format!(
-            "live {} {}\n{}\n{}\n{message}\n{}\n{}\npreview {}\n{}\n{}\n{}\n{}\n{}\n",
+            "live {} {}\n{}\n{}\n{message}\n{}\n{}\npreview {}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.saved,
             self.latest,
             self.phase,
@@ -112,7 +121,8 @@ impl State {
             self.game,
             self.window,
             self.mic,
-            self.keys
+            self.keys,
+            self.silent
         ));
     }
     fn flush(&mut self, folder: &Path) {
@@ -271,6 +281,16 @@ fn send(pipe: &Control, data: &[u8]) -> bool {
 }
 
 impl Session {
+    /// One line in the session's own log of switches.
+    fn log(&self, line: &str) {
+        let file = self.folder.join("switches.txt");
+        // A session of days stays small too.
+        if fs::metadata(&file).is_ok_and(|m| m.len() > 1 << 18) {
+            return;
+        }
+        let file = fs::OpenOptions::new().create(true).append(true).open(file);
+        let _ = file.and_then(|mut f| writeln!(f, "{line}"));
+    }
     fn event(&self, message: &str) {
         self.extras.hear(message);
         if message == "part-failed" {
@@ -543,6 +563,7 @@ impl Session {
             "PART_ON" | "PART_PAUSED" | "PART_TIMED" | "PART_OFF" | "PART_FAILED" | "REPLAY_ON"
             | "REPLAY_OFF" | "VIEW_GAME" | "VIEW_DESKTOP" | "SHOT" | "SHOT_FAILED" | "ARMED"
             | "STOPPING" => self.event(&message.to_ascii_lowercase().replace('_', "-")),
+            "GAME_SILENT" => self.event("game-silent"),
             "GAME_LEFT" => {
                 self.choose(Target::default(), false, String::new());
                 return true;
@@ -565,6 +586,12 @@ impl Session {
                     // The same game replaced its window.
                     self.target.lock().unwrap().window = window;
                     self.event(&format!("window {window}"));
+                } else if let Some(switch) = message.strip_prefix("SWITCH ") {
+                    // How long it took until the other view was there.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |t| t.as_secs());
+                    self.log(&format!("{now} {switch}"));
                 } else if let Some(pid) = message.strip_prefix("GAME_ADOPTED ") {
                     let pid = pid.parse().ok();
                     let mut offer = self.offer.lock().unwrap();
