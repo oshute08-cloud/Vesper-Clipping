@@ -3648,7 +3648,7 @@ impl Studio {
         let seen = area.x_range().expand(1.).contains(x);
         if seen && !playing && !blocked && player::FRAMES.load(Ordering::Relaxed) {
             let middle = x.clamp(area.left() + 40., area.right() - 60.);
-            let tag = Rect::from_center_size(pos2(middle, area.top() + 1.), vec2(136., 21.));
+            let tag = Rect::from_center_size(pos2(middle, area.top() + 2.5), vec2(136., 20.));
             let by = player::stepper(ui, tag, &format!("Frame {}", head as i64 + 1));
             if by != 0 && self.scrub.is_none() {
                 self.nudge(by, true);

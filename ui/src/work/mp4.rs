@@ -314,6 +314,28 @@ fn track(track: &Cursor, movie: i64) -> Done<Option<Stream>> {
     Ok(Some(stream))
 }
 
+/// How wide the picture of a file is for its height, as it is shown. Reads
+/// nothing but the index.
+pub fn shape(path: &Path) -> Option<f32> {
+    let (_, data) = index(&mut fs::File::open(path).ok()?).ok()?;
+    let mut rest = Cursor(&data);
+    while let Some((kind, body)) = rest.next().ok()? {
+        if &kind != b"trak" {
+            continue;
+        }
+        let (version, mut head) = body.need(&[b"tkhd"]).ok()?.full().ok()?;
+        head.take(if version == 1 { 48 } else { 36 }).ok()?;
+        let first = head.word().ok()?;
+        head.take(32).ok()?;
+        // Sixteen bits each before and after the point. Sound has no size.
+        let (w, h) = (head.word().ok()? as f32, head.word().ok()? as f32);
+        if w > 0. && h > 0. {
+            return Some(if first == 0 { h / w } else { w / h });
+        }
+    }
+    None
+}
+
 /// The video and sound streams of a file, in order.
 pub fn read(path: &Path) -> Done<Vec<Stream>> {
     let (_, data) = index(&mut fs::File::open(path)?)?;

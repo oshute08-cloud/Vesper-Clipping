@@ -17,6 +17,19 @@ impl Flight {
         self.from = self.last.map(|r| (r, ctx.input(|i| i.time)));
         ctx.request_repaint();
     }
+    /// Come from this place on the screen, whatever was there before.
+    pub fn from_place(&mut self, ctx: &Context, from: Rect) {
+        let screen = ctx.screen_rect();
+        let size = screen.size().max(Vec2::splat(1.));
+        self.last = Some(Rect::from_min_max(
+            ((from.min - screen.min) / size).to_pos2(),
+            ((from.max - screen.min) / size).to_pos2(),
+        ));
+        self.start(ctx);
+    }
+    pub fn flying(&self) -> bool {
+        self.from.is_some()
+    }
     pub fn place(&mut self, ctx: &Context, goal: Rect) -> Rect {
         self.in_space(ctx, goal, ctx.screen_rect(), true)
     }

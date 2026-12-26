@@ -83,6 +83,7 @@ pub fn drag(owner: usize, files: &[PathBuf]) -> bool {
 
 /// Enough for a card in the Library.
 pub const SMALL: (u32, u32) = (480, 270);
+pub const SMALL_UPRIGHT: (u32, u32) = (304, 540);
 /// A picture of a video, no larger than this, and its length in seconds.
 pub fn thumbnail(path: &Path, (width, height): (u32, u32)) -> (Option<ColorImage>, f64) {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -252,6 +253,10 @@ pub struct Player {
     /// How much of the kept picture lies over the current one.
     pub veil: f32,
     flight: motion::Flight,
+    /// The picture of its tile in Library, to show until the first frame.
+    cover: Option<TextureHandle>,
+    /// Where its picture was drawn last, on the screen.
+    pub shown_at: Rect,
     pub path: PathBuf,
     /// How loud the Library plays, from zero to one, and what the engine was
     /// told. Only for listening: no clip or export changes.
@@ -414,6 +419,8 @@ impl Player {
             volume: Self::usual_volume(),
             told: None,
             flight: motion::Flight::default(),
+            cover: None,
+            shown_at: Rect::NOTHING,
             position: 0.,
             read: Instant::now(),
             beat: Beat::new(),
@@ -802,6 +809,14 @@ impl Player {
     }
     /// Draw the frame inside `area`, keeping its shape. Returns its place on
     /// the screen, which the glass needs to line up its refraction.
+    /// Grow out of a tile at this place on the screen, which shows `cover`.
+    pub fn grow(&mut self, ctx: &Context, from: Rect, cover: TextureHandle) {
+        self.flight.from_place(ctx, from);
+        self.cover = Some(cover);
+    }
+    pub fn cover(&self) -> Option<TextureHandle> {
+        self.cover.clone()
+    }
     fn paint(&mut self, ui: &Ui, area: Rect) -> Rect {
         let map = ui
             .ctx()
@@ -812,11 +827,14 @@ impl Player {
         {
             self.placed = map * slot;
         }
-        let Some(picture) = self.picture else {
+        // Its first frame takes a moment. The tile's picture is the same clip.
+        let cover = self.cover.as_ref().map(|c| (c.id(), c.size_vec2()));
+        let picture = self.picture.map(|p| (p.sharp, p.size));
+        let Some((texture, size)) = picture.or(cover) else {
             return map * slot;
         };
-        let fit = (slot.width() / picture.size.x).min(slot.height() / picture.size.y);
-        let mut video = Rect::from_center_size(slot.center(), picture.size * fit);
+        let fit = (slot.width() / size.x).min(slot.height() / size.y);
+        let mut video = Rect::from_center_size(slot.center(), size * fit);
         // Absorb rounding, which would leave a hairline at the screen edge.
         if (video.width() - slot.width()).abs() < 1.5
             && (video.height() - slot.height()).abs() < 1.5
@@ -824,10 +842,17 @@ impl Player {
             video = slot;
         }
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
-        ui.painter().add(
-            epaint::RectShape::filled(video, if self.fullscreen { 0 } else { 14 }, Color32::WHITE)
-                .with_texture(picture.sharp, whole),
-        );
+        let radius = if self.fullscreen { 0 } else { 14 };
+        let shape = |r| epaint::RectShape::filled(r, radius, Color32::WHITE);
+        self.shown_at = map * video;
+        if self.flight.flying() && cover.is_some() && !self.fullscreen {
+            // Over both pages, which fade into each other meanwhile.
+            let layer = LayerId::new(Order::Foreground, Id::new("clip-grows"));
+            let painter = ui.ctx().layer_painter(layer);
+            painter.add(shape(map * video).with_texture(texture, whole));
+        } else {
+            ui.painter().add(shape(video).with_texture(texture, whole));
+        }
         map * video
     }
     /// The frame on screen, for showing parts of it elsewhere.

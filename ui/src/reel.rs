@@ -422,7 +422,12 @@ struct Film {
 /// Frames of each scene, and the time between two of them.
 const FRAMES: usize = 9;
 const PACE: f64 = 0.045;
-const SCENES: [&str; 6] = [
+const SCENES: [&str; 11] = [
+    "wide-open",
+    "wide-close",
+    "upright-open",
+    "upright-close",
+    "export-ask",
     "settings-open",
     "settings-close",
     "mixer-open",
@@ -446,6 +451,15 @@ impl App {
             })
         });
         film.drawn += 1;
+        // `VESPER_REVIEW_ONLY=wide-open,wide-close` films only those.
+        if let Ok(only) = std::env::var("VESPER_REVIEW_ONLY") {
+            while SCENES
+                .get(film.step / FRAMES)
+                .is_some_and(|s| !only.split(',').any(|o| o == *s))
+            {
+                film.step += FRAMES;
+            }
+        }
         ctx.style_mut(|s| s.animation_time = 0.16);
         let (scene, frame) = (film.step / FRAMES, film.step % FRAMES);
         if let Some(image) = shot {
@@ -456,6 +470,9 @@ impl App {
                 .expect("write film frame");
             film.step += 1;
             film.pending = false;
+            if let Some(lib) = &mut self.shelf {
+                lib.posed = None;
+            }
             // Let one scene settle before the next.
             if frame + 1 == FRAMES {
                 film.clock += 2.;
@@ -463,10 +480,31 @@ impl App {
             } else {
                 film.clock += PACE;
             }
+        } else if scene < SCENES.len()
+            && frame == 0
+            && (self.tab != 1
+                || (self.shelf.as_ref()).is_some_and(|l| l.player.is_some() || l.images() < 4))
+            && matches!(SCENES[scene], "wide-open" | "upright-open")
+        {
+            // The clips and their pictures come first.
+            self.tab = 1;
+            film.drawn = 20;
+            if let Some(lib) = &mut self.shelf {
+                lib.player = None;
+            }
         } else if film.drawn > 40 && !film.pending && scene < SCENES.len() {
             if frame == 0 {
                 let press = |ctx: &Context, r: Rect| bloom::pressed_at(ctx, r);
+                let lib = self.shelf.as_mut().unwrap();
                 match SCENES[scene] {
+                    "wide-open" => lib.posed = lib.example(false),
+                    "upright-open" => lib.posed = lib.example(true),
+                    "wide-close" | "upright-close" => lib.close_softly(ctx),
+                    "export-ask" => {
+                        self.tab = 3;
+                        press(ctx, rect(916., 380., 240., 44.));
+                        self.desk.sure = Some((false, "Rocket League".into()));
+                    }
                     "settings-open" => self.settings = true,
                     "settings-close" => self.settings = false,
                     "mixer-open" => {
@@ -480,6 +518,9 @@ impl App {
                         self.confirm_stop = true;
                     }
                     _ => self.confirm_stop = false,
+                }
+                if SCENES[scene] == "settings-open" {
+                    self.desk.sure = None;
                 }
             }
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));

@@ -1,10 +1,10 @@
 use super::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver},
     },
     time::SystemTime,
@@ -15,6 +15,8 @@ mod chooser;
 pub use chooser::{Chooser, Verdict};
 #[path = "picking.rs"]
 mod picking;
+#[path = "shelf.rs"]
+mod shelf;
 
 pub(super) fn settings() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("Windows local application data"))
@@ -144,6 +146,16 @@ struct Poster {
     /// Hundreds of kilobytes. It stays while another page is open.
     small: Option<Small>,
 }
+/// A clip that was closed, on its way back into its tile.
+struct Return {
+    path: PathBuf,
+    picture: TextureHandle,
+    from: Rect,
+    at: f64,
+    /// Where its tile is, once that was drawn.
+    to: Option<Rect>,
+}
+const RETURN: f64 = 0.28;
 #[derive(Clone)]
 struct Clip {
     path: PathBuf,
@@ -151,6 +163,20 @@ struct Clip {
     modified: SystemTime,
     bytes: u64,
     id: String,
+    /// How wide it is for its height.
+    shape: f32,
+}
+/// The shapes of clips seen so far, by their id. Reading one takes a moment.
+static SHAPES: Mutex<BTreeMap<String, f32>> = Mutex::new(BTreeMap::new());
+fn shape_of(path: &Path, id: &str) -> f32 {
+    if let Some(shape) = SHAPES.lock().unwrap().get(id) {
+        return *shape;
+    }
+    let shape = work::mp4::shape(path)
+        .filter(|s| (0.2..5.).contains(s))
+        .unwrap_or(shelf::WIDE);
+    SHAPES.lock().unwrap().insert(id.into(), shape);
+    shape
 }
 impl Clip {
     /// `metadata` comes with a folder listing, without opening the file.
@@ -194,6 +220,7 @@ impl Clip {
                 .as_nanos()
         );
         Some(Self {
+            shape: shape_of(&path, &id),
             path,
             title,
             modified,
@@ -280,6 +307,9 @@ pub struct Library {
     pub owner: usize,
     pub player: Option<player::Player>,
     parked: Option<player::Parked>,
+    returning: Option<Return>,
+    /// Press this tile, for renders.
+    pub posed: Option<usize>,
     earlier: bool,
     first: bool,
     clips: Vec<Clip>,
@@ -431,6 +461,8 @@ impl Library {
             owner: 0,
             player: None,
             parked: None,
+            returning: None,
+            posed: None,
             earlier: false,
             first,
             clips: vec![],
@@ -690,10 +722,15 @@ impl Library {
     fn poster(&mut self, ui: &Ui, index: usize, r: Rect) -> Option<TextureId> {
         let clip = &self.clips[index];
         let wide = r.width() * ui.ctx().pixels_per_point();
-        let size = if wide > 1300. {
+        let (long, short) = if wide > 1300. {
             (1920, 1080)
         } else {
             (1280, 720)
+        };
+        let size = if clip.shape < 1. {
+            (short, long)
+        } else {
+            (long, short)
         };
         let fits = |p: &Poster| p.id == clip.id && p.size.0 >= size.0;
         if !self.poster.as_ref().is_some_and(fits) {
@@ -799,7 +836,46 @@ impl Library {
     pub fn images(&self) -> usize {
         self.previews.values().filter(|(t, _)| t.is_some()).count()
     }
+    /// Open a clip, which grows out of its tile.
+    fn open_from(&mut self, ui: &Ui, path: PathBuf, id: &str, r: Rect) {
+        self.open(path);
+        let picture = self.previews.get(id).and_then(|(t, _)| t.clone());
+        if let (Some(movie), Some(picture)) = (&mut self.player, picture) {
+            let map = ui.ctx().layer_transform_to_global(ui.layer_id());
+            // The picture can be smaller than its tile.
+            let size = picture.size_vec2();
+            let same = (0.7..1.45).contains(&(size.x / size.y / r.aspect_ratio()));
+            let fit = (r.width() / size.x).min(r.height() / size.y);
+            let r = if same {
+                r
+            } else {
+                Rect::from_center_size(r.center(), size * fit)
+            };
+            movie.grow(ui.ctx(), map.unwrap_or_default() * r, picture);
+        }
+    }
+    /// Draw a closed clip shrinking into its tile.
+    fn come_back(&mut self, ctx: &Context) {
+        let Some(back) = &self.returning else {
+            return;
+        };
+        let t = ((ctx.input(|i| i.time) - back.at) / RETURN) as f32;
+        let (Some(to), true) = (back.to, t < 1. && ctx.style().animation_time > 0.) else {
+            self.returning = None;
+            return;
+        };
+        ctx.request_repaint();
+        let p = t * t * (3. - 2. * t);
+        let layer = LayerId::new(Order::Foreground, Id::new("clip-returns"));
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        let tint = Color32::WHITE.gamma_multiply(((1. - t) * 5.).min(1.));
+        ctx.layer_painter(layer).add(
+            epaint::RectShape::filled(bloom::between(back.from, to, p), 14, tint)
+                .with_texture(back.picture.id(), whole),
+        );
+    }
     pub fn open(&mut self, path: PathBuf) {
+        self.returning = None;
         self.parked = None;
         self.error.clear();
         self.parts = if path.parent() == Some(&self.root) {
@@ -1162,7 +1238,7 @@ impl Library {
                 movie.signs = self.details.signs(&clip.id, &clip.path);
             }
             if movie.show(ui, &title, side, blocked) {
-                self.player = None;
+                self.close_softly(ui.ctx());
                 self.typing = None;
                 self.sure = None;
             } else if !blocked
@@ -1232,17 +1308,8 @@ impl Library {
         let loaded = tween(ui, key_id.with(("loaded", &id)), ready);
         if let Some((texture, seconds)) = self.previews.get(&id) {
             if let Some(t) = texture {
-                let size = t.size_vec2();
-                let fraction = (size.x / size.y) / (r.width() / r.height());
-                let uv = Rect::from_center_size(
-                    pos2(0.5, 0.5),
-                    vec2((1. / fraction).min(1.), fraction.min(1.)) * (1. - 0.044 * hover),
-                );
-                Image::new(t)
-                    .uv(uv)
-                    .tint(Color32::from_white_alpha((loaded * 255.) as u8))
-                    .corner_radius(16)
-                    .paint_at(ui, r);
+                let tint = Color32::from_white_alpha((loaded * 255.) as u8);
+                fitted(ui, r, (t.id(), t.size_vec2()), hover, tint);
             }
             if *seconds > 0. {
                 length = clock(*seconds as f32);
@@ -1254,13 +1321,8 @@ impl Library {
                     (self.poster.as_ref()).and_then(|p| Some(p.texture.as_ref()?.size_vec2()));
                 if let (Some(texture), Some(size)) = (sharp, size) {
                     // The same picture, so it simply comes into focus.
-                    let shape = r.width() / r.height();
-                    let fraction = size.x / size.y / shape;
-                    let part = vec2((1. / fraction).min(1.), fraction.min(1.));
-                    let uv = Rect::from_center_size(pos2(0.5, 0.5), part * (1. - 0.044 * hover));
                     let tint = Color32::from_white_alpha((clear * 255.) as u8);
-                    ui.painter()
-                        .add(epaint::RectShape::filled(r, 16, tint).with_texture(texture, uv));
+                    fitted(ui, r, (texture, size), hover, tint);
                 }
             }
         } else if self.pending.is_none() {
@@ -1270,8 +1332,13 @@ impl Library {
             let ctx = ui.ctx().clone();
             self.pending = Some(rx);
             let small = self.small.get(&id).cloned();
+            let size = if clip.shape < 1. {
+                player::SMALL_UPRIGHT
+            } else {
+                player::SMALL
+            };
             self.pictures.run(move || {
-                let (image, duration, small) = thumbnail(&path, player::SMALL, small);
+                let (image, duration, small) = thumbnail(&path, size, small);
                 let _ = tx.send((key, image, duration, small));
                 ctx.request_repaint();
             });
@@ -1291,6 +1358,11 @@ impl Library {
             response.hovered() || response.has_focus(),
         );
         let r = r.translate(vec2(0., -2.0 * hover));
+        if let Some(back) = self.returning.as_mut().filter(|b| b.path == clip.path) {
+            let map = ui.ctx().layer_transform_to_global(ui.layer_id());
+            // Never over the bar above the clips.
+            back.to = Some(map.unwrap_or_default() * r);
+        }
         let length = self.cover(ui, index, r, hover, response.id);
         ui.painter().rect_stroke(
             r,
@@ -1358,16 +1430,19 @@ impl Library {
                 WHITE,
             );
             if response.clicked() {
-                self.open(clip.path.clone());
+                self.open_from(ui, clip.path.clone(), &id, r);
             }
             return;
         }
+        // A narrow tile has its button one line lower.
+        let narrow = r.width() < 250.;
+        let beside = if narrow { 6. } else { 106. };
         text(
             ui,
             r.left() + 3.,
             r.bottom() + 18.,
-            recorder::short(&title, ((r.width() - 106.) / 10.) as usize),
-            18.,
+            recorder::short(&title, ((r.width() - beside) / 9.4) as usize),
+            if narrow { 16. } else { 18. },
             WHITE,
         );
         let facts = match self.details.suggestion(&id) {
@@ -1382,7 +1457,10 @@ impl Library {
             ui,
             r.left() + 3.,
             r.bottom() + 41.,
-            recorder::short(&facts, ((r.width() - 106.) / 7.6) as usize),
+            recorder::short(
+                &facts,
+                ((r.width() - if narrow { 70. } else { 106. }) / 7.6) as usize,
+            ),
             15.,
             MUTED,
         );
@@ -1392,15 +1470,36 @@ impl Library {
         let favorite = self.favorites.contains(&id);
         if button(
             ui,
-            rect(r.right() - 92., r.bottom() + 7., 92., 36.),
+            if narrow {
+                rect(r.right() - 62., r.bottom() + 28., 62., 28.)
+            } else {
+                rect(r.right() - 92., r.bottom() + 7., 92., 36.)
+            },
             if favorite { "Starred" } else { "Star" },
             favorite,
         ) {
             self.star(&id);
         }
-        if response.clicked() {
-            self.open(self.clips[index].path.clone());
+        if response.clicked() || self.posed == Some(index) {
+            self.open_from(ui, clip.path.clone(), &id, r);
         }
+    }
+    /// One of the first clips with this shape, for renders.
+    pub fn example(&self, upright: bool) -> Option<usize> {
+        (1..self.clips.len()).find(|i| (self.clips[*i].shape < 1.) == upright)
+    }
+    /// Close the open clip, which goes back into its tile.
+    pub fn close_softly(&mut self, ctx: &Context) {
+        let Some(movie) = self.player.take() else {
+            return;
+        };
+        self.returning = movie.cover().map(|picture| Return {
+            path: movie.path.clone(),
+            picture,
+            from: movie.shown_at,
+            at: ctx.input(|i| i.time),
+            to: None,
+        });
     }
     /// Clips that match the search, game and favourites, in the chosen order.
     fn matches(&self, query: &str, favorites: bool) -> Vec<usize> {
@@ -1648,8 +1747,9 @@ impl Library {
             let delta = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
             self.scroll = (self.scroll - delta / screen.scaling).max(0.);
         }
-        let width = (viewport.width() - 12.) / cols as f32;
-        let height = ((width - 16.) * 9. / 16.).clamp(170., 345.) + 69.;
+        let shapes: Vec<_> = ids.iter().map(|&i| self.clips[i].shape).collect();
+        let lines = shelf::lines(&shapes, viewport.width() - 12., cols);
+        let total = lines.last().map_or(0., |l| l.top + l.height + shelf::WORDS);
         self.unload_poster();
         let mut body = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt("clip-scroll"));
         body.set_clip_rect(viewport.intersect(ui.clip_rect()));
@@ -1657,27 +1757,59 @@ impl Library {
         let view = ScrollArea::vertical()
             .auto_shrink([false, false])
             .vertical_scroll_offset(self.scroll)
-            .show_rows(&mut body, height, ids.len().div_ceil(cols), |ui, rows| {
-                let first = rows.start * cols;
-                let end = (rows.end * cols).min(ids.len());
-                let visible = &ids[first.min(end)..end];
-                if self.previews.len() > 36 {
+            .show_viewport(&mut body, |ui, shown| {
+                ui.set_height(total);
+                let near = |l: &&shelf::Line| {
+                    l.top < shown.max.y && l.top + l.height + shelf::WORDS > shown.min.y
+                };
+                let seen: Vec<_> = lines.iter().filter(near).collect();
+                let visible = match (seen.first(), seen.last()) {
+                    (Some(a), Some(b)) => &ids[a.clips.start..b.clips.end],
+                    _ => &[],
+                };
+                if self.previews.len() > 48 {
                     self.previews
                         .retain(|key, _| visible.iter().any(|&i| self.clips[i].id == *key));
                 }
-                let top = ui.cursor().top();
-                for (j, &index) in visible.iter().enumerate() {
-                    let r = rect(
-                        25. + (j % cols) as f32 * width,
-                        top + 5. + (j / cols) as f32 * height,
-                        width - 16.,
-                        height - 69.,
-                    );
-                    ui.push_id(index, |ui| self.tile(ui, index, r, false));
+                let top = ui.min_rect().top() + 5.;
+                for line in seen {
+                    for (i, r) in shelf::tiles(line, &shapes, 25., top + line.top) {
+                        let index = ids[i];
+                        ui.push_id(index, |ui| self.tile(ui, index, r, false));
+                    }
                 }
             });
         self.scroll = view.state.offset.y;
+        self.come_back(ui.ctx());
     }
+}
+
+/// A clip's picture in a tile. One of nearly the same shape fills it. Another
+/// shape is shown whole, over a dim copy that fills the rest.
+fn fitted(ui: &Ui, r: Rect, (texture, size): (TextureId, Vec2), hover: f32, tint: Color32) {
+    let fraction = size.x / size.y / r.aspect_ratio();
+    let zoom = 1. - 0.044 * hover;
+    let filling = Rect::from_center_size(
+        pos2(0.5, 0.5),
+        vec2((1. / fraction).min(1.), fraction.min(1.)) * zoom,
+    );
+    let put = |r: Rect, radius: u8, tint: Color32, uv: Rect| {
+        ui.painter()
+            .add(epaint::RectShape::filled(r, radius, tint).with_texture(texture, uv));
+    };
+    if (0.7..1.45).contains(&fraction) {
+        put(r, 16, tint, filling);
+        return;
+    }
+    put(
+        r,
+        16,
+        Color32::from_gray(70).gamma_multiply(f32::from(tint.a()) / 255.),
+        filling,
+    );
+    let inner = r.size() * vec2(fraction.min(1.), (1. / fraction).min(1.));
+    let whole = Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(1.));
+    put(Rect::from_center_size(r.center(), inner), 0, tint, whole);
 }
 
 fn select_root(dir: &Path, config: &Path) -> io::Result<()> {
@@ -1704,6 +1836,7 @@ mod tests {
                 id,
                 bytes: 1,
                 modified: SystemTime::now(),
+                shape: shelf::WIDE,
             });
         }
         app.shelf = Some(lib);
@@ -1741,6 +1874,7 @@ mod tests {
             id: name.into(),
             bytes,
             modified: SystemTime::now() - Duration::from_secs(age),
+            shape: shelf::WIDE,
         }
     }
     #[test]
