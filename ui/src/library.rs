@@ -661,7 +661,7 @@ impl Library {
         self.cleaning = Some(rx);
         let ctx = ctx.clone();
         self.files.run(move || {
-            let moved = old.iter().take_while(|p| details::recycle(p)).count();
+            let moved = old.iter().take_while(|p| studio::discard(p)).count();
             let _ = tx.send(moved);
             ctx.request_repaint();
         });

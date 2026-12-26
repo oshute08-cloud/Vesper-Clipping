@@ -5,7 +5,10 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 unsafe extern "C" {
@@ -126,36 +129,73 @@ pub fn compact() {
     unsafe { vesper_compact() }
 }
 const SPEEDS: [f64; 6] = [0.25, 0.5, 1., 1.25, 1.5, 2.];
-/// Pointer travel per frame while dragging slowly, in design points.
-const FINE: f32 = 7.;
+/// Show the number of the frame at the playhead, with buttons beside it.
+pub static FRAMES: AtomicBool = AtomicBool::new(true);
 
-/// Timeline drag. A quick drag keeps the handle under the pointer. A slow one
-/// moves single frames, so the handle trails the pointer until it speeds up.
+/// Timeline drag. The playhead is always under the pointer.
 pub(super) struct Scrub {
     pub frame: f64,
-    pub x: f32,
-    pub speed: f32,
     pub resume: bool,
 }
 impl Scrub {
     /// `frames` is the clip length and `x` the pointer from the track start.
-    pub fn drag(&mut self, x: f32, width: f32, frames: f64, dt: f32) {
-        let dt = dt.clamp(0.001, 0.1);
-        let moved = x - self.x;
-        self.x = x;
-        self.speed += (moved.abs() / dt - self.speed) * (1. - (-dt / 0.07).exp());
-        let t = ((self.speed - 110.) / 330.).clamp(0., 1.);
-        let coarse = f64::from(t * t * (3. - 2. * t));
-        let whole = frames / f64::from(width);
-        let fine = whole.min(1. / f64::from(FINE));
-        self.frame += f64::from(moved) * (fine + (whole - fine) * coarse);
-        let under = f64::from(x) * whole;
-        self.frame += (under - self.frame) * coarse * (1. - (-f64::from(dt) * 22.).exp());
-        self.frame = self.frame.clamp(0., (frames - 1.).max(0.));
+    pub fn at(x: f32, width: f32, frames: f64) -> f64 {
+        (f64::from(x / width) * frames).clamp(0., (frames - 1.).max(0.))
     }
-    fn fine(&self) -> bool {
-        self.speed < 275.
+}
+/// A pill with words between two buttons for one frame back and forward. They
+/// repeat while they are held. Gives how far to go.
+pub(super) fn stepper(ui: &Ui, r: Rect, words: &str) -> i64 {
+    surface(ui, r, (r.height() * 0.5) as u8, Surface::Bar);
+    let font = FontId::proportional((r.height() * 0.55).min(16.));
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, words, font, WHITE);
+    // Clicks between the buttons must not move the playhead underneath.
+    let id = ui.id().with("stepper");
+    ui.interact(r, id, Sense::click());
+    let now = ui.input(|i| i.time);
+    let mut by = 0;
+    for (label, side) in [("One frame back", -1), ("One frame forward", 1)] {
+        let half = r.height() * 0.5;
+        let x = if side < 0 {
+            r.left() + half
+        } else {
+            r.right() - half
+        };
+        let place = Rect::from_center_size(pos2(x, r.center().y), Vec2::splat(r.height() - 2.));
+        let hit = ui
+            .interact(place.expand(2.), id.with(side), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        let hover = tween(ui, hit.id.with("hover"), hit.hovered());
+        let fill = Color32::from_white_alpha((46. * hover) as u8);
+        ui.painter().circle_filled(place.center(), half - 1., fill);
+        let (c, d) = (place.center(), half * 0.34 * side as f32);
+        let ink = Stroke::new(1.7_f32, Color32::from_gray((205. + 50. * hover) as u8));
+        let tip = c + vec2(d * 0.6, 0.);
+        for y in [-1., 1.] {
+            let end = c + vec2(-d * 0.6, y * d.abs() * 1.15);
+            ui.painter().line_segment([tip, end], ink);
+        }
+        // When it was pressed, and the steps since.
+        let held = hit.id.with("held");
+        if hit.is_pointer_button_down_on() {
+            let (since, done) = ui
+                .data(|d| d.get_temp::<(f64, i64)>(held))
+                .unwrap_or((now, 0));
+            let wanted = 1 + ((now - since - 0.35).max(0.) * 14.) as i64;
+            by += side * (wanted - done);
+            ui.data_mut(|d| d.insert_temp(held, (since, wanted)));
+            ui.ctx().request_repaint();
+        } else {
+            ui.data_mut(|d| d.remove::<(f64, i64)>(held));
+            if hit.clicked() && !hit.is_pointer_button_down_on() && hit.has_focus() {
+                // From the keyboard.
+                by += side;
+            }
+        }
     }
+    by
 }
 
 /// How long one draw of the window takes. Often the display sets that, but the
@@ -1195,25 +1235,14 @@ impl Player {
         let held = response.is_pointer_button_down_on() && !blocked && self.duration > 0.;
         if held && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let x = pos.x_in(ui) - track.left();
+            let frame = Scrub::at(x, track.width(), frames);
             if let Some(scrub) = &mut self.scrub {
-                scrub.drag(x, track.width(), frames, ui.input(|i| i.stable_dt));
+                scrub.frame = frame;
             } else {
                 let resume = self.state == 2 || self.resume;
                 self.resume = false;
                 self.command(0, 0.);
-                // Picking up the handle keeps the current frame.
-                let current = self.aim.unwrap_or(self.shown) as f64;
-                let grabbed = (place(current) - track.left() - x).abs() < 12.;
-                self.scrub = Some(Scrub {
-                    frame: if grabbed {
-                        current + 0.5
-                    } else {
-                        f64::from(x / track.width()).clamp(0., 1.) * (frames - 1.)
-                    },
-                    x,
-                    speed: 0.,
-                    resume,
-                });
+                self.scrub = Some(Scrub { frame, resume });
             }
             let target = self.scrub.as_ref().unwrap().frame as i64;
             if self.aim.or(self.sent.map(|s| s.0)).unwrap_or(self.shown) != target {
@@ -1302,23 +1331,21 @@ impl Player {
         ] {
             p.text(pos2(x, y), align, clock(value), small.clone(), WHITE);
         }
-        if let Some(scrub) = &self.scrub {
-            let x = at.clamp(bar.left() + 118., bar.right() - 118.);
-            let tip = Rect::from_center_size(pos2(x, bar.top() - 30.), vec2(220., 38.));
-            surface(ui, tip, 19, Surface::Bar);
-            ui.painter().text(
-                tip.center(),
-                Align2::CENTER_CENTER,
-                format!(
-                    "{}.{:02}   ·   Frame {}{}",
-                    clock(seconds),
-                    (seconds.fract() * 100.) as u32,
-                    frame as i64 + 1,
-                    if scrub.fine() { "" } else { "  »" }
-                ),
-                FontId::proportional(16.),
-                WHITE,
+        let still = self.state != 2 && !self.resume && self.duration > 0.;
+        let dragged = self.scrub.is_some();
+        if dragged || (still && !blocked && !self.speeds && FRAMES.load(Ordering::Relaxed)) {
+            let x = at.clamp(bar.left() + 150., bar.right() - 150.);
+            let tip = Rect::from_center_size(pos2(x, bar.top() - 30.), vec2(284., 38.));
+            let words = format!(
+                "{}.{:02}   ·   Frame {}",
+                clock(seconds),
+                (seconds.fract() * 100.) as u32,
+                frame as i64 + 1
             );
+            let by = stepper(ui, tip, &words);
+            if by != 0 && !dragged {
+                self.step(by);
+            }
         }
     }
 }
@@ -1377,21 +1404,6 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    fn drag(speed: f32, seconds: f32) -> (Scrub, f32) {
-        // A 60 second clip at 120 fps on a 1000 point timeline.
-        let mut scrub = Scrub {
-            frame: 3600.5,
-            x: 500.,
-            speed: 0.,
-            resume: false,
-        };
-        let steps = (seconds * 120.) as i32;
-        for i in 1..=steps {
-            let x = 500. + speed * i as f32 / 120.;
-            scrub.drag(x, 1000., 7200., 1. / 120.);
-        }
-        (scrub, 500. + speed * seconds)
-    }
     #[test]
     fn a_trial_measures_how_fast_the_window_draws() {
         let mut beat = Beat::new();
@@ -1452,32 +1464,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn slow_timeline_drag_moves_single_frames() {
-        let (scrub, _) = drag(35., 1.);
-        assert_eq!(scrub.frame as i64, 3605);
-        assert!(scrub.fine());
-        let (scrub, _) = drag(-35., 1.);
-        assert_eq!(scrub.frame as i64, 3595);
-    }
-    #[test]
-    fn quick_timeline_drag_follows_the_pointer() {
-        let (scrub, x) = drag(700., 0.6);
-        assert!((scrub.frame / 7.2 - f64::from(x)).abs() < 3.);
-        assert!(!scrub.fine());
+    fn the_playhead_is_under_the_pointer() {
+        // A minute at 120 fps on a timeline of 1000 points.
+        for x in [0., 1., 250., 500.5, 999.] {
+            let frame = Scrub::at(x, 1000., 7200.);
+            assert!((frame / 7.2 - f64::from(x)).abs() < 0.01, "{x} {frame}");
+        }
         // Never leaves the clip.
-        let (scrub, _) = drag(2000., 1.);
-        assert_eq!(scrub.frame, 7199.);
-    }
-    #[test]
-    fn short_clips_never_drag_coarser_than_the_pointer() {
-        let mut scrub = Scrub {
-            frame: 5.,
-            x: 100.,
-            speed: 0.,
-            resume: false,
-        };
-        scrub.drag(150., 1000., 50., 0.1);
-        assert!(scrub.frame <= 7.6);
+        assert_eq!(Scrub::at(-40., 1000., 7200.), 0.);
+        assert_eq!(Scrub::at(1400., 1000., 7200.), 7199.);
     }
     #[test]
     #[ignore = "Windows desktop and a video by lab/colour_check.py"]

@@ -207,7 +207,7 @@ impl Library {
         let ctx = ctx.clone();
         // Windows can take a while, above all on another drive.
         self.files.run(move || {
-            let stay = paths.into_iter().filter(|p| !details::recycle(p)).collect();
+            let stay = paths.into_iter().filter(|p| !studio::discard(p)).collect();
             let _ = tx.send(stay);
             ctx.request_repaint();
         });

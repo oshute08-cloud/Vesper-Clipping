@@ -28,6 +28,18 @@ pub(super) struct Swap {
 pub fn waiting(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.saved"))
 }
+/// Move a clip to the Recycle Bin, and its recording along with it if there
+/// is one.
+pub fn discard(clip: &Path) -> bool {
+    let home = library::settings().join("studio");
+    let origin = origin::kept(&home, clip).filter(|o| is_original(&o.source));
+    let gone = details::recycle(clip);
+    if let Some(origin) = origin.filter(|_| gone) {
+        details::recycle(&origin.source);
+        origin::forget(&home, clip);
+    }
+    gone
+}
 fn is_original(path: &Path) -> bool {
     path.parent()
         .and_then(Path::file_name)

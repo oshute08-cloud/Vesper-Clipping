@@ -28,7 +28,7 @@ mod bright;
 mod line;
 mod origin;
 mod save;
-pub use save::{Save, waiting};
+pub use save::{Save, discard, waiting};
 
 /// What an edit needs to know about its recording.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -3620,25 +3620,16 @@ impl Studio {
             self.finish();
         } else if let (true, Some(x)) = (scrubber.is_pointer_button_down_on() && !blocked, pointer)
         {
-            // The shared slow drag works on the whole edit, not just the view.
+            // On the whole edit, not just the part in view.
             let span = area.width() * (total / length) as f32;
             let x = x - area.left() + (start / length * width) as f32;
+            let frame = Scrub::at(x, span, total);
             if let Some(scrub) = &mut self.scrub {
-                scrub.drag(x, span, total, ui.input(|i| i.stable_dt));
+                scrub.frame = frame;
             } else {
                 let resume = playing;
                 self.pause();
-                let near = (x_of(head) - area.left() + (start / length * width) as f32 - x).abs();
-                self.scrub = Some(Scrub {
-                    frame: if near < 9. {
-                        head.floor() + 0.5
-                    } else {
-                        (f64::from(x) * per).clamp(0., total - 1.)
-                    },
-                    x,
-                    speed: 0.,
-                    resume,
-                });
+                self.scrub = Some(Scrub { frame, resume });
             }
             let target = self.scrub.as_ref().unwrap().frame as i64;
             if target != head as i64 {
@@ -3652,6 +3643,16 @@ impl Studio {
         }
         if let Some(at) = wanted {
             self.go(at);
+        }
+        // The number of the frame, on top of the playhead.
+        let seen = area.x_range().expand(1.).contains(x);
+        if seen && !playing && !blocked && player::FRAMES.load(Ordering::Relaxed) {
+            let middle = x.clamp(area.left() + 40., area.right() - 60.);
+            let tag = Rect::from_center_size(pos2(middle, area.top() + 1.), vec2(136., 21.));
+            let by = player::stepper(ui, tag, &format!("Frame {}", head as i64 + 1));
+            if by != 0 && self.scrub.is_none() {
+                self.nudge(by, true);
+            }
         }
 
         // Wheel. Up and down zoom, sideways or Shift moves.

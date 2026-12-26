@@ -41,6 +41,8 @@ pub struct Extras {
     pub webcam: String,
     /// Remember how bright HDR games are, for HDR exports.
     pub light: bool,
+    /// The number of the frame at the playhead, with buttons beside it.
+    pub frames: bool,
 }
 impl Default for Extras {
     fn default() -> Self {
@@ -55,6 +57,7 @@ impl Default for Extras {
             inputs: false,
             webcam: String::new(),
             light: false,
+            frames: true,
         }
     }
 }

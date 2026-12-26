@@ -2478,6 +2478,8 @@ impl App {
                 && !self.settings
                 && self.draft.is_none()
                 && !self.workspace.editing();
+            let frames = self.recorder.extras.frames;
+            player::FRAMES.store(frames, std::sync::atomic::Ordering::Relaxed);
             self.desk.tick(ctx, visible);
             if let Some(lib) = &mut self.shelf {
                 if self.review.is_none() {

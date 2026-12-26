@@ -276,6 +276,13 @@ impl App {
         ) {
             extras.lead = !extras.lead;
         }
+        if rows.switch(
+            "Frame number on the timeline",
+            "Shows where the playhead is, with buttons to move one frame at a time.",
+            extras.frames,
+        ) {
+            extras.frames = !extras.frames;
+        }
         const LENGTHS: [(u32, &str); 4] = [
             (10, "10 seconds"),
             (15, "15 seconds"),

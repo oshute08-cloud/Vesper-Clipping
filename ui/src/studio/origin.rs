@@ -84,6 +84,13 @@ fn located(origin: &Origin, beside: &Path) -> Option<PathBuf> {
             identity(p).is_some_and(|(id, _)| id.rsplit_once(':').map(|v| v.0) == Some(start))
         })
 }
+/// What was remembered about this video.
+pub fn kept(home: &Path, video: &Path) -> Option<Origin> {
+    let name = video.file_name()?.to_str()?;
+    let same = |own: &str| identity(video).is_some_and(|(id, _)| id == own);
+    library::read::<Origin>(&place(home, name))
+        .filter(|o| o.video == name && (o.own.is_empty() || same(&o.own)))
+}
 /// Where a finished video comes from.
 pub fn find(home: &Path, video: &Path) -> Found {
     let (Some(name), Some(folder)) = (video.file_name().and_then(|n| n.to_str()), video.parent())
@@ -93,9 +100,7 @@ pub fn find(home: &Path, video: &Path) -> Found {
     if home.as_os_str().is_empty() {
         return Found::Unknown;
     }
-    let same = |own: &str| identity(video).is_some_and(|(id, _)| id == own);
-    let kept = library::read::<Origin>(&place(home, name))
-        .filter(|o| o.video == name && (o.own.is_empty() || same(&o.own)));
+    let kept = kept(home, video);
     let made = ["Edit-", "Share-", "Vertical-"];
     if kept.is_none() && !made.iter().any(|s| name.starts_with(s)) {
         return Found::Unknown;
