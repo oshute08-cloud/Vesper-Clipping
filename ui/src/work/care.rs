@@ -428,10 +428,13 @@ fn unpack(zip: &[u8]) -> Done<BTreeMap<String, Vec<u8>>> {
 }
 /// Plain names only, at most in the studio folder.
 fn allowed(name: &str) -> bool {
-    let name = name.strip_prefix("studio/").unwrap_or(name);
-    let stem = name
-        .strip_suffix(".json")
-        .or_else(|| name.strip_suffix(".txt"));
+    let stem = if let Some(line) = name.strip_prefix("studio/timelines/") {
+        line.strip_suffix(".strip")
+    } else {
+        let name = name.strip_prefix("studio/").unwrap_or(name);
+        name.strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".txt"))
+    };
     stem.is_some_and(|stem| {
         (1..=120).contains(&stem.chars().count())
             && stem.chars().all(|c| wordy(c) || ".-".contains(c))
@@ -440,7 +443,7 @@ fn allowed(name: &str) -> bool {
 /// Every setting and edit. Stream keys stay in Windows.
 fn files(settings: &Path) -> Done<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    for prefix in ["", "studio/"] {
+    for prefix in ["", "studio/", "studio/timelines/"] {
         let folder = settings.join(prefix);
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
@@ -570,7 +573,9 @@ mod tests {
     fn backups_return_and_unsafe_ones_change_nothing() {
         let dir = media::Scratch::new(&std::env::temp_dir(), "care-test").unwrap();
         let (settings, keep) = (dir.0.join("settings"), dir.0.join("keep"));
-        fs::create_dir_all(settings.join("studio")).unwrap();
+        let line = settings.join("studio/timelines/17.strip");
+        fs::create_dir_all(line.parent().unwrap()).unwrap();
+        fs::write(&line, "{}").unwrap();
         let file = settings.join("recording.json");
         fs::write(&file, r#"{"fps":120}"#).unwrap();
         fs::write(settings.join("studio/a.json"), "[1]").unwrap();
@@ -579,8 +584,10 @@ mod tests {
             .unwrap()
             .unwrap();
         fs::write(&file, r#"{"fps":30}"#).unwrap();
+        fs::remove_file(&line).unwrap();
         restore(&settings, &saved, &keep).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"fps":120}"#);
+        assert_eq!(fs::read_to_string(&line).unwrap(), "{}");
         // The settings that were replaced are safe too.
         let before = fs::read_dir(&keep).unwrap().flatten().map(|e| e.path());
         let before = before.filter(|p| *p != saved).collect::<Vec<_>>();
@@ -595,6 +602,8 @@ mod tests {
             ("run.exe", "1"),
             ("recording.json", "{broken"),
             ("studio/../../x.json", "1"),
+            ("studio/timelines/x.exe", "1"),
+            ("studio/converted/x.strip", "1"),
         ] {
             let mut files = BTreeMap::from([("glass.json".to_string(), b"1".to_vec())]);
             files.insert(name.into(), data.into());

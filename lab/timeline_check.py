@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
     clip(f/'two.mp4', f, 1000, ['Game'], '-c:v libx264 -preset ultrafast -profile:v main -refs 3')
     clip(f/'three.mov', f, 2000, ['Game'], '-c:v libx265 -preset ultrafast -x265-params log-level=none', 60, '1280:720', 240, 44100)
     with sp.Popen([sys.argv[1], 'clips_are_added', '--ignored', '--nocapture'], text=True, stdout=sp.PIPE, stderr=sp.STDOUT,
-                  env=dict(os.environ, VESPER_TIMELINE_TEST=str(f))) as test:
+                  env=dict(os.environ, VESPER_TIMELINE_TEST=str(f), LOCALAPPDATA=str(f/'settings'))) as test:
         for line in test.stdout:
             print(line, end='', flush=True)
 raise SystemExit(test.returncode)

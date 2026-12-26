@@ -19,8 +19,8 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | Recording, 3D load / encoder load | 7.5% / 52% | |
 | Repeated, recovered or starved frames in 3,814 | 0 | |
 | Save a clip | 0.30 s | |
-| Add a Vesper clip of 30 s to a timeline | 1.66 s | |
-| Add a clip of 30 s from another recorder | 12.3 s | |
+| Add a Vesper clip to a timeline | 1.66 s (30 s) | 0.07–0.17 s (60 s) |
+| Add a clip from another recorder | 12.3 s (30 s) | 0.46 s, then 20 s in the background (60 s) |
 | Exact cut of 10 s | 1.39 s | |
 | Share 10 s with motion blur | 4.5 s | |
 | Share 10 s in 4K with RTX upscaling | 13.5 s | |
@@ -81,11 +81,11 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 
 | ID | Priority | What | Status |
 | --- | --- | --- | --- |
-| T1 | P0 | Adding a clip joins everything into a new video of about 1 GB each time | open |
-| T2 | P0 | Projects from before the new timeline must still open | open |
-| T3 | P1 | Clips from other recorders block the timeline while they are converted | open |
-| T4 | P1 | A clip that was moved or deleted cannot be linked again | open |
-| T5 | P1 | Old `Studio-…` videos stay in the Library after they were replaced | open |
+| T1 | P0 | Adding a clip joins everything into a new video of about 1 GB each time | fixed: a timeline is a list of the originals. `lab/test_timeline.py` checks every picture and click of an export, `lab/timeline_check.py` playback in Studio's own code |
+| T2 | P0 | Projects from before the new timeline must still open | fixed: the edit format did not change. All 5 saved edits on the reference PC fit their clips, 3 of them made by joining |
+| T3 | P1 | Clips from other recorders block the timeline while they are converted | fixed: they show after half a second with their first picture and are converted once in the background. HDR keeps its colours |
+| T4 | P1 | A clip that was moved or deleted cannot be linked again | fixed: Studio names it and offers **Find it** and **Look in a folder**. Another video is not accepted |
+| T5 | P1 | Old `Studio-…` videos stay in the Library after they were replaced | fixed: no new ones are made. Earlier ones are ordinary clips, because edits may still use them |
 | S1 | P0 | Trace the switch between desktop and game both ways, and log how long it takes | open |
 | S2 | P0 | No black, frozen, stretched or wrong frames when a game starts, exits, is minimised or changes its size | open |
 | S3 | P0 | Launchers and overlays must not count as games, and quick changes must not flap | open |
@@ -114,7 +114,9 @@ Nothing here is claimed to work until someone has done it.
 
 | ID | Needs | Steps | Expected |
 | --- | --- | --- | --- |
+| M1 | Ears | Studio, add three clips of your own with **+ Clip**, play across both joins | No gap, click or drift. Lips and shots stay with their sound |
 
 ## Progress
 
-- **26 December, turn 1.** Audit written, baselines recorded (`runs/baseline-start.json`).
+- **26 December.** Audit written, baselines recorded (`runs/baseline-start.json`).
+- **26 December.** Instant timeline built (`ui/src/strip.rs`, `joined.h`, `studio/line.rs`, `work/line.rs`). Memory with five real clips is that of one (about 116 MB in the check). Found and fixed on the way: exporting the same piece twice failed, the storage limit could recycle a clip that a timeline uses, and Library never found the waveforms that Studio had kept.

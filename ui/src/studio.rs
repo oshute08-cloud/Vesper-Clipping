@@ -94,7 +94,7 @@ fn kept(dir: &Path, id: &str) -> Option<(Kept, Vec<Vec<u8>>)> {
 /// Loud moments in a clip, for the Library. Returns nothing for other files.
 pub(super) fn suggest(path: &Path, stop: &AtomicBool) -> Option<Vec<moments::Moment>> {
     let (id, _) = identity(path)?;
-    let home = library::settings().join("edits");
+    let home = library::settings().join("studio");
     let (names, waves) = match kept(&home, &id) {
         Some((kept, waves)) => (kept.clip.names, waves),
         None => {

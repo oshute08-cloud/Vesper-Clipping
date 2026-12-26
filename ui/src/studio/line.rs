@@ -660,6 +660,76 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Private memory of this program in megabytes.
+    fn memory() -> usize {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        unsafe {
+            let mut all: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            let size = size_of_val(&all) as u32;
+            GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut all).cast(), size);
+            all.PrivateUsage >> 20
+        }
+    }
+    /// Times and memory with clips from VESPER_TIMELINE_CLIPS, separated by
+    /// semicolons. They are only read.
+    #[test]
+    #[ignore = "Windows desktop and real clips"]
+    fn how_long_adding_takes() {
+        let clips = std::env::var_os("VESPER_TIMELINE_CLIPS").unwrap();
+        let clips: Vec<_> = std::env::split_paths(&clips).collect();
+        let home = PathBuf::from(std::env::var_os("VESPER_TIMELINE_TEST").unwrap());
+        let ctx = Context::default();
+        let mut s = Studio {
+            home,
+            ..Studio::default()
+        };
+        let parts = |s: &Studio| {
+            let p = s.project.as_ref();
+            p.map_or(0, |p| p.clip.reels.len().max(1))
+        };
+        for (i, clip) in clips.iter().enumerate() {
+            let start = Instant::now();
+            if i == 0 {
+                s.open(clip.clone(), "Clip".into());
+            } else {
+                s.gather(&ctx, vec![clip.clone()]);
+            }
+            let (mut slowest, mut shown, mut calm) = (0, None, 0);
+            let settled = |s: &Studio| {
+                s.converting.is_none()
+                    && s.adding.is_none()
+                    && s.stale.is_none()
+                    && s.coming.is_none()
+            };
+            // Until everything of the last one has been given back, too.
+            while shown.is_none() || calm < 1200 {
+                calm = if settled(&s) { calm + 1 } else { 0 };
+                let step = Instant::now();
+                player::Player::pump();
+                s.tick(&ctx, true);
+                if let Some(movie) = &mut s.movie {
+                    movie.advance(None);
+                }
+                s.warm();
+                slowest = slowest.max(step.elapsed().as_millis());
+                let there = s.movie.as_ref().is_some_and(|m| m.resting().is_some());
+                if parts(&s) == i + 1 && there && s.coming.is_none() && shown.is_none() {
+                    shown = Some(start.elapsed().as_millis());
+                }
+                assert!(start.elapsed().as_secs() < 100, "{}", s.note);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            println!(
+                "{}: on the timeline after {} ms, longest step {slowest} ms, {} MB",
+                clip.file_name().unwrap().to_string_lossy(),
+                shown.unwrap(),
+                memory()
+            );
+        }
+    }
     /// `lab/timeline_check.py` makes the clips: numbered pictures at 120 a
     /// second, 480 each. The third is from elsewhere.
     #[test]
