@@ -1009,7 +1009,9 @@ impl App {
                     18.,
                     MUTED,
                 );
-                if row(ui, 944. + dx, 171. + growth * 0.15, "Game", self.name()) {
+                let name = self.name().to_owned();
+                let name = if name.is_empty() { "None yet" } else { &name };
+                if row(ui, 944. + dx, 171. + growth * 0.15, "Game", name) {
                     self.source();
                 }
                 let sound = self.recorder.audio_label();

@@ -16,6 +16,8 @@ pub(super) struct Bright {
     sides: Option<Sides>,
     /// What they were made from. Anything else on screen closes them.
     of: Option<(i64, edit::Look)>,
+    /// The last try led nowhere.
+    failed: bool,
 }
 /// Pictures before the one that is shown. HDR needs a moment to tell what is
 /// part of the game and what only lies over it.
@@ -211,10 +213,10 @@ impl Studio {
     }
     /// For review renders. The first call asks for both sides.
     pub fn bright_ready(&mut self, ctx: &Context) -> bool {
-        if !self.bright.open() && self.bright.of.is_none() {
+        if !self.bright.open() && self.bright.of.is_none() && !self.bright.failed {
             self.compare_light(ctx);
         }
-        self.bright.sides.is_some()
+        self.bright.sides.is_some() || self.bright.failed
     }
     /// Draw both sides over the picture. The pointer moves the line between.
     pub(super) fn show_light(&mut self, ui: &Ui, out: Rect) {
@@ -222,7 +224,10 @@ impl Studio {
             self.bright.coming = None;
             let Some((pictures, most)) = made else {
                 self.note = "This picture could not be made".into();
-                self.bright = Bright::default();
+                self.bright = Bright {
+                    failed: true,
+                    ..Bright::default()
+                };
                 return;
             };
             let [sdr, hdr] = pictures.map(|picture| {

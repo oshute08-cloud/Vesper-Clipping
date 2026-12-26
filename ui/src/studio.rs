@@ -3911,7 +3911,8 @@ impl Studio {
         let r = place(w - peaks - more - ways);
         if own {
             let value = lift.strength as f32;
-            if let Some(v) = Self::slide(ui, r, "Strength", value, 0. ..=100., (5., 100.)) {
+            let name = if r.width() > 190. { "Strength" } else { "" };
+            if let Some(v) = Self::slide(ui, r, name, value, 0. ..=100., (5., 100.)) {
                 self.touch(|e| e.look.lift.strength = v as u32);
             }
             let step = peaks / 3.;
@@ -3944,14 +3945,16 @@ impl Studio {
         (step, usual): (f64, f32),
     ) -> Option<f32> {
         let y = r.center().y;
+        // A short one has no room for its name.
+        let words = if name.is_empty() { 0. } else { 82. };
         text(ui, r.left(), y, name, 15., MUTED);
         let mut value = at;
-        let track = r.width() - 82. - 40.;
+        let track = r.width() - words - 40.;
         ui.spacing_mut().slider_width = track - 8.;
         let slider = Slider::new(&mut value, range)
             .step_by(step)
             .show_value(false);
-        let bar = rect(r.left() + 80., y - 14., track, 28.);
+        let bar = rect(r.left() + (words - 2.).max(0.), y - 14., track, 28.);
         let moved = ui.put(bar, slider);
         let shown = if step < 1. {
             format!("{at:.1}")
