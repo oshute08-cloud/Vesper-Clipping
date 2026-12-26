@@ -7,7 +7,7 @@ use eframe::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Quality {
     #[default]
     Adaptive,

@@ -29,6 +29,8 @@ mod framing;
 mod glass;
 #[cfg(windows)]
 mod grade;
+#[cfg(windows)]
+mod hardware;
 mod hotkey;
 #[cfg(test)]
 mod hover_tests;
@@ -416,6 +418,14 @@ struct App {
     #[cfg(windows)]
     #[serde(skip)]
     tour: Option<Box<tour::Tour>>,
+    /// The suggested settings, while they are shown or on their way.
+    #[cfg(windows)]
+    #[serde(skip)]
+    hardware: Option<hardware::Setup>,
+    /// Nobody was asked about them yet.
+    #[cfg(windows)]
+    #[serde(skip)]
+    fresh_pc: bool,
     /// Whether Vesper starts with Windows, and when that was read.
     #[serde(skip)]
     starts: Option<(bool, f64)>,
@@ -566,6 +576,10 @@ impl App {
             updates: Default::default(),
             #[cfg(windows)]
             tour: None,
+            #[cfg(windows)]
+            hardware: None,
+            #[cfg(windows)]
+            fresh_pc: false,
             section_since: 0.,
             starts: None,
             #[cfg(windows)]
@@ -2069,6 +2083,59 @@ impl App {
         ctx.request_repaint();
     }
 }
+#[cfg(windows)]
+impl App {
+    /// See what this PC can do, in the background.
+    pub fn look_at_pc(&mut self, ctx: &Context, asked: bool) {
+        let clips = self.shelf.as_ref().map(|lib| lib.root.clone());
+        let clips = clips.unwrap_or_else(library::root);
+        self.hardware = Some(hardware::Setup::start(ctx, clips, asked));
+    }
+    pub fn choice(&self) -> hardware::Choice {
+        hardware::Choice {
+            profile: self.recorder.profile,
+            advanced: self.recorder.advanced,
+            priority: self.recorder.priority,
+            glass: self.glass_quality,
+            limit: self.shelf.as_ref().and_then(|lib| lib.limit),
+            used: self
+                .shelf
+                .as_ref()
+                .map_or(0, |lib| lib.used().ceil() as u32),
+        }
+    }
+    /// Only called with what someone agreed to.
+    pub fn choose(&mut self, ctx: &Context, new: hardware::Choice) {
+        let old = self.choice();
+        let saves = self.saves();
+        self.recorder.adopt(new.profile);
+        if new.advanced != old.advanced {
+            self.recorder.advanced = new.advanced;
+            if saves && !new.advanced.store() {
+                self.notice = "Some settings could not be saved".into();
+            }
+        }
+        if new.priority != old.priority {
+            self.recorder.prefer(new.priority);
+        }
+        if new.glass != old.glass {
+            self.glass_quality = new.glass;
+            if saves {
+                let _ = library::store(&library::settings().join("glass.json"), &new.glass);
+            }
+        }
+        if new.limit != old.limit
+            && let Some(lib) = &mut self.shelf
+        {
+            lib.set_limit(ctx, new.limit);
+        }
+        self.notice = if self.recorder.active {
+            "Set. They count from the next start of capture".into()
+        } else {
+            "Set for this PC".into()
+        };
+    }
+}
 /// Draw again after this long. Egui wakes the length of a frame early, which
 /// would be too soon for whatever waits, and would then ask again and again.
 fn draw_after(ctx: &Context, wait: Duration) {
@@ -2501,6 +2568,12 @@ impl App {
                 #[cfg(windows)]
                 if self.tour.is_some() {
                     tour::draw(self, ctx, emath::TSTransform::new(offset, scale), size);
+                } else if self.hardware.is_some() {
+                    hardware::draw(self, ctx, emath::TSTransform::new(offset, scale), size);
+                } else if self.fresh_pc && self.saves() {
+                    // Once, after the tour or an update.
+                    self.fresh_pc = false;
+                    self.look_at_pc(ctx, false);
                 }
             });
         #[cfg(windows)]
@@ -2649,6 +2722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.desk = studio::Studio::load(library::settings().join("studio"));
                     if !safe {
                         app.tour = tour::Tour::first();
+                        app.fresh_pc = hardware::new_here();
                     }
                     if session.data.is_empty() && !safe && app.recorder.advanced.begin {
                         app.recorder.begin(false);

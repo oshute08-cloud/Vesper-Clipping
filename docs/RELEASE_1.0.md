@@ -97,7 +97,7 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | H2 | P1 | Peak brightness, strength and a comparison with the original | fixed: strength, peak of 400, 600 or 1000 nits, RTX or Vesper, and **Compare** with a line that follows the pointer |
 | H3 | P1 | The preview must match the export | fixed: **Compare** shows two real exports of the moment under the playhead |
 | H4 | P1 | HDR input must never be converted again, and cards without 10-bit encoding need a clear fallback | fixed: the light of an HDR clip is kept when it is added and restored in an HDR export (40, 203, 500 and 850 nits come back within 8%). Cards without a ten bit HEVC encoder are told so and keep SDR |
-| A1 | P1 | Hardware detection with suggested settings, once after setup and on request | open |
+| A1 | P1 | Hardware detection with suggested settings, once after setup and on request | fixed: looks at processor, card, memory, screen, encoders and free space in 1.1 s, once after the tour or this update, and with **Re-detect hardware** in Settings, This PC. Every suggestion says why, single ones can be left out, and nothing changes before **Apply** (`lab/setup_check.py`). Nine kinds of PC are tested, also one without an encoder |
 | L1 | P2 | Smart Titles knows two games. Aces, clutches and overtime goals were never seen | open |
 | K1 | P1 | Shortcuts refuse keys without saying why, and do not take Insert, Pause, F13–F24 or punctuation with Ctrl or Alt | open |
 | C1 | P1 | Accuracy of the colour tools was never measured | open |
@@ -123,6 +123,8 @@ Nothing here is claimed to work until someone has done it.
 | M6 | Two screens | Move the game to the other screen, then unplug or switch off a screen while the desktop is recorded | Replay goes on with the screen that is left |
 | M7 | An AMD card (RX 6000 or newer) | Studio, Format, HDR, **Compare**, then export 10 seconds at 1080p and 4K. Play the file in Windows and on a phone with HDR | Both exports finish, lamps and flashes are brighter than white, text and maps are not, no bands in the sky |
 | M8 | A screen or phone in HDR | Play the same export next to the SDR one | White and faces look alike in both. Only lights are brighter |
+| M9 | A PC with AMD or Intel graphics, or a laptop | Install, finish the tour, read the card with the suggestions, press **Apply**, record a minute of a game | The parts are named right, the game stays smooth, the clip plays |
+| M10 | Your own PC | Open Vesper 1.0 for the first time | The window looks as before. The screens were off while this was made, so only its own pictures were looked at |
 
 ## Progress
 
@@ -131,3 +133,4 @@ Nothing here is claimed to work until someone has done it.
 - **26 December.** Profiled recording, the window and exports. The window was the largest cost by far, and is now at rest. The numbers for recording vary with the card's clock speed from run to run, so ranges are given.
 - **26 December.** Switching between desktop and game: timed, tested in quick succession, with a fallback and the source on every page.
 - **26 December.** SDR to HDR reworked on real frames of two games and a scene with known light. 68 pictures a second in 1080p here, 51 before.
+- **26 December.** Hardware setup built. While the screens are off, Windows shows nothing of a new OpenGL window, in 0.9.3 as well, so the look of pages was checked in the pictures that Vesper makes of itself.

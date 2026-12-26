@@ -92,8 +92,6 @@ def main():
                 took = time.monotonic()-start
                 now, memory = usage(pid.value)
                 rate = (prop(hwnd)-draws)/took
-                if os.environ.get('VESPER_SHOT'):
-                    sp.run([sys.executable, os.environ['VESPER_SHOT'], hex(hwnd), str(ROOT/'runs'/f'cost-{name}.png')])
                 # The same while the pointer moves, which draws every frame.
                 area = wt.RECT()
                 user.GetClientRect(wt.HWND(hwnd), ct.byref(area))

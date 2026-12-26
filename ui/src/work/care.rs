@@ -87,12 +87,7 @@ fn check(clips: &Path) -> Vec<Point> {
     // Capture turns it into ordinary colours, so neither is a problem.
     let hdr = if display::hdr() { "on" } else { "off" };
     add("HDR", true, hdr.into());
-    for (name, codec, whose) in coder::codecs() {
-        let args = format!(
-            "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {} -f null -",
-            codec.display()
-        );
-        let ready = run(&ffmpeg(), media::words(&args), 20, HIDDEN).is_ok();
+    for ((name, _, whose), ready) in coder::codecs().into_iter().zip(encoders()) {
         // Only H.264 is needed. The others are extras for exports.
         let detail = if ready {
             format!("ready, {whose}")

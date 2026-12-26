@@ -761,6 +761,20 @@ impl App {
                 _ => self.updates.check(wake),
             }
         }
+        let looking = self.hardware.is_some();
+        if rows.button(
+            "Settings for this PC",
+            "Looks at the graphics card, memory and screen, and suggests what fits.",
+            if looking {
+                "Looking…"
+            } else {
+                "Re-detect hardware"
+            },
+            false,
+        ) && !looking
+        {
+            self.look_at_pc(rows.ui.ctx(), true);
+        }
         let care = self.care.as_ref().map(|(task, job)| (*task, job.report()));
         for (name, hint, label, task) in [
             (

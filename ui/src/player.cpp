@@ -5,7 +5,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <d3d11_4.h>
-#include <dxgi1_3.h>
+#include <dxgi1_6.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
@@ -326,6 +326,20 @@ int vesper_folder(HWND owner, int pick, wchar_t* out, size_t count) {
     if (len < count) std::wmemcpy(out, path, len);
     CoTaskMemFree(path);
     return len < count ? static_cast<int>(len) : -1;
+}
+
+// The fastest graphics card, its maker's number and its own memory.
+int vesper_card(wchar_t* name, size_t count, unsigned* vendor, unsigned long long* bytes) {
+    ComPtr<IDXGIFactory6> factory;
+    ComPtr<IDXGIAdapter1> card;
+    DXGI_ADAPTER_DESC1 about{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByGpuPreference(0,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,IID_PPV_ARGS(&card))) ||
+        FAILED(card->GetDesc1(&about))) return 0;
+    wcsncpy_s(name,count,about.Description,_TRUNCATE);
+    *vendor=about.VendorId;
+    *bytes=about.DedicatedVideoMemory;
+    return 1;
 }
 
 // The desktop or the Start menu's programs, for the installer.

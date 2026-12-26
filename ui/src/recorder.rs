@@ -221,7 +221,7 @@ impl Profile {
             .filter(Self::valid)
             .unwrap_or_default()
     }
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         RATES.contains(&self.fps)
             && [25, 40, 60].contains(&self.mbps)
             && [15, 30, 60, 120].contains(&self.seconds)
@@ -235,7 +235,7 @@ fn next(options: &[u16], value: u16) -> u16 {
         .find(|v| *v > value)
         .unwrap_or(options[0])
 }
-#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Priority {
     #[default]
     Auto,
@@ -256,7 +256,7 @@ impl Priority {
             Self::Standard => Self::Auto,
         }
     }
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
             Self::Game => "Game first",

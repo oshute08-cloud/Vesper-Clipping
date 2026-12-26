@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 51] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 53] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -33,6 +33,8 @@ const SHOTS: [(&str, bool, Option<Pos2>); 51] = [
     ("Live-stream", false, None),
     ("Live-air", false, None),
     ("Live-scene", false, None),
+    ("Hardware", false, None),
+    ("Hardware-pick", false, None),
     ("Studio", false, None),
     ("Studio-fade", false, Some(pos2(305., 673.))),
     ("Studio-trim", false, Some(pos2(757., 637.))),
@@ -261,6 +263,35 @@ impl App {
                 }
             }
             self.draw(ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(s) = shot.filter(|s| s.0.starts_with("Hardware")) {
+            let card = hardware::Hardware {
+                processor: "Ryzen 5 5600".into(),
+                threads: 12,
+                memory_gb: 16,
+                card: "NVIDIA GeForce RTX 3060".into(),
+                maker: hardware::Maker::Nvidia,
+                card_gb: 11.8,
+                width: 2560,
+                height: 1440,
+                hertz: 165,
+                hdr: true,
+                h264: true,
+                hevc: true,
+                ten_bits: true,
+                free_gb: 42,
+                ..Default::default()
+            };
+            let mut now = self.choice();
+            (now.profile.fps, now.advanced.effort) = (60, 1);
+            (now.limit, now.used) = (None, 35);
+            let pick = s.0 == "Hardware-pick";
+            self.hardware = Some(hardware::Setup::posed(card, &now, pick));
+            self.go(0);
+            self.draw(ctx);
+            self.hardware = None;
             ctx.request_repaint();
             return;
         }

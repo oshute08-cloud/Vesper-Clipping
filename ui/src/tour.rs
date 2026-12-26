@@ -460,7 +460,7 @@ fn darken(ui: &Ui, frame: Rect) {
     }
     ui.painter().add(mesh);
 }
-fn glassy(ui: &Ui, r: Rect) {
+pub fn glassy(ui: &Ui, r: Rect) {
     surface(ui, r, 24, Surface::Panel);
     ui.painter()
         .rect_filled(r, 24, Color32::from_black_alpha(110));

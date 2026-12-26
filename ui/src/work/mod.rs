@@ -302,6 +302,24 @@ fn patient(job: impl Fn() -> Done) -> Done {
     }
 }
 
+/// Whether H.264, HEVC and AV1 can be encoded here. Each is tried.
+pub fn encoders() -> [bool; 3] {
+    coder::codecs().map(|(_, codec, _)| {
+        let args = format!(
+            "-v error -f lavfi -i color=black:s=1920x1080:r=60 -frames:v 3 -c:v {} -f null -",
+            codec.display()
+        );
+        run(&ffmpeg(), media::words(&args), 20, HIDDEN).is_ok()
+    })
+}
+/// Whether a screen is in HDR.
+pub fn hdr() -> bool {
+    display::hdr()
+}
+/// Free bytes where this folder is or will be.
+pub fn space(folder: &Path) -> Option<u64> {
+    folder.ancestors().find_map(|f| free_space(f).ok())
+}
 /// Entry point of a job. Returns the exit code of the process.
 pub fn main(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let folder = || args.first().map(Path::new).ok_or(Fail::Bad("No folder"));
@@ -320,6 +338,11 @@ pub fn main(name: &str, args: &[std::ffi::OsString]) -> i32 {
             follow_window();
             care::main(args)
         }
+        "hardware" => folder().and_then(|clips| {
+            let found = crate::hardware::Hardware::look(clips);
+            media::say(&serde_json::to_string(&found)?);
+            Ok(())
+        }),
         "recover" => folder().and_then(join::recover),
         "weights" => folder().and_then(|file| {
             follow_window();
