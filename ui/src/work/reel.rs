@@ -48,8 +48,8 @@ fn window(at: f64, length: f64, each: f64) -> (f64, f64) {
     ((at - each * 0.65).max(0.).min(length - each), each)
 }
 /// Filters for the parts, which already begin at their start.
-fn graph(parts: &[(i64, bool)], upright: bool) -> (String, i64) {
-    let (w, h) = edit::frame(upright);
+fn graph(parts: &[(i64, bool)], frame: edit::Frame) -> (String, i64) {
+    let (w, h) = frame.size();
     let mut out = vec![];
     let seconds = |frames: i64| frames as f64 / FPS as f64;
     for (i, (frames, sound)) in parts.iter().enumerate() {
@@ -105,8 +105,9 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         "A reel needs 2 to 12 clips",
     )?;
     let mut parts = vec![];
-    // Only a reel of nothing but upright clips is upright.
-    let mut upright = true;
+    // Only a reel of nothing but upright clips is upright, and it is as fine as
+    // the coarsest of them.
+    let (mut upright, mut lines) = (true, 2160);
     for (i, clip) in wish.clips.iter().enumerate() {
         let count = wish.clips.len();
         say(&format!("Finding highlights {} / {count}", i + 1));
@@ -128,6 +129,7 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         let frames = (span * FPS as f64) as i64;
         if frames >= BLEND * 3 {
             upright &= video.upright();
+            lines = lines.min(video.frame().lines);
             parts.push(Part {
                 path: path.clone(),
                 key,
@@ -152,7 +154,7 @@ pub fn main(folder: &Path, wish: &Wish) -> Done {
         return Err(Fail::Exists);
     }
     let lengths: Vec<_> = parts.iter().map(|p| (p.frames, p.sound)).collect();
-    let (graph, total) = graph(&lengths, upright);
+    let (graph, total) = graph(&lengths, edit::Frame { upright, lines });
     if (free_space(folder)? as f64) < total as f64 / FPS as f64 * 4e6 + 256e6 {
         return Err(Fail::Space);
     }

@@ -35,8 +35,8 @@ fn why(fail: Fail, path: &Path) -> String {
 /// The longest timeline, in seconds.
 const LONGEST: f64 = 3600.;
 
-fn part(path: &Path, (fps, upright): (i64, bool), home: &Path) -> Result<Part, String> {
-    let about = videos::about(path, fps, upright).map_err(|e| why(e, path))?;
+fn part(path: &Path, (fps, frame): (i64, edit::Frame), home: &Path) -> Result<Part, String> {
+    let about = videos::about(path, fps, frame).map_err(|e| why(e, path))?;
     let (clip, _) = identity(path).ok_or_else(|| why(Fail::Bad("Gone"), path))?;
     let mut part = Part {
         path: path.into(),
@@ -47,7 +47,11 @@ fn part(path: &Path, (fps, upright): (i64, bool), home: &Path) -> Result<Part, S
         clip,
     };
     if !about.fits {
-        let shape = if upright { ":upright" } else { "" };
+        let shape = match (frame.upright, frame.lines) {
+            (false, 1080) => String::new(),
+            (true, 1080) => ":upright".into(),
+            (up, lines) => format!(":{lines}{}", if up { "u" } else { "" }),
+        };
         let name = file_name(&format!("{}:{fps}{shape}", part.clip));
         let place = home.join("converted").join(name);
         let (ready, poster) = (
@@ -57,7 +61,7 @@ fn part(path: &Path, (fps, upright): (i64, bool), home: &Path) -> Result<Part, S
         let made = place.parent().unwrap();
         std::fs::create_dir_all(made).map_err(|e| why(e.into(), path))?;
         if !ready.is_file() && !poster.is_file() {
-            videos::poster(path, (fps, upright), &poster).map_err(|e| why(e, path))?;
+            videos::poster(path, (fps, frame), &poster).map_err(|e| why(e, path))?;
         }
         (part.ready, part.poster) = (Some(ready), Some(poster));
     }
@@ -73,12 +77,13 @@ fn build(home: &Path, first: &Path, title: &str, next: &[PathBuf]) -> Result<Add
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_nanos());
-        let upright = videos::upright(first).map_err(|e| why(e, first))?;
+        let frame = videos::frame(first).map_err(|e| why(e, first))?;
         let strip = Strip {
             title: title.into(),
             fps,
-            upright,
-            parts: vec![part(first, (fps, upright), home)?],
+            upright: frame.upright,
+            lines: frame.lines,
+            parts: vec![part(first, (fps, frame), home)?],
         };
         (home.join("timelines").join(format!("{now}.strip")), strip)
     };
@@ -87,7 +92,7 @@ fn build(home: &Path, first: &Path, title: &str, next: &[PathBuf]) -> Result<Add
         let from = strip.frames();
         strip
             .parts
-            .push(part(file, (strip.fps, strip.upright), home)?);
+            .push(part(file, (strip.fps, strip.frame()), home)?);
         spans.push([from, strip.frames()]);
     }
     if strip.frames() as f64 / strip.fps as f64 > LONGEST {
@@ -137,7 +142,7 @@ pub(super) fn read(path: &Path) -> Option<Clip> {
         .collect();
     Some(Clip {
         fps: strip.fps as u32,
-        upright: strip.upright,
+        frame: strip.frame(),
         frames: strip.frames(),
         keys,
         names,
@@ -401,7 +406,7 @@ impl Studio {
         let name = part.path.file_name().unwrap_or_default().to_string_lossy();
         let wish = serde_json::json!({
             "first": part.path, "next": [], "target": target, "rate": strip.fps,
-            "upright": strip.upright
+            "frame": strip.frame()
         });
         let job = join::Job::launch_for(
             "",
@@ -505,6 +510,7 @@ impl Studio {
             false => picked.parent(),
         };
         let mut found = 0;
+        let (fps, frame) = (strip.fps, strip.frame());
         for (n, &i) in self.lost.iter().enumerate() {
             let part = &mut strip.parts[i];
             let moved = beside
@@ -517,7 +523,7 @@ impl Studio {
             let same = |file: &PathBuf| {
                 let bytes = file.metadata().map_or(0, |m| m.len()).to_string();
                 size == Some(&*bytes)
-                    && videos::about(file, strip.fps, strip.upright)
+                    && videos::about(file, fps, frame)
                         .is_ok_and(|a| a.frames == part.frames && a.names == part.names)
             };
             if let Some(file) = named
@@ -622,6 +628,7 @@ impl Studio {
                 title: title.into(),
                 fps: 120,
                 upright: false,
+                lines: 1080,
                 parts: (0..count)
                     .map(|n| part(&format!("Vesper-1-{n}.mp4"), frames / count))
                     .collect(),

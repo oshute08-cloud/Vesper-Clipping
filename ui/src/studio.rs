@@ -34,9 +34,8 @@ pub use save::{Save, discard, waiting};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clip {
     fps: u32,
-    /// 1080 by 1920.
-    #[serde(default)]
-    upright: bool,
+    #[serde(flatten, default)]
+    frame: edit::Frame,
     frames: i64,
     keys: Vec<i64>,
     names: Vec<String>,
@@ -581,7 +580,7 @@ fn inspect(path: &Path) -> Option<Clip> {
         .collect();
     (frames > 0 && keys.first() == Some(&0)).then_some(Clip {
         fps: fps as u32,
-        upright: video.upright(),
+        frame: video.frame(),
         frames,
         keys,
         names,
@@ -975,7 +974,11 @@ impl Studio {
             .unwrap_or_else(|| {
                 // A new edit starts with the bookmarks made while playing.
                 let mut edit = Edit::new(clip.frames, &clip.names);
-                if clip.upright {
+                if clip.frame.lines > 1080 {
+                    // Recorded finer, so shared finer.
+                    edit.look.height = clip.frame.lines;
+                }
+                if clip.frame.upright {
                     // A finished video keeps that, unless another is chosen.
                     edit.look.shape = "tall".into();
                 }
@@ -996,9 +999,9 @@ impl Studio {
             });
         // The clip may have become a longer one with a file of its own.
         let settle = |edit: &mut Edit| {
-            edit.look.upright = clip.upright;
+            (edit.look.upright, edit.look.lines) = (clip.frame.upright, clip.frame.lines);
             for cutout in &mut edit.look.cutouts {
-                cutout.upright = clip.upright;
+                cutout.upright = clip.frame.upright;
             }
             edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
                 .map(|(place, file)| inputs::Place { file, ..place });
@@ -1850,7 +1853,7 @@ impl Studio {
             .as_ref()
             .filter(|p| p.edit.share)
             .map(|p| p.edit.look.clone());
-        let upright = self.project.as_ref().is_some_and(|p| p.clip.upright);
+        let upright = self.project.as_ref().is_some_and(|p| p.clip.frame.upright);
         let (ratio, whole) = look.as_ref().map_or((1. / edit::slope(upright), 0.), |l| {
             (l.ratio(), f32::from(l.blurred))
         });
@@ -3753,8 +3756,9 @@ impl Studio {
             parts: vec![],
             copy: false,
             look: Some(edit::Look {
-                shape: if clip.upright { "tall" } else { "wide" }.into(),
-                upright: clip.upright,
+                shape: if clip.frame.upright { "tall" } else { "wide" }.into(),
+                upright: clip.frame.upright,
+                lines: clip.frame.lines,
                 megabytes: (CHAT / 1_000_000) as u32,
                 ..edit::Look::default()
             }),
@@ -5339,7 +5343,7 @@ mod tests {
         let names = ["Game".to_owned(), "Mic".to_owned()];
         let clip = Clip {
             fps: 120,
-            upright: false,
+            frame: edit::Frame::default(),
             frames: 1200,
             keys: (0..10).map(|k| k * 120).collect(),
             names: names.to_vec(),

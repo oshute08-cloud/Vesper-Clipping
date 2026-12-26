@@ -800,22 +800,22 @@ pub fn main(order: &Order) -> Done {
         true => Some(line::Line::open(source, spans)?),
         false => None,
     };
-    let (key, size, rate, names, upright) = if let Some(line) = &line {
+    let (key, size, rate, names, frame) = if let Some(line) = &line {
         // More clips can have been added since.
         require(frames <= line.strip.frames(), "The timeline has changed")?;
-        let upright = line.strip.upright;
+        let frame = line.strip.frame();
         (
             Stamp::NONE,
             line.size(),
             line.strip.fps,
             line.names(),
-            upright,
+            frame,
         )
     } else {
         let key = stamp(source)?;
         require(key.size == order.bytes, "The clip has changed")?;
         let found = layout(source, frames)?;
-        (key, key.size, found.fps, found.names, found.upright)
+        (key, key.size, found.fps, found.names, found.frame)
     };
     require(rate == fps, "The clip has changed")?;
     for name in names.iter().filter(|n| *n != "Mix") {
@@ -826,8 +826,10 @@ pub fn main(order: &Order) -> Done {
     let mut look = order.look.clone().map(Look::upgraded);
     if let Some(look) = &mut look {
         // The clip itself knows best.
-        look.upright = upright;
-        look.cutouts.iter_mut().for_each(|c| c.upright = upright);
+        (look.upright, look.lines) = (frame.upright, frame.lines);
+        look.cutouts
+            .iter_mut()
+            .for_each(|c| c.upright = frame.upright);
     }
     if let Some(look) = &look {
         require(!order.copy && look.fits(), "Invalid look")?;
@@ -1016,12 +1018,11 @@ fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(Path
     }
     say("Finding the light");
     // First like the recording: the same frames, so the same edit fits.
-    let (wide, high) = edit::frame(look.upright);
+    let (wide, high) = look.frame().size();
+    let (w, h) = if look.upright { (540, 960) } else { (960, 540) };
     let length = frames as f64 / fps as f64;
     let mut inputs = words(&format!(
-        "-f lavfi -i color=white:s={}x{}:r={fps}:d={length:.4}",
-        wide / 2,
-        high / 2
+        "-f lavfi -i color=white:s={w}x{h}:r={fps}:d={length:.4}"
     ));
     let mut graph = "[0:v]format=yuv420p[a0]".to_string();
     for (i, part) in track.parts.iter().enumerate() {

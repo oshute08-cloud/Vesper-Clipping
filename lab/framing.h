@@ -3,12 +3,22 @@
 #include <cmath>
 #include <stdexcept>
 
-// The picture of a recording. Its long side is always 1920. A source that is
-// clearly upright gets an upright one, so nothing of it is scaled down to fit
-// a wide picture.
+// The picture of a recording: 16:9, with this many pixels on its short side. A
+// source that is clearly upright gets an upright one, so nothing of it is
+// scaled down to fit a wide picture.
 struct Canvas {
     int w=1920, h=1080;
-    static Canvas of(int w,int h) { return w>0 && w*5<h*4 ? Canvas{1080,1920} : Canvas{}; }
+    static Canvas of(int w,int h,int lines=1080) {
+        const int longer=lines*16/9;
+        return w>0 && w*5<h*4 ? Canvas{lines,longer} : Canvas{longer,lines};
+    }
+    // What the user chose, but no more than there is to see. A window can lack
+    // a few lines for its title. Up to 1080 it is always as chosen.
+    static int limit(int chosen,int there) {
+        for (int lines : {2160,1440})
+            if (chosen>=lines && there*11>=lines*10) return lines;
+        return chosen==720 ? 720 : 1080;
+    }
     bool upright() const { return h>w; }
     bool operator==(const Canvas& o) const { return w==o.w && h==o.h; }
 };

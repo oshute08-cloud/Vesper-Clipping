@@ -10,7 +10,7 @@ import unittest
 import test_timeline
 import test_export
 from test_export import FF, PROBE, VESPER, export, run_bytes, run_text
-from test_timeline import clip, convert
+from test_timeline import FPS, clip, convert
 
 
 def size(path):
@@ -23,6 +23,14 @@ def grey(path, places, frame=0):
     w, h = size(path)
     raw = run_bytes([FF, '-v', 'error', '-i', path, '-vf', f'select=eq(n\\,{frame}),extractplanes=y', '-frames:v', '1', '-f', 'rawvideo', 'pipe:1'])
     return [sum(raw[(y+j)*w+x+i] for i in range(-4, 4) for j in range(-4, 4))/64 for x, y in places]
+
+
+def middle(path):
+    """The number of each frame, read from its middle line."""
+    w, h = size(path)
+    raw = run_bytes([FF, '-v', 'error', '-i', path, '-vf', f'crop={w}:16:0:{h//2-8},scale=16:1:flags=area,format=gray', '-fps_mode',
+                     'passthrough', '-f', 'rawvideo', 'pipe:1'])
+    return [sum((raw[i+bit] > 125) << bit for bit in range(14)) for i in range(0, len(raw), 16)]
 
 
 class Upright(unittest.TestCase):
@@ -153,6 +161,54 @@ class UprightTimeline(test_timeline.Timeline):
     # These bring wide clips of their own.
     test_an_hdr_clip_gets_the_colours_it_had = test_an_hdr_clip_shines_as_before = None
 
+
+
+class FineTimeline(test_timeline.Timeline):
+    """The same with recordings in 1440p, and a smaller clip among them."""
+    size, other, lines = '2560:1440', '1920:1080', 1440
+    test_an_hdr_clip_gets_the_colours_it_had = test_an_hdr_clip_shines_as_before = None
+
+
+class Sizes(unittest.TestCase):
+    """Recordings of other sizes than 1080p."""
+    order, check = test_export.Export.order, test_export.Export.check
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.temp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def take(self, wide, high):
+        self.source = self.folder/f'{wide}.mp4'
+        clip(self.source, self.folder, 0, ['Mix', 'Game', 'Mic', 'Discord'], '-c:v h264_nvenc -profile:v high', size=f'{wide}:{high}')
+
+    def test_cuts_copies_and_shared_videos(self):
+        for wide, high in (1280, 720), (2560, 1440), (3840, 2160), (1440, 2560):
+            self.take(wide, high)
+            up = high > wide
+            for spans, copy in (([(37, 151), (299, 480)], False), ([(0, 77), (120, 200)], True)):
+                out = self.check(spans, copy)
+                self.assertEqual(size(out), (wide, high))
+                out.unlink()
+            for look, wanted in ((dict(shape='tall' if up else 'wide', height=min(wide, high)), (wide, high)),
+                                 (dict(shape='wide', height=1080), (1920, 1080)), (dict(shape='tall', height=1080, blurred=True), (1080, 1920))):
+                out = export(self.order([[60, 180]]) | dict(look=dict(look, rate=60)))
+                self.assertEqual(size(out), wanted)
+                # The frames in their order, where the width is all there.
+                if look['shape'] == 'wide' or up or look.get('blurred'):
+                    found = middle(out)
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(found, range(60, 180, 2))), 1, (wide, look))
+                out.unlink()
+
+    def test_a_clip_of_another_size_fits(self):
+        self.take(1920, 1080)
+        made = self.folder/'larger.mp4'
+        self.assertEqual(convert(self.source, made, FPS, False, 1440), 0)
+        self.assertEqual(size(made), (2560, 1440))
 
 if __name__ == '__main__':
     unittest.main()

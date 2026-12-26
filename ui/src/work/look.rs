@@ -80,7 +80,7 @@ pub fn plan(
 ) -> Option<Plan> {
     let (ratio, zoom) = (width as f64 / height as f64, f64::from(look.zoom) / 100.);
     // The recording's own size.
-    let source = edit::frame(look.upright);
+    let source = look.frame().size();
     let (across, down) = (source.0 as f64, source.1 as f64);
     let whole = across / down;
     let (crop, (width, height)) = if look.blurred && (ratio - whole).abs() > 0.01 {

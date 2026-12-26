@@ -14,6 +14,12 @@ constexpr size_t reserveBytes = 32000000;
 // Decimal cap includes page slack. Leave 8 MB outside the pool for bounded
 // metadata and pipe staging. The 32 MB producer reserve is inside this limit.
 constexpr size_t pageBudget = 512000000-8000000;
+// Longer or finer replays get what they need: the pictures, some slack for
+// pages that are not full, and the same reserve.
+constexpr size_t budgetFor(unsigned mbps, unsigned seconds) {
+    const size_t pictures = size_t(mbps)*seconds*125000;
+    return std::max(pageBudget, pictures+pictures/16+reserveBytes);
+}
 constexpr unsigned fps = 120;
 
 // Only the owner thread can reclaim a mapped input, in submission order.

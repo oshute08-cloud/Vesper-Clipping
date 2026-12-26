@@ -239,9 +239,9 @@ fn prepare(
     };
     require(
         RATES.contains(&fps)
-            && [25, 40, 60].contains(&mbps)
+            && [25, 40, 60, 90, 120].contains(&mbps)
             && [15, 30, 60, 120].contains(&history)
-            && history * mbps <= 3600,
+            && history * mbps <= 7200,
         "Unsupported replay profile",
     )?;
     let routes = var("VESPER_AUDIO").unwrap_or_default();
@@ -568,15 +568,6 @@ impl Session {
             | "REPLAY_OFF" | "VIEW_GAME" | "VIEW_DESKTOP" | "SHOT" | "SHOT_FAILED" | "ARMED"
             | "STOPPING" => self.event(&message.to_ascii_lowercase().replace('_', "-")),
             "GAME_SILENT" => self.event("game-silent"),
-            "CANVAS 1080 1920" | "CANVAS 1920 1080" => {
-                let upright = message.ends_with("1920");
-                webcam::UPRIGHT.store(upright, Ordering::Relaxed);
-                self.event(if upright {
-                    "canvas upright"
-                } else {
-                    "canvas wide"
-                });
-            }
             "GAME_LEFT" => {
                 self.choose(Target::default(), false, String::new());
                 return true;
@@ -599,6 +590,12 @@ impl Session {
                     // The same game replaced its window.
                     self.target.lock().unwrap().window = window;
                     self.event(&format!("window {window}"));
+                } else if let Some(size) = message.strip_prefix("CANVAS ") {
+                    let sides = size.split(' ').filter_map(|v| v.parse::<u32>().ok());
+                    if let [w, h] = sides.collect::<Vec<_>>()[..] {
+                        webcam::UPRIGHT.store(h > w, Ordering::Relaxed);
+                        self.event(&format!("canvas {w} {h}"));
+                    }
                 } else if let Some(switch) = message.strip_prefix("SWITCH ") {
                     // How long it took until the other view was there.
                     let now = std::time::SystemTime::now()

@@ -208,7 +208,10 @@ public:
         const auto out=describe(MFVideoFormat_H264);
         winrt::check_hresult(out->SetUINT32(MF_MT_AVG_BITRATE,usual));
         out->SetUINT32(MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_High);
-        out->SetUINT32(MF_MT_MPEG2_LEVEL,hz>120 ? eAVEncH264VLevel5_2 : eAVEncH264VLevel5_1);
+        const UINT64 blocks=UINT64((picture.Width+15)/16)*((picture.Height+15)/16)*hz;
+        // Beyond this Windows has no name for it, and the encoder decides.
+        if (blocks<=2073600)
+            out->SetUINT32(MF_MT_MPEG2_LEVEL,blocks>983040 ? eAVEncH264VLevel5_2 : eAVEncH264VLevel5_1);
         winrt::check_hresult(codec->SetOutputType(0,out.get(),0));
         winrt::check_hresult(codec->SetInputType(0,describe(MFVideoFormat_NV12).get(),0));
         set(CODECAPI_AVEncCommonMeanBitRate,usual);

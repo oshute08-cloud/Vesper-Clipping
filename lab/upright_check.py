@@ -46,15 +46,15 @@ def place(h):
     return found[-1]
 
 
-def record(w, h, keep=None):
+def record(w, h, keep=None, lines=1080, profile='120,60,15', seconds=4, at=None):
     """A clip of a window of this size: its picture's size and one frame."""
     ident = f'window-{time.time_ns()}'
     folder = ROOT/'runs'/ident
     folder.mkdir(parents=True)
-    x, y = place(h)
+    x, y = at or place(h)
     hwnd = user.CreateWindowExW(0x08000080, 'STATIC', 'Vesper upright check', 0x80000000, x, y, w, h, None, None, None, None)
     user.SetWindowPos(wt.HWND(hwnd), wt.HWND(1), x, y, w, h, 0x50)
-    env = dict(os.environ, VESPER_PROFILE='120,60,15', VESPER_START='replay', VESPER_GAME_FIRST='0', VESPER_AUDIO='Game',
+    env = dict(os.environ, VESPER_PROFILE=profile, VESPER_LINES=str(lines), VESPER_START='replay', VESPER_GAME_FIRST='0', VESPER_AUDIO='Game',
                VESPER_FRAMING='0,100,50,50', VESPER_CLIP_IMAGE='0', VESPER_CLIP_KEY=str(6 << 8 | 0x78))
     for name in ('VESPER_CLIP_DIR', 'VESPER_AUTO_SWITCH'):
         env.pop(name, None)
@@ -79,11 +79,12 @@ def record(w, h, keep=None):
         wait(lambda: 'armed' in events(), 15)
         said = next((e for e in events() if e.startswith('canvas ')), '')
         start = time.monotonic()
-        wait(lambda: time.monotonic()-start > 4, 6)
+        wait(lambda: time.monotonic()-start > seconds, seconds+3)
         signal(ident, 'save')
         wait(lambda: any(e.startswith('ready ') for e in events()), 20)
         signal(ident, 'stop')
         bridge.wait(20)
+        record.report = json.loads((folder/'replay.json').read_text())
         clip = next(folder.glob('Vesper-*.mp4'))
         about = json.loads(sp.check_output([PROBE, '-v', 'error', '-select_streams', 'v', '-show_entries',
                                             'stream=width,height,avg_frame_rate', '-of', 'json', clip], creationflags=HIDDEN))
@@ -105,7 +106,7 @@ def record(w, h, keep=None):
 
 def main():
     size, raw, said = record(1080, 1920, sys.argv[1] if len(sys.argv) > 1 else None)
-    assert size == (1080, 1920) and said == 'canvas upright', (size, said)
+    assert size == (1080, 1920) and said == 'canvas 1080 1920', (size, said)
     # Every one of the lines is there, at the edges and in the middle. Windows
     # draws nothing beyond a screen, so the last ones need a high one.
     for y in (8, 960, 1911) if place(1920) != (60, 60) else (8, 960):
@@ -114,7 +115,7 @@ def main():
         assert min(apart) > 120, (y, min(apart))
     print('    every line of one pixel is there')
     size, raw, said = record(1000, 1100)
-    assert size == (1920, 1080) and said == 'canvas wide', (size, said)
+    assert size == (1920, 1080) and said == 'canvas 1920 1080', (size, said)
     row = raw[540*1920:541*1920]
     shown = [x for x in range(1920) if row[x] > 40]
     assert abs(shown[-1]-shown[0]+1-982) <= 8, (shown[0], shown[-1])

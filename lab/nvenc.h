@@ -91,7 +91,7 @@ class NvEncoder final : public Encoder {
         maxWidth = cap(NV_ENC_CAPS_WIDTH_MAX);
         maxHeight = cap(NV_ENC_CAPS_HEIGHT_MAX);
         if (maxWidth < int(wide) || maxHeight < int(high) || !cap(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT))
-            throw std::runtime_error("1080p asynchronous encode unsupported");
+            throw std::runtime_error("Picture size or asynchronous encode unsupported");
         NV_ENC_PRESET_CONFIG base{};
         base.version = NV_ENC_PRESET_CONFIG_VER;
         base.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -118,7 +118,10 @@ class NvEncoder final : public Encoder {
         rc.lookaheadDepth = 0;
         if (sink && setting(L"VESPER_ADAPTIVE",0,{0,1})) rc.enableAQ = 1;
         auto& avc = config.encodeCodecConfig.h264Config;
-        avc.level = hz>120 ? NV_ENC_LEVEL_H264_52 : NV_ENC_LEVEL_H264_51;
+        // By the number of blocks a second, as the standard has it.
+        const UINT64 blocks = UINT64((wide+15)/16)*((high+15)/16)*hz;
+        avc.level = blocks<=983040 ? NV_ENC_LEVEL_H264_51 : blocks<=2073600 ? NV_ENC_LEVEL_H264_52 :
+                    blocks<=4177920 ? NV_ENC_LEVEL_H264_60 : NV_ENC_LEVEL_H264_61;
         avc.idrPeriod = config.gopLength;
         avc.repeatSPSPPS = 1;
         avc.chromaFormatIDC = 1;

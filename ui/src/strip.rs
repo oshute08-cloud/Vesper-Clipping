@@ -34,9 +34,12 @@ pub struct Part {
 pub struct Strip {
     pub title: String,
     pub fps: i64,
-    /// All of its pictures are 1080 by 1920.
+    /// All of its pictures are higher than wide.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upright: bool,
+    /// And have this many pixels on their short side.
+    #[serde(default = "edit::usual_lines", skip_serializing_if = "edit::is_usual")]
+    pub lines: u32,
     pub parts: Vec<Part>,
 }
 impl Part {
@@ -66,6 +69,12 @@ impl Strip {
     }
     pub fn store(&self, path: &Path) -> io::Result<()> {
         library::store(path, self)
+    }
+    pub fn frame(&self) -> edit::Frame {
+        edit::Frame {
+            upright: self.upright,
+            lines: self.lines,
+        }
     }
     pub fn frames(&self) -> i64 {
         self.parts.iter().map(|p| p.frames).sum()
@@ -167,10 +176,10 @@ fn parameters(config: &[u8]) -> Option<Vec<u8>> {
 }
 /// Whether the pictures of a file can be on a timeline of this rate and shape
 /// as they are.
-pub fn suits(video: &mp4::Stream, fps: i64, upright: bool) -> bool {
+pub fn suits(video: &mp4::Stream, fps: i64, frame: edit::Frame) -> bool {
     video.codec == "avc1"
         && video.recorded()
-        && video.upright() == upright
+        && video.frame() == frame
         && !video.reordered
         && video.fps() == Some(fps)
         && video.start == 0.
@@ -342,7 +351,7 @@ impl Strip {
         })
     }
     fn size(&self) -> (u32, u32) {
-        let (w, h) = edit::frame(self.upright);
+        let (w, h) = self.frame().size();
         (w as u32, h as u32)
     }
     fn index(
@@ -612,8 +621,17 @@ mod tests {
     }
     fn part(path: &Path) -> Part {
         let video = mp4::read(path).unwrap().swap_remove(0);
-        assert!(suits(&video, 60, video.upright()));
-        assert!(!suits(&video, 60, !video.upright()));
+        let frame = video.frame();
+        assert!(suits(&video, 60, frame));
+        let turned = edit::Frame {
+            upright: !frame.upright,
+            ..frame
+        };
+        let finer = edit::Frame {
+            lines: 1440,
+            ..frame
+        };
+        assert!(!suits(&video, 60, turned) && !suits(&video, 60, finer));
         Part {
             path: path.into(),
             clip: String::new(),
@@ -671,6 +689,7 @@ mod tests {
                 title: String::new(),
                 fps: 60,
                 upright,
+                lines: 1080,
                 parts: files.iter().map(|f| part(f)).collect(),
             };
             let wanted: Vec<_> = files.iter().flat_map(|f| hash("-i @", &[f])).collect();
@@ -707,6 +726,7 @@ mod tests {
             title: String::new(),
             fps: 60,
             upright: false,
+            lines: 1080,
             parts,
         };
         assert!(!strip.holds(&[[0, 60]]) && strip.holds(&[[0, 30]]) && strip.missing().is_empty());

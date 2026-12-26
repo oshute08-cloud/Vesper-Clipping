@@ -87,8 +87,8 @@ int wmain(int argc, wchar_t** argv) try {
     const int mbps = continuous && argc==18 ? _wtoi(argv[16]) : 40;
     const int length = continuous && argc==18 ? _wtoi(argv[17]) : 60;
     if ((hz!=30 && hz!=60 && hz!=120 && hz!=144 && hz!=240) ||
-        (mbps!=25 && mbps!=40 && mbps!=60) ||
-        (length!=15 && length!=30 && length!=60 && length!=120) || length*mbps>3600) return 1;
+        (mbps!=25 && mbps!=40 && mbps!=60 && mbps!=90 && mbps!=120) ||
+        (length!=15 && length!=30 && length!=60 && length!=120) || length*mbps>7200) return 1;
     const bool selected = continuous || (argc == 14 && !wcscmp(argv[7], L"--selected") && !wcscmp(argv[12],L"f8"));
     const bool rolling = selected || (argc == 13 && wcscmp(argv[7], L"--replay") == 0);
     const bool native = rolling || ((argc == 11 || argc == 12) && wcscmp(argv[7], L"--nvenc") == 0);
@@ -198,14 +198,28 @@ int wmain(int argc, wchar_t** argv) try {
     const auto bright=continuous && !switching ? shownIn() : std::nullopt;
     std::shared_ptr<Conversion> conversion;
     // Decided by what the session starts with. The encoder keeps it.
-    Canvas canvas=continuous ? Canvas::of(size.Width,size.Height) : Canvas{};
+    wchar_t lines[8]{};
+    const int wanted=continuous && GetEnvironmentVariableW(L"VESPER_LINES",lines,8) ? _wtoi(lines) : 1080;
+    if (wanted!=720 && wanted!=1080 && wanted!=1440 && wanted!=2160) throw std::runtime_error("Unknown resolution");
+    const auto pictureFor=[wanted](int w,int h) { return Canvas::of(w,h,Canvas::limit(wanted,std::min(w,h))); };
+    Canvas canvas=continuous ? pictureFor(size.Width,size.Height) : Canvas{};
     std::unique_ptr<SourceSwitch> sources;
     bool previewReady=false, liveReady=false, airReady=false, shutterReady=false;
     if (switching) {
         sources = std::make_unique<SourceSwitch>(window,pid,f,interval,hz,gameFirst,
             inspectable.as<dx::Direct3D11::IDirect3DDevice>(),signal,
             [&](int w,int h,bool desktop,std::optional<HdrScreen> hdr) {
-                if (!conversion) canvas=Canvas::of(w,h);
+                if (!conversion) {
+                    // A game can start in a small window. Its screen tells how
+                    // large it, or the desktop, is going to be.
+                    MONITORINFO screen{sizeof(screen)};
+                    int there=std::min(w,h);
+                    if (!desktop && GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&screen)) {
+                        const RECT& r=screen.rcMonitor;
+                        there=std::max(there,int(std::min(r.right-r.left,r.bottom-r.top)));
+                    }
+                    canvas=Canvas::of(w,h,Canvas::limit(wanted,there));
+                }
                 // Show the whole screen. A game crop makes no sense there.
                 auto made=std::make_shared<Conversion>(d3d,w,h,true,slots,mode,0u,true,hz,
                     desktop ? std::array<int,4>{1,100,50,50} : layout,logo,conversion.get(),true,hdr,canvas);
@@ -261,7 +275,7 @@ int wmain(int argc, wchar_t** argv) try {
         if (switching) conversion->present(sources->desktop());
     }
     std::unique_ptr<replay::Pipe> sink;
-    if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length);
+    if (rolling) sink = std::make_unique<replay::Pipe>(argv[12],seconds*hz,hz,length,mbps);
     std::unique_ptr<Encoder> encoder;
     if (native) {
         // NVENC first. Other cards are used through Windows.
@@ -351,7 +365,7 @@ int wmain(int argc, wchar_t** argv) try {
         nextTurnCheck=t+f/2;
         const auto shown=sources->size();
         const bool busy=WaitForSingleObject(recordRequest.get(),0)==WAIT_OBJECT_0 || sink->awaiting();
-        if (busy || Canvas::of(shown.Width,shown.Height)==canvas) { turnedAt=0; return false; }
+        if (busy || Canvas::of(shown.Width,shown.Height).upright()==canvas.upright()) { turnedAt=0; return false; }
         if (!turnedAt) turnedAt=t;
         return t-turnedAt>=f*(sources->desktop() ? length : 3);
     };

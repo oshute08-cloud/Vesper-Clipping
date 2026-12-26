@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include "framing.h"
 #include <map>
+#include <string>
 #include <tuple>
 
 // P15/P16. This variant has exactly one writer for each luma sample and
@@ -65,12 +66,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     uvPlane[cell] = (128.0 + 112.0*chroma)/255.0;
 }
 )";
+        const auto across=std::to_string(canvas.w), down=std::to_string(canvas.h);
         const D3D_SHADER_MACRO defines[] = {{"GROUP_WIDTH",width==8?"8":"16"},
-            {"WIDTH",canvas.upright()?"1080":"1920"},{"HEIGHT",canvas.upright()?"1920":"1080"},
+            {"WIDTH",across.c_str()},{"HEIGHT",down.c_str()},
             {framed?"FRAMED":nullptr,"1"},{nullptr,nullptr}};
         // Switching sources rebuilds this object. Compile each variant once.
-        static std::map<std::tuple<unsigned,bool,bool>,winrt::com_ptr<ID3DBlob>> compiled;
-        auto& code = compiled[{width,framed,canvas.upright()}];
+        static std::map<std::tuple<unsigned,bool,int,int>,winrt::com_ptr<ID3DBlob>> compiled;
+        auto& code = compiled[{width,framed,canvas.w,canvas.h}];
         winrt::com_ptr<ID3DBlob> errors;
         auto hr = code ? S_OK : D3DCompile(program,sizeof(program)-1,"vesper",defines,nullptr,"main","cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());

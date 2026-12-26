@@ -390,14 +390,43 @@ impl Cutout {
 /// The folder for copies made to be posted, inside the clip folder. Library
 /// doesn't list what is in it.
 pub const TIKTOK: &str = "TikTok";
-/// The size of a recording.
-pub fn frame(upright: bool) -> (i64, i64) {
-    if upright { (1080, 1920) } else { (1920, 1080) }
+/// How many lines a recording can have, or columns when it is upright.
+pub const LINES: [u32; 4] = [720, 1080, 1440, 2160];
+/// The picture of a recording. It is 16:9 or 9:16.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Frame {
+    pub upright: bool,
+    /// Pixels on its short side.
+    pub lines: u32,
+}
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            upright: false,
+            lines: 1080,
+        }
+    }
+}
+impl Frame {
+    pub fn size(self) -> (i64, i64) {
+        let (short, long) = (i64::from(self.lines), i64::from(self.lines) * 16 / 9);
+        if self.upright {
+            (short, long)
+        } else {
+            (long, short)
+        }
+    }
+}
+pub fn usual_lines() -> u32 {
+    1080
+}
+pub fn is_usual(lines: &u32) -> bool {
+    *lines == 1080
 }
 /// How high a recording is for its width.
 pub fn slope(upright: bool) -> f32 {
-    let (w, h) = frame(upright);
-    h as f32 / w as f32
+    if upright { 16. / 9. } else { 9. / 16. }
 }
 /// How a finished video for sharing differs from the recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -459,9 +488,13 @@ pub struct Look {
     /// Only this part of the recording, at this size. For drawing cutouts.
     #[serde(skip)]
     pub cut: Option<([f32; 4], (i64, i64))>,
-    /// The recording is 1080 by 1920. Belongs to the clip, not to the choices.
+    /// The recording is higher than wide. Belongs to the clip, not to the
+    /// choices, like the next one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub upright: bool,
+    /// Pixels on the short side of the recording.
+    #[serde(skip_serializing_if = "is_usual")]
+    pub lines: u32,
     /// Everything over the picture is drawn in black. For light maps.
     #[serde(skip)]
     pub blank: bool,
@@ -498,11 +531,19 @@ impl Default for Look {
             cutouts: vec![],
             cut: None,
             upright: false,
+            lines: 1080,
             blank: false,
         }
     }
 }
 impl Look {
+    /// The picture of the recording.
+    pub fn frame(&self) -> Frame {
+        Frame {
+            upright: self.upright,
+            lines: self.lines,
+        }
+    }
     pub fn ratio(&self) -> f32 {
         match self.shape.as_str() {
             "tall" => 9. / 16.,
@@ -560,7 +601,8 @@ impl Look {
     }
     pub fn fits(&self) -> bool {
         ["wide", "tall", "square", "portrait"].contains(&self.shape.as_str())
-            && [720, 1080, 1440, 2160].contains(&self.height)
+            && LINES.contains(&self.height)
+            && LINES.contains(&self.lines)
             && [30, 60, 120].contains(&self.rate)
             && self.megabytes <= 4000
             && self.lift.fits()

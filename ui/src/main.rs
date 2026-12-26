@@ -1035,7 +1035,12 @@ impl App {
                 for (i, (label, value)) in [
                     (
                         "Quality",
-                        format!("1080p    ·    {} fps", self.recorder.profile.fps).as_str(),
+                        format!(
+                            "{}    ·    {} fps",
+                            self.recorder.profile.name(),
+                            self.recorder.profile.fps
+                        )
+                        .as_str(),
                     ),
                     (
                         "History",

@@ -36,6 +36,8 @@ struct Rows<'a> {
     y: f32,
     /// Why these settings cannot change now.
     locked: Option<&'static str>,
+    /// From one row to the next.
+    step: f32,
 }
 impl Rows<'_> {
     /// Returns the place for a control of this width.
@@ -46,10 +48,10 @@ impl Rows<'_> {
         let hint = self.locked.unwrap_or(hint);
         text(ui, x, y + 39., hint, 14.5, MUTED);
         ui.painter().line_segment(
-            [pos2(x, y + STEP - 3.), pos2(x + w, y + STEP - 3.)],
+            [pos2(x, y + self.step - 3.), pos2(x + w, y + self.step - 3.)],
             Stroke::new(1_f32, Color32::from_white_alpha(16)),
         );
-        self.y += STEP;
+        self.y += self.step;
         rect(x + w - width, y + 7., width, 40.)
     }
     fn switch(&mut self, name: &str, hint: &str, on: bool) -> bool {
@@ -175,6 +177,8 @@ impl App {
             x,
             w,
             y: 182. + lift,
+            // This section has one row more than fits otherwise.
+            step: if self.section == 1 { 54. } else { STEP },
             locked: None,
         };
         match self.section {
@@ -377,11 +381,36 @@ impl App {
         rows.locked = active.then_some("Stop capture to change this.");
         let mut p = self.recorder.profile;
         let rates = RATES.map(|r| (r, format!("{r} fps")));
-        let rates: Vec<_> = rates.iter().map(|(r, l)| (*r, l.as_str())).collect();
+        let rates: Vec<_> = (rates.iter())
+            .filter(|(r, _)| p.lines < 2160 || *r <= 120)
+            .map(|(r, l)| (*r, l.as_str()))
+            .collect();
         if let Some(v) = rows.choice("Frame rate", "More frames look smoother.", p.fps, &rates) {
             p.fps = v;
         }
-        const BITRATES: [(u16, &str); 3] = [(25, "25 Mbps"), (40, "40 Mbps"), (60, "60 Mbps")];
+        const LINES: [(u16, &str); 4] = [
+            (720, "720p"),
+            (1080, "1080p"),
+            (1440, "1440p"),
+            (2160, "4K"),
+        ];
+        if let Some(v) = rows.choice(
+            "Resolution",
+            "Never more than your screen has. Finer clips need more space and a stronger card.",
+            p.lines,
+            &LINES,
+        ) {
+            // Each size has a bitrate that suits it. It can be changed after.
+            (p.lines, p.mbps) = (v, recorder::suited(v));
+            p = p.fitted();
+        }
+        const BITRATES: [(u16, &str); 5] = [
+            (25, "25 Mbps"),
+            (40, "40 Mbps"),
+            (60, "60 Mbps"),
+            (90, "90 Mbps"),
+            (120, "120 Mbps"),
+        ];
         if let Some(v) = rows.choice(
             "Bitrate",
             "The most a busy scene may use. Calm scenes need less.",
@@ -389,10 +418,7 @@ impl App {
             &BITRATES,
         ) {
             p.mbps = v;
-            // Two minutes fit in memory at the lowest bitrate only.
-            if p.seconds * p.mbps > 3600 {
-                p.seconds = 60;
-            }
+            p = p.fitted();
         }
         const LENGTHS: [(u16, &str); 4] = [
             (15, "15 seconds"),
@@ -400,13 +426,17 @@ impl App {
             (60, "60 seconds"),
             (120, "120 seconds"),
         ];
-        let most = if p.mbps > 25 { 3 } else { 4 };
-        let hint = if most == 3 {
-            "How much is kept in memory. 120 seconds needs 25 Mbps."
-        } else {
-            "How much is kept in memory, ready to be saved."
-        };
-        if let Some(v) = rows.choice("Replay length", hint, p.seconds, &LENGTHS[..most]) {
+        let most = if p.mbps > 60 { 3 } else { 4 };
+        let hint = format!(
+            "Kept in memory, which takes up to {} MB with these settings.{}",
+            p.memory(),
+            if most == 3 {
+                " 120 seconds needs 60 Mbps or less."
+            } else {
+                ""
+            }
+        );
+        if let Some(v) = rows.choice("Replay length", &hint, p.seconds, &LENGTHS[..most]) {
             p.seconds = v;
         }
         self.recorder.adopt(p);

@@ -18,9 +18,9 @@ pub struct Wish {
     /// Pictures a second, for one video that goes on a timeline.
     #[serde(default)]
     rate: Option<i64>,
-    /// And whether that timeline is upright.
+    /// And the pictures of that timeline.
     #[serde(default)]
-    upright: bool,
+    frame: edit::Frame,
 }
 const MOST: usize = 64;
 pub struct Source {
@@ -32,8 +32,8 @@ pub struct Source {
     pub tracks: HashMap<String, usize>,
     /// Its colours have to be brought back to those of a recording.
     tall: bool,
-    /// Clearly higher than wide.
-    pub upright: bool,
+    /// The picture that suits it.
+    pub frame: edit::Frame,
     /// Set for a Vesper recording.
     layout: Option<media::Layout>,
 }
@@ -70,7 +70,7 @@ pub fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
         frames,
         tracks,
         tall: video.tall,
-        upright: video.upright(),
+        frame: video.frame(),
         layout,
     })
 }
@@ -82,14 +82,14 @@ pub struct About {
     /// Its pictures can be shown as they are.
     pub fits: bool,
 }
-pub fn about(path: &Path, rate: i64, upright: bool) -> Done<About> {
+pub fn about(path: &Path, rate: i64, frame: edit::Frame) -> Done<About> {
     let source = open(path, Some(rate))?;
     require(source.frames > 0, "The video is empty")?;
     let streams = mp4::read(path)?;
     let fits = source.layout.as_ref().is_some_and(|l| l.fps == rate)
         && streams
             .first()
-            .is_some_and(|v| strip::suits(v, rate, upright));
+            .is_some_and(|v| strip::suits(v, rate, frame));
     let has = |r: &&str| source.tracks.contains_key(*r);
     Ok(About {
         frames: source.frames,
@@ -97,9 +97,9 @@ pub fn about(path: &Path, rate: i64, upright: bool) -> Done<About> {
         fits,
     })
 }
-/// Whether a timeline that starts with this video is upright.
-pub fn upright(path: &Path) -> Done<bool> {
-    Ok(open(path, None)?.upright)
+/// The pictures of a timeline that starts with this video.
+pub fn frame(path: &Path) -> Done<edit::Frame> {
+    Ok(open(path, None)?.frame)
 }
 /// The rate of a timeline that starts with this video.
 pub fn rate(path: &Path) -> Done<i64> {
@@ -114,13 +114,13 @@ pub fn rate(path: &Path) -> Done<i64> {
     Ok(if rate > 75. { 120 } else { 60 })
 }
 /// The first picture of a video from elsewhere, to show until it is converted.
-pub fn poster(path: &Path, (rate, upright): (i64, bool), target: &Path) -> Done {
+pub fn poster(path: &Path, (rate, frame): (i64, edit::Frame), target: &Path) -> Done {
     let mut source = open(path, Some(rate))?;
     source.frames = 1;
     let folder = target.parent().ok_or(Fail::Bad("No folder"))?;
     let part = target.with_extension(format!("{}.tmp", unique()));
     encode_told(
-        converting(&source, (rate, upright), &part),
+        converting(&source, (rate, frame), &part),
         (1, rate),
         20,
         Pictures::Files,
@@ -146,8 +146,7 @@ fn keep_light(source: &Source, upright: bool, target: &Path, folder: &Path) -> D
     // In times white, as a logarithm. The space around another shape is dark.
     let level = "st(0,max(max(r(X,Y),g(X,Y)),b(X,Y)));\
                  clip((log(max(ld(0),0.001))/log(2)+.25)/5,0,.95)";
-    let (w, h) = edit::frame(upright);
-    let (w, h) = (w / 2, h / 2);
+    let (w, h) = if upright { (540, 960) } else { (960, 540) };
     args.extend(words(&format!(
         "-map 0:v:0 -an -vf fps=30:start_time=0,\
          scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,pad={w}:{h}:-1:-1,setsar=1,\
@@ -227,20 +226,20 @@ pub fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<St
 /// Make the pictures of one video fit behind Vesper recordings.
 fn convert(
     source: &Source,
-    (fps, upright): (i64, bool),
+    (fps, frame): (i64, edit::Frame),
     output: &Path,
     folder: &Path,
     told: &dyn Fn(i64),
 ) -> Done {
     let frames = source.frames;
-    let args = converting(source, (fps, upright), output);
+    let args = converting(source, (fps, frame), output);
     let limit = 120 + frames / 10;
     encode_told(args, (frames, fps), limit, Pictures::Files, folder, told)?;
     check_frames(output, fps, frames, &[0])
 }
-fn converting(source: &Source, (fps, upright): (i64, bool), output: &Path) -> Args {
+fn converting(source: &Source, (fps, frame): (i64, edit::Frame), output: &Path) -> Args {
     let frames = source.frames;
-    let (w, h) = edit::frame(upright);
+    let (w, h) = frame.size();
     let mut args = words("-v error -xerror -nostdin -n");
     args.extend(words(coder::reader()));
     args.extend(input(&source.path));
@@ -290,13 +289,13 @@ pub fn main(wish: &Wish) -> Done {
         sources.push(open(path, Some(fps))?);
     }
     // One for a timeline takes its shape, several take that of the first.
-    let upright = match wish.rate {
-        Some(_) => wish.upright,
-        None => sources[0].upright,
+    let frame = match wish.rate {
+        Some(_) => wish.frame,
+        None => sources[0].frame,
     };
     let ready = |s: &Source| {
         let layout = s.layout.as_ref();
-        layout.is_some_and(|l| (l.fps, l.upright) == (fps, upright))
+        layout.is_some_and(|l| (l.fps, l.frame) == (fps, frame))
     };
     let mut starts = vec![];
     let mut total = 0;
@@ -343,7 +342,7 @@ pub fn main(wish: &Wish) -> Done {
                 };
                 say(&format!("{what} · {all}%"));
             };
-            convert(source, (fps, upright), &file, &work.0, &told)?;
+            convert(source, (fps, frame), &file, &work.0, &told)?;
             done += source.frames;
         }
         let path = file.to_string_lossy().replace('\\', "/");
@@ -400,7 +399,7 @@ pub fn main(wish: &Wish) -> Done {
         // Only stands in for the original, which has the inputs and a name.
         // How bright an HDR video was is kept, so nobody has to guess later.
         if sources[0].tall {
-            let _ = keep_light(&sources[0], upright, &wish.target, folder);
+            let _ = keep_light(&sources[0], frame.upright, &wish.target, folder);
         }
         return Ok(());
     }
@@ -423,7 +422,7 @@ mod tests {
             frames,
             tracks: tracks.iter().map(|t| t.to_string()).zip(0..).collect(),
             tall: false,
-            upright: false,
+            frame: edit::Frame::default(),
             layout: None,
         }
     }

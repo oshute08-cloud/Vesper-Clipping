@@ -356,7 +356,21 @@ pub fn read(path: &Path) -> Done<Vec<Stream>> {
 impl Stream {
     /// It has the size of a recording, in either direction.
     pub fn recorded(&self) -> bool {
-        !self.turned && matches!((self.width, self.height), (1920, 1080) | (1080, 1920))
+        !self.turned
+            && edit::LINES.contains(&self.lines())
+            && self.width.max(self.height) == self.lines() * 16 / 9
+    }
+    /// Pixels on its short side.
+    pub fn lines(&self) -> u32 {
+        self.width.min(self.height)
+    }
+    /// The picture of a recording that suits this video best.
+    pub fn frame(&self) -> edit::Frame {
+        let lines = if self.recorded() { self.lines() } else { 1080 };
+        edit::Frame {
+            upright: self.upright(),
+            lines,
+        }
     }
     /// Clearly higher than wide, as it is shown. `Canvas::of` in lab/framing.h
     /// draws the same line.

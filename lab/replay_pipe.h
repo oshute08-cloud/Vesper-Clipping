@@ -131,8 +131,8 @@ class Pipe {
     }
 public:
     const unsigned rate;
-    explicit Pipe(std::wstring_view spec, Slot count, unsigned hz=fps, unsigned length=60)
-        : history(65536,pageBudget,reserveBytes,hz,length), replaySeconds(length), continuous(count==0), rate(hz) {
+    explicit Pipe(std::wstring_view spec, Slot count, unsigned hz=fps, unsigned length=60, unsigned mbps=40)
+        : history(65536,budgetFor(mbps,length),reserveBytes,hz,length), replaySeconds(length), continuous(count==0), rate(hz) {
         const bool interactive = spec == L"f8" || spec == L"test-f8";
         while (!interactive && !spec.empty()) {
             const auto end = spec.find(L',');

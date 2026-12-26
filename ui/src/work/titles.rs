@@ -10,9 +10,9 @@ use std::{collections::HashSet, io::BufRead};
 const RATE: f64 = 2.;
 /// Lowest priority there is, and no console.
 const IDLE: u32 = HIDDEN | 0x40;
-// Pictures are read at twice their size. The areas in 1920 x 1080 pixels are
+// Pictures are read at twice the size that they have in 1080p. The areas in 1920 x 1080 pixels are
 // the middle banner, the room name, the score list and the player card.
-const FILTER: &str = "fps=2,format=gray,split=4[a][b][c][d];[a]crop=800:370:560:190[a1];\
+const FILTER: &str = "fps=2,scale=1920:1080:flags=bicubic,format=gray,split=4[a][b][c][d];[a]crop=800:370:560:190[a1];\
     [b]crop=800:50:560:818[b1];[c]crop=290:180:1430:500[c1];[d]crop=510:180:270:740[d1];\
     [c1][d1]hstack[e];[a1][b1][e]vstack=3,scale=1600:1200:flags=bicubic";
 

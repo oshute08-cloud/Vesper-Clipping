@@ -71,8 +71,7 @@ fn plain(config: &[u8]) -> bool {
 pub struct Layout {
     pub fps: i64,
     pub names: Vec<String>,
-    /// 1080 by 1920.
-    pub upright: bool,
+    pub frame: edit::Frame,
     /// Equal for files whose pictures can follow each other as they are.
     pub decoder: (i64, Vec<u8>),
 }
@@ -103,7 +102,7 @@ pub fn layout(path: &Path, frames: i64) -> Done<Layout> {
     Ok(Layout {
         fps,
         names,
-        upright: video.upright(),
+        frame: video.frame(),
         decoder: (video.scale, video.config.clone()),
     })
 }

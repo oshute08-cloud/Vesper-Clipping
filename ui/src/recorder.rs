@@ -205,7 +205,25 @@ pub(super) struct Profile {
     pub mbps: u16,
     pub seconds: u16,
     preview: bool,
+    /// Lines of the picture. A smaller screen gives fewer.
+    #[serde(default = "usual")]
+    pub lines: u16,
 }
+fn usual() -> u16 {
+    1080
+}
+/// Megabits a second that a picture of this many lines should have.
+pub(super) fn suited(lines: u16) -> u16 {
+    match lines {
+        ..=720 => 25,
+        721..=1080 => 40,
+        1081..=1440 => 60,
+        _ => 120,
+    }
+}
+/// The most that a replay may hold, in megabits.
+const MOST: u32 = 7200;
+pub(super) const BITRATES: [u16; 5] = [25, 40, 60, 90, 120];
 impl Default for Profile {
     fn default() -> Self {
         Self {
@@ -213,6 +231,7 @@ impl Default for Profile {
             mbps: 40,
             seconds: 60,
             preview: true,
+            lines: 1080,
         }
     }
 }
@@ -227,9 +246,35 @@ impl Profile {
     }
     pub fn valid(&self) -> bool {
         RATES.contains(&self.fps)
-            && [25, 40, 60].contains(&self.mbps)
+            && BITRATES.contains(&self.mbps)
             && [15, 30, 60, 120].contains(&self.seconds)
-            && self.seconds * self.mbps <= 3600
+            && edit::LINES.contains(&self.lines.into())
+            && self.megabits() <= MOST
+            && (self.lines < 2160 || self.fps <= 120)
+    }
+    fn megabits(&self) -> u32 {
+        u32::from(self.seconds) * u32::from(self.mbps)
+    }
+    /// Megabytes of memory for the replay, at most.
+    pub fn memory(&self) -> u32 {
+        self.megabits() / 8
+    }
+    /// Keep a replay that fits, by making it shorter. No encoder makes 240
+    /// pictures a second in 4K.
+    pub fn fitted(mut self) -> Self {
+        if self.lines >= 2160 {
+            self.fps = self.fps.min(120);
+        }
+        while self.megabits() > MOST {
+            self.seconds /= 2;
+        }
+        self
+    }
+    pub fn name(&self) -> String {
+        match self.lines {
+            2160 => "4K".into(),
+            lines => format!("{lines}p"),
+        }
     }
 }
 fn next(options: &[u16], value: u16) -> u16 {
@@ -362,8 +407,8 @@ pub(super) struct Recorder {
     /// The game gives no pictures. The desktop is recorded instead.
     #[serde(skip)]
     silent: bool,
-    /// The running session records 1080 by 1920.
-    upright: bool,
+    /// The picture of the running session.
+    canvas: (u32, u32),
 }
 
 /// Show a folder in Explorer.
@@ -664,6 +709,7 @@ impl Recorder {
             "VESPER_AUTO_SWITCH",
             if self.automation.follow { "1" } else { "0" },
         );
+        command.env("VESPER_LINES", self.profile.lines.to_string());
         command.env("VESPER_SCREEN", self.automation.screen.to_string());
         let detect = self.automation.follow && self.automation.detect;
         command.env("VESPER_DETECT", if detect { "1" } else { "0" });
@@ -1015,8 +1061,12 @@ impl Recorder {
                 "view-game" => (self.desktop, self.silent) = (false, false),
                 "view-desktop" => self.desktop = true,
                 "game-silent" => self.silent = true,
-                "canvas upright" => self.upright = true,
-                "canvas wide" => self.upright = false,
+                s if s.starts_with("canvas ") => {
+                    let mut sides = s[7..].split(' ').map(str::parse);
+                    if let (Some(Ok(w)), Some(Ok(h))) = (sides.next(), sides.next()) {
+                        self.canvas = (w, h);
+                    }
+                }
                 "game none" => {
                     self.identity = None;
                     self.chosen = None;
@@ -1750,13 +1800,22 @@ impl Recorder {
                     row(ui, x, y, label, format!("{value}     ›"))
                 }
             };
-            if setting(164., "Frame rate", format!("{} fps", p.fps)) {
+            if setting(148., "Resolution", p.name()) {
+                p.lines = next(&[720, 1080, 1440, 2160], p.lines);
+                p.mbps = suited(p.lines);
+                *p = p.fitted();
+            }
+            if setting(195., "Frame rate", format!("{} fps", p.fps)) {
                 p.fps = next(&RATES, p.fps);
+                if p.lines >= 2160 && p.fps > 120 {
+                    p.fps = RATES[0];
+                }
             }
-            if setting(218., "Bitrate", format!("{} Mbps", p.mbps)) {
-                p.mbps = next(&[25, 40, 60], p.mbps);
+            if setting(242., "Bitrate", format!("{} Mbps", p.mbps)) {
+                p.mbps = next(&BITRATES, p.mbps);
+                *p = p.fitted();
             }
-            if setting(272., "Replay length", format!("{} seconds", p.seconds)) {
+            if setting(289., "Replay length", format!("{} seconds", p.seconds)) {
                 p.seconds = next(&[15, 30, 60, 120], p.seconds);
             }
             self.persist(old);
@@ -1836,7 +1895,7 @@ impl Recorder {
                     ui,
                     x,
                     449.,
-                    "120 seconds requires 25 Mbps",
+                    "This replay is too long for its bitrate",
                     19.,
                     Color32::LIGHT_RED,
                 );
@@ -1965,11 +2024,18 @@ impl Recorder {
                     19.,
                     WHITE,
                 );
-                let size = if self.active && self.upright {
-                    "H.264   ·   1080 × 1920"
-                } else {
-                    "H.264   ·   1920 × 1080"
+                let (w, h) = match self.canvas {
+                    (0, _) => {
+                        let lines = u32::from(self.profile.lines);
+                        (lines * 16 / 9, lines)
+                    }
+                    _ if !self.active => {
+                        let lines = u32::from(self.profile.lines);
+                        (lines * 16 / 9, lines)
+                    }
+                    canvas => canvas,
                 };
+                let size = format!("H.264   ·   {w} × {h}");
                 text(ui, x, 552., size, 18., MUTED);
                 text(
                     ui,
@@ -2505,6 +2571,7 @@ mod tests {
             mbps: 25,
             seconds: 15,
             preview: true,
+            lines: 1080,
         };
         ctx.style_mut(|s| s.animation_time = 0.);
         let click = |app: &mut App, x, y| {
