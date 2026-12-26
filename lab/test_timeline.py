@@ -126,8 +126,26 @@ class Timeline(unittest.TestCase):
         text = self.line.read_text()
         gone = self.folder/'gone.strip'
         gone.write_text(text.replace('two.mp4', 'nowhere.mp4'))
+        order = self.order([[900, 1003]]) | dict(source=str(gone))
         with self.assertRaises(ValueError):
-            export(self.order([[0, 100]]) | dict(source=str(gone)))
+            export(order)
+        # The edit can do without it, and the rest keeps its place.
+        out = export(order | dict(spans=[[400, 480], [970, 1100]]))
+        self.assertEqual(numbers(out), [self.shown[i] for a, b in [[400, 480], [970, 1100]] for i in range(a, b)])
+        self.heard(out, 1, self.clicks[1], [[400, 480], [970, 1100]])
+
+    def test_a_blend_holds_the_last_picture_of_its_clip(self):
+        # The next clip on the timeline must not show under it.
+        look = dict(shape='wide', height=1080, rate=60, speed=100)
+        plain = dict(fades=[[0, 0]]*2)
+        parts = [dict(span=[300, 480], shot={}) | plain, dict(span=[960, 1200], shot=dict(enter='Blend')) | plain]
+        out = export(self.order([[300, 480], [960, 1200]], look=look) | dict(parts=parts))
+        raw = sp.run([FF, '-v', 'error', '-i', out, '-vf', 'scale=16:1:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1'],
+                     check=True, stdout=sp.PIPE).stdout
+        bits = lambda n: [n >> b & 1 for b in range(14)]
+        first = raw[90*16:90*16+14]
+        # The blend begins with the picture before it, not with number 1000.
+        self.assertEqual([v > 125 for v in first], [bool(b) for b in bits(479)])
 
 
 if __name__ == '__main__':

@@ -327,8 +327,9 @@ fn cut_video(
             let kind = format!("settb=1/{fps},setpts=N,fps={fps},format=yuv420p|yuvj420p");
             graph.push(format!("{main},{kind}[w{i}]"));
             graph.push(format!(
-                "[{count}:v:0]tpad=stop_mode=clone:stop=-1,trim=end_frame={},{kind}[t{i}]",
-                tail.frames
+                "[{count}:v:0]trim=end_frame={},tpad=stop_mode=clone:stop=-1,trim=end_frame={},\
+                 {kind}[t{i}]",
+                tail.read, tail.frames
             ));
             graph.push(format!(
                 "[t{i}][w{i}]xfade=transition=fade:duration={:.6}:offset=0,\
@@ -350,7 +351,7 @@ fn cut_video(
     ));
     for tail in tails {
         let at = (tail.from as f64 - 0.5).max(0.) / fps as f64;
-        let length = (tail.frames + 2) as f64 / fps as f64;
+        let length = (tail.read + 2) as f64 / fps as f64;
         inputs.extend(words(&format!("-ss {at:.6} -t {length:.6}")));
         inputs.extend(input(source));
     }
@@ -361,9 +362,11 @@ struct Tail {
     span: usize,
     from: i64,
     frames: i64,
+    /// How many of them there are.
+    read: i64,
 }
 /// The blends between these ranges, which each hold one or more whole parts.
-fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, frames: i64) -> Vec<Tail> {
+fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, ends: &[i64]) -> Vec<Tail> {
     let (mut found, mut at) = (vec![], 0);
     for (i, pair) in spans.windows(2).enumerate() {
         let [_, end] = pair[0];
@@ -382,10 +385,14 @@ fn tails(spans: &[Span], parts: &[Part], look: &Look, fps: i64, frames: i64) -> 
         let wanted = (edit::BLEND * fps as f64 * speed).round() as i64;
         let length = wanted.min(part.span[1] - part.span[0]);
         if end != pair[1][0] && length > 1 {
+            // No further than its clip goes. Its last picture then stays.
+            let last = ends.iter().copied().find(|e| *e >= end).unwrap_or(end);
+            let from = end.min(last - 1);
             found.push(Tail {
                 span: i + 1,
-                from: end.min(frames - 1),
+                from,
                 frames: length,
+                read: length.min(last - from),
             });
         }
     }
@@ -528,7 +535,10 @@ fn finished(
     let size = (look.cut).map_or_else(|| look::canvas(&look.shape, short), |c| c.1);
     let total = ((seconds * rate as f64).round_ties_even() as i64).max(1);
     let plan = look::plan(look, size, (spans, job.parts), fps, rate, total);
-    let blends = |spans: &[Span]| tails(spans, job.parts, look, fps, job.frames);
+    // A blend holds the last picture where a clip ends. The next one in the
+    // timeline has nothing to do with it.
+    let ends = job.line.map_or(vec![job.frames], |l| l.strip.starts());
+    let blends = |spans: &[Span]| tails(spans, job.parts, look, fps, &ends);
     let (pictures, cuts, used) = cut_video(source, spans, fps, None, &blends(spans));
     let inner = plan.as_ref().map_or(size, |p| p.size);
     // What comes from the tool, and how it gets larger after that.
@@ -785,7 +795,7 @@ pub fn main(order: &Order) -> Done {
         require(0 <= *a && a < b && *b <= frames, "Invalid cuts")?;
     }
     let line = match strip::is(source) {
-        true => Some(line::Line::open(source)?),
+        true => Some(line::Line::open(source, spans)?),
         false => None,
     };
     let (key, size, rate, names) = if let Some(line) = &line {

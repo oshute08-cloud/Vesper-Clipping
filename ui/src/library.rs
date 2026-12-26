@@ -639,8 +639,11 @@ impl Library {
         if cfg!(test) || self.earlier || self.player.is_some() || self.parked.is_some() {
             return;
         }
+        let edited = strip::used(&settings().join("edits/timelines"));
         let old: Vec<_> = surplus(&self.clips, u64::from(limit) * 1_000_000_000, |c| {
-            self.favorites.contains(&c.id) || self.details.title(&c.id).is_some()
+            self.favorites.contains(&c.id)
+                || self.details.title(&c.id).is_some()
+                || edited.contains(&c.path)
         })
         .into_iter()
         .map(|i| self.clips[i].path.clone())

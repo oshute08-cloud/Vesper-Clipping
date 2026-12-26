@@ -9,14 +9,27 @@ pub struct Line {
     stamps: Vec<Stamp>,
 }
 impl Line {
-    pub fn open(path: &Path) -> Done<Self> {
-        let strip = Strip::open(path).ok_or(Fail::Bad("Unknown timeline"))?;
-        require(strip.whole(), "A clip of the timeline is missing")?;
+    pub fn open(path: &Path, spans: &[[i64; 2]]) -> Done<Self> {
+        let mut strip = Strip::open(path).ok_or(Fail::Bad("Unknown timeline"))?;
+        require(strip.holds(spans), "A clip of the timeline is missing")?;
+        // One that the edit does not show can be gone. Another stands in, so
+        // the rest keeps its place.
+        let any = strip.parts.iter().find(|p| p.there()).cloned();
+        let any = any.ok_or(Fail::Bad("Every clip is missing"))?;
         let mut sources = vec![];
-        for part in &strip.parts {
-            let source = append::open(part.file(), Some(strip.fps))?;
-            require(source.frames == part.frames, "A clip has changed")?;
-            sources.push(source);
+        for part in &mut strip.parts {
+            if part.there() {
+                let source = append::open(part.file(), Some(strip.fps))?;
+                require(source.frames == part.frames, "A clip has changed")?;
+                sources.push(source);
+            } else {
+                (part.poster, part.ready) =
+                    (Some(any.file().into()), Some(part.file().to_path_buf()));
+                let mut source = append::open(any.file(), Some(strip.fps))?;
+                source.frames = part.frames;
+                source.tracks.clear();
+                sources.push(source);
+            }
         }
         let stamps = sources.iter().map(|s| stamp(&s.path));
         Ok(Self {

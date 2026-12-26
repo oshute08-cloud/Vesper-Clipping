@@ -246,7 +246,12 @@ pub fn main(wish: &Wish) -> Done {
             file = work.0.join(format!("{i}.partial"));
             let told = |part: i64| {
                 let all = (done * 100 + part * source.frames) / much.max(1);
-                say(&format!("Adding {all}%"));
+                let what = if wish.rate.is_some() {
+                    "Converting a clip"
+                } else {
+                    "Adding"
+                };
+                say(&format!("{what} · {all}%"));
             };
             convert(source, fps, &file, &work.0, &told)?;
             done += source.frames;

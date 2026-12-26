@@ -395,7 +395,15 @@ pub struct Studio {
     converting: Option<line::Converting>,
     /// What converting says, and what cannot be converted.
     progress: String,
+    /// A timeline of which a clip was converted just now.
+    stale: Option<PathBuf>,
     unfit: Vec<PathBuf>,
+    /// Its index is being read, before the player opens it.
+    priming: Option<Receiver<bool>>,
+    /// Clips of the chosen timeline that are not where they were.
+    lost: Vec<usize>,
+    /// The timelines in the open menu: file, title and what it holds.
+    lines: Vec<(PathBuf, String, String)>,
     /// Clips being picked to add, in order.
     pub choosing: Option<library::Chooser>,
     /// The Library's folder, for videos that start here.
@@ -771,9 +779,9 @@ impl Studio {
             let _ = library::store(&self.home.join("last.json"), &last);
         }
         self.choose_clip(last.0, last.1);
-        self.parked = self
-            .chosen
-            .as_ref()
+        self.look_for_clips();
+        self.parked = (self.chosen.as_ref())
+            .filter(|_| self.lost.is_empty())
             .map(|(path, _)| player::Parked::fresh(path.clone()));
     }
     /// Release the decoder and waveforms. The edit and playhead stay.
@@ -808,6 +816,9 @@ impl Studio {
     }
     /// Reopen the clip when the page is visible again.
     fn wake(&mut self, ctx: &Context) {
+        if self.parked.is_some() && !self.primed(ctx) {
+            return;
+        }
         if let Some(parked) = self.parked.take() {
             self.movie = parked.wake();
             if self.movie.is_none() {
@@ -2351,20 +2362,36 @@ impl Studio {
                 MUTED,
             );
         }
-        if let Some((path, title)) = self.chosen.clone().filter(|_| self.movie.is_none())
-            && button(tools, rect(x, 264., w, 46.), "Continue last edit", false)
+        let half = (w - 12.) * 0.5;
+        let mut y = 264.;
+        if !self.lost.is_empty() {
+            for (i, label) in ["Find it", "Look in a folder"].into_iter().enumerate() {
+                let r = rect(x + i as f32 * (half + 12.), y, half, 46.);
+                if button(tools, r, label, i == 0) {
+                    self.find_clip(i == 1);
+                }
+            }
+            y += 58.;
+        } else if let Some((path, title)) = self.chosen.clone().filter(|_| self.movie.is_none())
+            && button(tools, rect(x, y, w, 46.), "Continue last edit", false)
         {
             self.open(path, title);
         }
+        if self.chosen.is_some() && self.lost.is_empty() {
+            y += 58.;
+        }
         let free = self.adding.is_none() && self.movie.is_none();
-        let pick = rect(x, if self.chosen.is_some() { 322. } else { 264. }, w, 46.);
+        let pick = rect(x, y, half, 46.);
         let hit = tools
-            .add_enabled_ui(free, |ui| {
-                button(ui, pick, "Start with several clips", false)
-            })
+            .add_enabled_ui(free, |ui| button(ui, pick, "Start with several", false))
             .inner;
         if hit {
+            self.chosen = None;
+            self.lost.clear();
             self.choose();
+        }
+        if self.timelines(tools, rect(x + half + 12., y, half, 46.)) {
+            return false;
         }
         let status = self.queue.status();
         text(tools, x, 456., recorder::short(&status, 34), 16., MUTED);
@@ -4766,6 +4793,10 @@ impl Studio {
         let title = recorder::short(&p.title, ((all - 10.) / 7.8) as usize);
         text(ui, x, 163., title, 16., WHITE);
         let library = button(ui, rect(x + all - 100., 102., 100., 38.), "Library", false);
+        if self.timelines(ui, rect(x + all - 230., 102., 120., 38.)) {
+            return library;
+        }
+        let p = self.project.as_ref().unwrap();
         let pieces = p.edit.spans.len();
         let summary = format!(
             "{} of {}   ·   {} piece{}   ·   Original kept",
@@ -4832,7 +4863,9 @@ impl Studio {
         let busy = self.queue.busy();
         // Puts a finished GIF on the clipboard.
         self.sending(ui.ctx());
-        let status = if busy || self.note.is_empty() {
+        let status = if !busy && !self.progress.is_empty() {
+            self.progress.clone()
+        } else if busy || self.note.is_empty() {
             self.queue.status()
         } else {
             self.note.clone()

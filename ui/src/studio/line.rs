@@ -260,7 +260,7 @@ impl Studio {
             self.open(added.path, adding.title);
         }
         self.note = match count {
-            0 => String::new(),
+            0 => return,
             1 => "Clip added at the end".into(),
             n => format!("{n} clips added at the end"),
         };
@@ -359,12 +359,21 @@ impl Studio {
                     3 => "Not enough free space to convert a clip".into(),
                     _ => "One of the clips cannot be converted".into(),
                 };
-            } else if self.project.as_ref().is_some_and(|p| p.path == now.line)
-                && let Some(clip) = read(&now.line)
-                && let Some(p) = &mut self.project
+            }
+            self.stale = Some(now.line);
+        }
+        if self.stale.is_some() && self.adding.is_none() {
+            let line = self.stale.take();
+            if let Some(p) = self
+                .project
+                .as_ref()
+                .filter(|p| Some(&p.path) == line.as_ref())
             {
-                p.clip = clip;
-                self.renew(ctx);
+                // Take the converted one instead of its picture.
+                let (path, title) = (p.path.clone(), p.title.clone());
+                let note = std::mem::take(&mut self.note);
+                self.append(ctx, path, title, vec![], true);
+                self.note = note;
             }
             return;
         }
@@ -407,11 +416,208 @@ impl Studio {
         let Some(p) = self.project.as_ref().filter(|p| strip::is(&p.path)) else {
             return true;
         };
-        let whole = Strip::open(&p.path).is_some_and(|s| s.whole());
+        let Some(strip) = Strip::open(&p.path) else {
+            self.note = "This timeline cannot be read".into();
+            return false;
+        };
+        let whole = strip.holds(&p.edit.spans);
         if !whole {
-            self.note = "Wait until every clip is converted".into();
+            self.note = if strip.missing().is_empty() {
+                "Wait until every clip is converted".into()
+            } else {
+                "A clip of this timeline is not where it was. Open it again to find it".into()
+            };
         }
         whole
+    }
+    /// Read the index of a timeline before its player needs it. The window
+    /// goes on meanwhile.
+    pub(super) fn primed(&mut self, ctx: &Context) -> bool {
+        let Some((path, _)) = self.chosen.clone().filter(|(p, _)| strip::is(p)) else {
+            return true;
+        };
+        if let Some(rx) = &self.priming {
+            if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                return false;
+            }
+            self.priming = None;
+            return true;
+        }
+        if strip::known(&path) {
+            return true;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.priming = Some(rx);
+        let ctx = ctx.clone();
+        self.adder.run(move || {
+            let _ = tx.send(strip::row(&path).is_some());
+            ctx.request_repaint();
+        });
+        false
+    }
+    /// Whether the clips of the chosen timeline are all there.
+    pub(super) fn look_for_clips(&mut self) {
+        self.lost.clear();
+        let Some((path, _)) = self.chosen.as_ref().filter(|(p, _)| strip::is(p)) else {
+            return;
+        };
+        let Some(strip) = Strip::open(path) else {
+            self.note = "This timeline cannot be read".into();
+            return;
+        };
+        self.lost = strip.missing();
+        if let Some(&first) = self.lost.first() {
+            let name = strip.parts[first].path.file_name().unwrap_or_default();
+            let name = recorder::short(&name.to_string_lossy(), 26);
+            self.note = match self.lost.len() {
+                1 => format!("{name} is not where it was"),
+                n => format!("{name} and {} more are not where they were", n - 1),
+            };
+        }
+    }
+    /// Point the timeline at a clip that was moved, and at others beside it.
+    pub(super) fn find_clip(&mut self, folder: bool) {
+        let picked = if folder {
+            player::folder(Some(self.owner))
+        } else {
+            player::pick(self.owner, 7)
+        };
+        if let Ok(Some(picked)) = picked {
+            self.found_at(&picked);
+        }
+    }
+    pub(super) fn found_at(&mut self, picked: &Path) {
+        let Some((path, title)) = self.chosen.clone() else {
+            return;
+        };
+        let Some(mut strip) = Strip::open(&path) else {
+            return;
+        };
+        let beside = match picked.is_dir() {
+            true => Some(picked),
+            false => picked.parent(),
+        };
+        let mut found = 0;
+        for (n, &i) in self.lost.iter().enumerate() {
+            let part = &mut strip.parts[i];
+            let moved = beside
+                .zip(part.path.file_name())
+                .map(|(d, name)| d.join(name));
+            // The chosen file can have another name now.
+            let named = (n == 0 && picked.is_file()).then(|| picked.to_path_buf());
+            // Moving or copying keeps the size, so no other video passes.
+            let size = part.clip.rsplit(':').nth(1);
+            let same = |file: &PathBuf| {
+                let bytes = file.metadata().map_or(0, |m| m.len()).to_string();
+                size == Some(&*bytes)
+                    && videos::about(file, strip.fps)
+                        .is_ok_and(|a| a.frames == part.frames && a.names == part.names)
+            };
+            if let Some(file) = named
+                .into_iter()
+                .chain(moved)
+                .find(|f| f.is_file() && same(f))
+            {
+                part.path = file;
+                found += 1;
+            }
+        }
+        if found == 0 {
+            self.note = "That is not the clip this timeline had".into();
+            return;
+        }
+        if let Err(e) = strip.store(&path) {
+            self.note = why(e.into(), &path);
+            return;
+        }
+        self.open(path, title);
+    }
+    /// The button and the menu with every timeline. True once one was chosen.
+    pub(super) fn timelines(&mut self, ui: &mut Ui, r: Rect) -> bool {
+        let id = ui.id().with("timelines");
+        if button(ui, r, "Timelines", false) {
+            self.lines = strip::all(&self.own_home().join("timelines"))
+                .into_iter()
+                .take(7)
+                .map(|(path, s)| {
+                    let seconds = s.frames() / s.fps;
+                    let clips = match s.parts.len() {
+                        1 => "1 clip".to_owned(),
+                        n => format!("{n} clips"),
+                    };
+                    let about = format!("{clips}   {:02}:{:02}", seconds / 60, seconds % 60);
+                    (path, recorder::short(&s.title, 24), about)
+                })
+                .collect();
+            bloom::toggle(ui.ctx(), id, r);
+        }
+        let here = self.project.as_ref().map(|p| p.path.clone());
+        let open = here.as_ref().is_some_and(|p| strip::is(p));
+        let mut list: Vec<_> = (self.lines.iter())
+            .map(|(path, title, about)| {
+                bloom::Choice::new(title, about, Some(path) == here.as_ref())
+            })
+            .collect();
+        list.push(bloom::Choice::new("New timeline", "choose clips", false));
+        if open {
+            list.push(bloom::Choice::new(
+                "Remove this one",
+                "its clips stay",
+                false,
+            ));
+        }
+        let Some(picked) = bloom::menu(ui, id, 380., &list) else {
+            return false;
+        };
+        if let Some((path, title, _)) = self.lines.get(picked).cloned() {
+            if Some(&path) != here.as_ref() {
+                self.open(path, title);
+            }
+        } else if picked == self.lines.len() {
+            self.leave();
+            self.choose();
+        } else if let Some(path) = here {
+            let saved = self
+                .home
+                .join(file_name(&self.project.as_ref().unwrap().key));
+            self.leave();
+            if details::recycle(&path) {
+                details::recycle(&saved);
+                self.tidy();
+                self.note = "The timeline is in the Recycle Bin. Its clips stay".into();
+            } else {
+                self.note = "This timeline could not be removed".into();
+            }
+        }
+        true
+    }
+    /// Close the project, with nothing in its place.
+    fn leave(&mut self) {
+        self.close();
+        self.parked = None;
+        self.project = None;
+        self.chosen = None;
+        self.origin = None;
+        self.note.clear();
+    }
+    /// Remove converted clips that no timeline uses any more.
+    fn tidy(&mut self) {
+        let home = self.own_home();
+        self.adder.run(move || {
+            let parts = strip::all(&home.join("timelines")).into_iter();
+            let used: Vec<_> = parts
+                .flat_map(|(_, s)| s.parts)
+                .flat_map(|p| [p.ready, p.poster])
+                .flatten()
+                .collect();
+            let made = std::fs::read_dir(home.join("converted"));
+            for file in made.into_iter().flatten().flatten() {
+                if !used.contains(&file.path()) {
+                    // A player can still have it open. Then it goes next time.
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        });
     }
 }
 
@@ -489,7 +695,7 @@ mod tests {
         }
         wait(&mut s, &ctx, "converted it", |s| {
             let Some(p) = &s.project else { return false };
-            Strip::open(&p.path).unwrap().whole() && s.converting.is_none() && rests(s)
+            Strip::open(&p.path).unwrap().holds(&[[0, 1440]]) && s.converting.is_none() && rests(s)
         });
         let shown = |i: i64| match i / 480 {
             0 => i,
@@ -588,5 +794,39 @@ mod tests {
             frames(s) == 1440 && rests(s)
         });
         assert_eq!(s.project.as_ref().unwrap().edit.len(), 960);
+        // A clip was moved. Another video in its place is not taken for it.
+        let (path, title) = s.chosen.clone().unwrap();
+        s.leave();
+        let away = folder.join("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::rename(folder.join("two.mp4"), away.join("other name.mp4")).unwrap();
+        s.open(path.clone(), title);
+        assert_eq!(s.lost, [1]);
+        assert!(s.note.contains("two.mp4"), "{}", s.note);
+        step(&mut s, &ctx);
+        assert!(s.movie.is_none() && s.project.is_none());
+        s.found_at(&folder.join("three.mov"));
+        assert_eq!(s.lost, [1]);
+        s.found_at(&away.join("other name.mp4"));
+        assert!(s.lost.is_empty(), "{}", s.note);
+        wait(&mut s, &ctx, "found it", |s| frames(s) == 1440 && rests(s));
+        assert_eq!(look(&mut s, 600).0, 1120);
+        // The original of a converted clip can go. An unused one is no loss.
+        std::fs::remove_file(folder.join("three.mov")).unwrap();
+        s.look_for_clips();
+        assert!(s.lost.is_empty() && s.whole());
+        let strip = Strip::open(&path).unwrap();
+        s.leave();
+        let ready = strip.parts[2].ready.clone().unwrap();
+        s.tidy();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ready.is_file(), "still used");
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..40 {
+            step(&mut s, &ctx);
+        }
+        s.tidy();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!ready.is_file(), "no timeline uses it any more");
     }
 }

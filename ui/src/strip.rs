@@ -44,6 +44,10 @@ impl Part {
     pub fn pending(&self) -> bool {
         self.ready.as_ref().is_some_and(|f| !f.is_file())
     }
+    /// Its pictures can be read.
+    pub fn there(&self) -> bool {
+        self.file().is_file()
+    }
     pub fn missing(&self) -> bool {
         // A converted one still works without its original.
         !self.file().is_file() && !self.path.is_file()
@@ -83,11 +87,17 @@ impl Strip {
             .map(|n| (*n).into())
             .collect()
     }
-    /// Whether all pictures are there to be exported.
-    pub fn whole(&self) -> bool {
-        self.parts
-            .iter()
-            .all(|p| !p.pending() && p.file().is_file())
+    /// Whether the pictures of these ranges are all there.
+    pub fn holds(&self, spans: &[[i64; 2]]) -> bool {
+        let used = |from: i64, to: i64| spans.iter().any(|[a, b]| *a < to && from < *b);
+        (self.parts.iter().zip(self.starts().windows(2)))
+            .all(|(p, at)| p.there() || !used(at[0], at[1]))
+    }
+    /// Clips which are gone, by their place on the timeline.
+    pub fn missing(&self) -> Vec<usize> {
+        (0..self.parts.len())
+            .filter(|i| self.parts[*i].missing())
+            .collect()
     }
 }
 
@@ -107,6 +117,7 @@ pub struct Row {
     pub pieces: Vec<Piece>,
     pub stream: mp4::Stream,
     /// Every clip decodes with the same headers.
+    #[cfg(test)]
     pub alike: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -321,6 +332,7 @@ impl Strip {
             files,
             pieces,
             stream,
+            #[cfg(test)]
             alike,
         })
     }
@@ -469,6 +481,37 @@ pub fn row(path: &Path) -> Option<std::sync::Arc<Row>> {
     let row = std::sync::Arc::new(strip.row(Reader::Windows).ok()?);
     *LAST.lock().ok()? = Some((path.into(), strip, waiting, row.clone()));
     Some(row)
+}
+
+/// The clip that a timeline begins with, or this one.
+pub fn first(path: &Path) -> PathBuf {
+    if is(path)
+        && let Ok(last) = LAST.lock()
+        && let Some((of, strip, ..)) = &*last
+        && of == path
+    {
+        return strip.parts[0].path.clone();
+    }
+    path.into()
+}
+/// Whether `row` answers at once.
+pub fn known(path: &Path) -> bool {
+    LAST.lock()
+        .is_ok_and(|l| l.as_ref().is_some_and(|(of, ..)| of == path))
+}
+/// Every timeline in this folder with when it was last changed, newest first.
+pub fn all(folder: &Path) -> Vec<(PathBuf, Strip)> {
+    let mut found: Vec<_> = (std::fs::read_dir(folder).into_iter().flatten().flatten())
+        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+        .filter_map(|(at, path)| Some((at, Strip::open(&path)?, path)))
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, s, path)| (path, s)).collect()
+}
+/// The originals that timelines still need.
+pub fn used(folder: &Path) -> std::collections::HashSet<PathBuf> {
+    let parts = all(folder).into_iter().flat_map(|(_, s)| s.parts);
+    parts.map(|p| p.path).collect()
 }
 
 /// Reads the joined video like a file, for our own code.
@@ -646,7 +689,7 @@ mod tests {
             fps: 60,
             parts,
         };
-        assert!(!strip.whole());
+        assert!(!strip.holds(&[[0, 60]]) && strip.holds(&[[0, 30]]) && strip.missing().is_empty());
         let whole = dir.join("whole.mp4");
         let mut joined = Joined::new(strip.row(Reader::Windows).unwrap()).unwrap();
         io::copy(&mut joined, &mut std::fs::File::create(&whole).unwrap()).unwrap();

@@ -1681,7 +1681,7 @@ impl App {
                 return;
             }
             if let Some(movie) = &self.desk.movie {
-                self.desk.game = lib.game_of(&movie.path);
+                self.desk.game = lib.game_of(&strip::first(&movie.path));
             }
             let away = self.desk.show(ui, &lib.root, blocked);
             // Files held over the window.
