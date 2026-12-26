@@ -133,7 +133,7 @@ class Tracks {
         for (auto& t:tracks) {
             t.at=UNSET;
             t.held.clear();
-            t.ended=!ok;
+            t.ended=!ok || t.channels==0;  // A clip without this track.
         }
         next=to;
     }

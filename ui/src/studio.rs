@@ -625,11 +625,7 @@ fn usual_weights(names: &[String]) -> Vec<f32> {
 /// Ask the exporter how loud each track is in the recorded Mix.
 fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>> {
     use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
-    let own = if cfg!(test) {
-        recorder::root().join("target/release/Vesper.exe")
-    } else {
-        std::env::current_exe().ok()?
-    };
+    let own = join::own_program().ok()?;
     let mut child = Command::new(own)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .args(["--work", "weights"])

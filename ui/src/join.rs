@@ -10,6 +10,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// The program that does the work. A test is another one, so it asks Vesper.
+pub fn own_program() -> io::Result<PathBuf> {
+    if cfg!(test) {
+        let built = std::env::var_os("VESPER_BIN").map(PathBuf::from);
+        let built = built.unwrap_or_else(|| recorder::root().join("target/release"));
+        return Ok(built.join("Vesper.exe"));
+    }
+    std::env::current_exe()
+}
+
 fn part(path: &Path) -> Option<(&str, u32, u32)> {
     let name = path.file_name()?.to_str()?;
     if !recorder::valid_clip(name) {
@@ -147,7 +157,7 @@ impl Job {
         std::thread::spawn(move || {
             let run = || -> io::Result<i32> {
                 input.push(b'\n');
-                let mut child = Command::new(std::env::current_exe()?)
+                let mut child = Command::new(own_program()?)
                     .creation_flags(
                         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
                             | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS,

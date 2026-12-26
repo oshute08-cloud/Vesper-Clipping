@@ -422,6 +422,24 @@ Player* vesper_open_row(const unsigned char* data, size_t size, const wchar_t* c
     if (p && !p->open(L"timeline.mp4",row.Get())) { delete p; p=nullptr; }
     return p;
 }
+// Brightness of the picture in the middle of 16 equal columns, for checks.
+int vesper_columns(Player* p, unsigned char* out) {
+    if (!p->frame) return 0;
+    D3D11_TEXTURE2D_DESC desc{};
+    p->frame->GetDesc(&desc);
+    desc.Usage=D3D11_USAGE_STAGING;
+    desc.BindFlags=desc.MiscFlags=0;
+    desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> copy;
+    D3D11_MAPPED_SUBRESOURCE data{};
+    if (FAILED(p->device->CreateTexture2D(&desc,nullptr,&copy))) return 0;
+    p->context->CopyResource(copy.Get(),p->frame.Get());
+    if (FAILED(p->context->Map(copy.Get(),0,D3D11_MAP_READ,0,&data))) return 0;
+    const auto* row=static_cast<const unsigned char*>(data.pData)+size_t(desc.Height/2)*data.RowPitch;
+    for (UINT i=0;i<16;++i) out[i]=row[(desc.Width*(2*i+1)/32)*4+1];
+    p->context->Unmap(copy.Get(),0);
+    return 1;
+}
 void vesper_close(Player* p) { delete p; }
 void vesper_compact() { compact(); }
 // 0 loading, 1 ended, 2 playing, 3 paused, -1 failed.

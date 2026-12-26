@@ -414,3 +414,179 @@ impl Studio {
         whole
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// `lab/timeline_check.py` makes the clips: numbered pictures at 120 a
+    /// second, 480 each. The third is from elsewhere.
+    #[test]
+    #[ignore = "Windows desktop and the clips of lab/timeline_check.py"]
+    fn clips_are_added_and_play_in_place() {
+        let folder = PathBuf::from(std::env::var_os("VESPER_TIMELINE_TEST").unwrap());
+        let ctx = Context::default();
+        let mut s = Studio {
+            home: folder.join("home"),
+            ..Studio::default()
+        };
+        fn step(s: &mut Studio, ctx: &Context) {
+            player::Player::pump();
+            s.tick(ctx, true);
+            if let Some(movie) = &mut s.movie {
+                movie.advance(None);
+            }
+            s.warm();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fn wait(s: &mut Studio, ctx: &Context, what: &str, done: impl Fn(&Studio) -> bool) -> f64 {
+            let start = Instant::now();
+            while !done(s) {
+                step(s, ctx);
+                assert!(start.elapsed().as_secs() < 60, "{what}: {}", s.note);
+            }
+            let took = start.elapsed().as_secs_f64();
+            println!("{what}: {:.0} ms", took * 1000.);
+            took
+        }
+        fn movie_about(s: &Studio) -> String {
+            s.movie.as_ref().unwrap().about()
+        }
+        let frames = |s: &Studio| s.project.as_ref().map_or(0, |p| p.clip.frames);
+        let rests = |s: &Studio| {
+            s.coming.is_none() && s.movie.as_ref().is_some_and(|m| m.resting().is_some())
+        };
+        s.open(folder.join("one.mp4"), "One".into());
+        wait(&mut s, &ctx, "opened", |s| frames(s) == 480 && rests(s));
+        s.change(|e| {
+            e.split(200);
+        });
+        // The levels are zero, so the check is not heard.
+        s.change(|e| e.sounds.iter_mut().for_each(|t| t.level = 0));
+        s.gather(&ctx, vec![folder.join("two.mp4")]);
+        let near = wait(&mut s, &ctx, "added a Vesper clip", |s| {
+            frames(s) == 960 && rests(s)
+        });
+        assert!(near < 2., "{near}");
+        s.gather(&ctx, vec![folder.join("three.mov")]);
+        wait(&mut s, &ctx, "added one from elsewhere", |s| {
+            frames(s) == 1440 && rests(s)
+        });
+        let look = |s: &mut Studio, frame: i64| {
+            s.movie.as_mut().unwrap().show_frame(frame);
+            let start = Instant::now();
+            while s.movie.as_ref().unwrap().resting() != Some(frame) {
+                step(s, &ctx);
+                assert!(start.elapsed().as_secs() < 10, "frame {frame}");
+            }
+            (
+                s.movie.as_ref().unwrap().number(),
+                start.elapsed().as_millis(),
+            )
+        };
+        // Until it is converted, its first picture stands in.
+        if s.converting.is_some() {
+            assert_eq!(look(&mut s, 1300).0, 2000);
+        }
+        wait(&mut s, &ctx, "converted it", |s| {
+            let Some(p) = &s.project else { return false };
+            Strip::open(&p.path).unwrap().whole() && s.converting.is_none() && rests(s)
+        });
+        let shown = |i: i64| match i / 480 {
+            0 => i,
+            1 => 1000 + i - 480,
+            _ => 2000 + (i - 960) / 2,
+        };
+        let mut slowest = 0;
+        for frame in [0, 479, 480, 481, 959, 960, 1439, 700, 1201, 3, 1000, 478] {
+            let (number, took) = look(&mut s, frame);
+            assert_eq!(number, shown(frame), "frame {frame}");
+            slowest = slowest.max(took);
+        }
+        println!("slowest jump: {slowest} ms");
+        wait(&mut s, &ctx, "waveforms", |s| {
+            s.waves.len() == 2 && s.waves.iter().all(|w| w.len() == 2400)
+        });
+        // Play over both joins. Every picture is the right one, and the sound
+        // stays with it.
+        let play = |s: &mut Studio, from: i64, until: i64| {
+            s.go(from);
+            let start = Instant::now();
+            while s.movie.as_ref().unwrap().resting().is_none() {
+                step(s, &ctx);
+                let movie = s.movie.as_ref().unwrap();
+                assert!(start.elapsed().as_secs() < 5, "{}", movie.about());
+            }
+            s.toggle();
+            let start = Instant::now();
+            let (mut last, mut seen, mut gap, mut off) = (Instant::now(), -1, (0, 0), 0_f64);
+            let mut all = vec![];
+            loop {
+                step(s, &ctx);
+                let movie = s.movie.as_ref().unwrap();
+                if movie.rolling() && movie.shown() != seen {
+                    if seen >= 0 {
+                        let stop = last.elapsed().as_millis();
+                        gap = gap.max((stop, movie.shown()));
+                        all.push(stop);
+                    }
+                    (seen, last) = (movie.shown(), Instant::now());
+                    let number = movie.number();
+                    assert!((number - shown(seen)).abs() <= 1, "{seen} shows {number}");
+                }
+                let error = s.sound.as_ref().map_or(0., |l| l.error());
+                if start.elapsed().as_millis() > 700 {
+                    off = off.max(error.abs());
+                }
+                if s.position() as i64 >= until {
+                    break;
+                }
+                if std::env::var_os("VESPER_TIMELINE_TRACE").is_some() {
+                    println!("{} {}", start.elapsed().as_millis(), movie_about(s));
+                }
+                assert!(
+                    start.elapsed().as_secs() < 30,
+                    "stuck at {seen}: {}",
+                    movie_about(s)
+                );
+            }
+            s.pause();
+            all.sort_unstable();
+            let usual = all[all.len() / 2];
+            println!(
+                "played {from} to {until}: {} pictures, one every {usual} ms, longest stop {} ms \
+                 before {}, sound off by {:.1} ms",
+                all.len() + 1,
+                gap.0,
+                gap.1,
+                off * 1000.
+            );
+            assert!(gap.0 < 120 && off < 0.03 && !s.plain);
+        };
+        play(&mut s, 20, 440);
+        play(&mut s, 300, 1300);
+        // Pieces in another order jump between the files.
+        println!("moving pieces");
+        s.change(|e| e.set_spans(vec![[1000, 1300], [100, 300], [600, 800]]));
+        println!("moved");
+        play(&mut s, 60, 640);
+        // Undo leads all the way back to the first clip alone.
+        while s.project.as_ref().is_some_and(|p| !p.undo.is_empty()) {
+            s.step_back(false);
+        }
+        assert_eq!(s.project.as_ref().unwrap().edit.spans, [[0, 480]]);
+        s.step_back(true);
+        s.step_back(true);
+        s.step_back(true);
+        assert_eq!(s.project.as_ref().unwrap().edit.len(), 960);
+        // Everything is there again after a restart.
+        s.close();
+        let mut s = Studio::load(folder.join("home"));
+        let (path, title) = s.chosen.clone().unwrap();
+        assert!(strip::is(&path) && title == "One");
+        s.open(path, title);
+        wait(&mut s, &ctx, "opened again", |s| {
+            frames(s) == 1440 && rests(s)
+        });
+        assert_eq!(s.project.as_ref().unwrap().edit.len(), 960);
+    }
+}

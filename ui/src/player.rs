@@ -21,6 +21,8 @@ unsafe extern "C" {
         duration: *mut f64,
     ) -> i32;
     fn vesper_open(path: *const u16) -> *mut c_void;
+    #[cfg(test)]
+    fn vesper_columns(p: *mut c_void, out: *mut u8) -> i32;
     fn vesper_open_row(
         data: *const u8,
         size: usize,
@@ -414,6 +416,40 @@ impl Player {
             duration: self.duration,
             fullscreen: self.fullscreen,
             restore_full: self.restore_full,
+        }
+    }
+    #[cfg(test)]
+    pub fn shown(&self) -> i64 {
+        self.shown
+    }
+    /// The number that lab/test_export.py drew on the picture.
+    #[cfg(test)]
+    pub fn number(&self) -> i64 {
+        let mut all = [0; 16];
+        assert_eq!(
+            unsafe { vesper_columns(self.handle.as_ptr(), all.as_mut_ptr()) },
+            1
+        );
+        let bit = |(i, v): (usize, &u8)| i64::from(*v > 125) << i;
+        all[..14].iter().enumerate().map(bit).sum()
+    }
+    #[cfg(test)]
+    pub fn about(&self) -> String {
+        format!(
+            "state {} shown {} aim {:?} sent {:?} again {:?} resume {} at {}",
+            self.state, self.shown, self.aim, self.sent, self.again, self.resume, self.position
+        )
+    }
+    #[cfg(test)]
+    pub fn pump() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let null_mut = std::ptr::null_mut;
+        unsafe {
+            let mut msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
     /// Checks run without sound.
