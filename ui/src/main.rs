@@ -909,7 +909,11 @@ impl App {
                 ui,
                 530. + dx * 0.5,
                 833. + dy,
-                if self.tab == 3 && self.desk.movie.is_some() && !self.settings {
+                if self.tab == 3
+                    && self.desk.movie.is_some()
+                    && shelf.player.is_none()
+                    && !self.settings
+                {
                     "S  Split   ·   Del  Remove   ·   I O  Start, end   ·   M  Mark   ·   Ctrl Z  Undo"
                 } else if shelf.player.is_some() {
                     "Space  Play   ·   ← →  5 s   ·   , .  Frame   ·   [ ]  Speed   ·   F  Full"
@@ -1715,7 +1719,7 @@ impl App {
     fn studio(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf {
-            let asking = self.desk.sure.is_some();
+            let asking = self.desk.sure.is_some() || self.desk.naming.is_some();
             let blocked = self.confirm_stop || self.recorder.controls || asking;
             self.desk.owner = lib.owner;
             self.desk.root.clone_from(&lib.root);
@@ -1725,6 +1729,7 @@ impl App {
             });
             if !dropped.is_empty() && !blocked {
                 self.desk.choosing = None;
+                lib.player = None;
                 self.desk.receive_files(ui.ctx(), dropped);
             }
             if let Some(chooser) = &mut self.desk.choosing {
@@ -1736,7 +1741,12 @@ impl App {
                         self.desk.gather(ui.ctx(), files);
                     }
                 }
+                // Watching one of them takes over the screen of the open clip.
+                self.desk.peeked |= lib.player.is_some();
                 return;
+            }
+            if std::mem::take(&mut self.desk.peeked) {
+                self.desk.look_again();
             }
             if let Some(movie) = &self.desk.movie {
                 self.desk.game = lib.game_of(&strip::first(&movie.path));
@@ -2419,7 +2429,7 @@ impl App {
         let Some(lib) = &mut self.shelf else {
             return;
         };
-        let editing = self.tab == 3;
+        let editing = self.tab == 3 && lib.player.is_none();
         let movie = if editing {
             &mut self.desk.movie
         } else {
@@ -2697,7 +2707,7 @@ impl App {
             });
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf
-            && (self.tab != 1
+            && (self.tab != 1 && (self.tab != 3 || self.desk.choosing.is_none())
                 || self.settings
                 || self.draft.is_some()
                 || self.confirm_stop
@@ -2731,6 +2741,10 @@ impl App {
         #[cfg(windows)]
         if self.desk.sure.is_some() && !self.confirm_stop {
             self.export_dialog(ctx);
+        }
+        #[cfg(windows)]
+        if self.desk.naming.is_some() && !self.confirm_stop {
+            self.desk.name_dialog(ctx);
         }
         #[cfg(windows)]
         if self.recorder.editor.open && !self.confirm_stop {

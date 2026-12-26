@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 53] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 54] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -42,6 +42,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 53] = [
     ("Studio-sections", false, Some(pos2(949., 146.))),
     ("Studio-timelines", false, Some(pos2(1282., 155.))),
     ("Studio-choose", false, None),
+    ("Studio-presets", false, Some(pos2(1282., 206.))),
     ("Studio-format", false, None),
     ("Studio-bright", false, None),
     ("Studio-vertical", false, None),
@@ -114,9 +115,8 @@ impl Reel {
         // Click the speed control twice, then hold the timeline and creep.
         let mut pos = target.unwrap_or(pos2(-50., -50.));
         let press = match *name {
-            "Player-speed" | "Library-games" | "Studio-sections" | "Studio-timelines" => {
-                (0.2..0.3).contains(&elapsed)
-            }
+            "Player-speed" | "Library-games" | "Studio-sections" | "Studio-timelines"
+            | "Studio-presets" => (0.2..0.3).contains(&elapsed),
             "Player-rate" => {
                 pos = pos2(646., 717.);
                 (0.2..0.3).contains(&elapsed)

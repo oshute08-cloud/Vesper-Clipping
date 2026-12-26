@@ -1234,6 +1234,11 @@ impl Library {
                 self.details.title(&c.id).unwrap_or(&c.title)
             });
             let title = title.to_owned();
+            let id = clip.map(|c| c.id.clone());
+            let place = self
+                .picked
+                .as_ref()
+                .map(|all| all.iter().position(|p| Some(p) == id.as_ref()));
             if let Some(clip) = clip {
                 movie.signs = self.details.signs(&clip.id, &clip.path);
             }
@@ -1241,6 +1246,20 @@ impl Library {
                 self.close_softly(ui.ctx());
                 self.typing = None;
                 self.sure = None;
+            } else if let Some(place) = place {
+                // Only a look at it while choosing several.
+                let (label, on) = match place {
+                    Some(n) => (format!("Selected   {}", n + 1), true),
+                    None => ("Select this clip".into(), false),
+                };
+                let r = rect(1194. + extra(ui).0, 96., 180., 43.);
+                if !blocked
+                    && !movie.fullscreen
+                    && button(ui, r, label, on)
+                    && let Some(id) = id
+                {
+                    self.pick(&id);
+                }
             } else if !blocked
                 && !movie.fullscreen
                 && button(
@@ -1289,7 +1308,8 @@ impl Library {
         let open = self.player.as_ref().is_some_and(|m| !m.fullscreen);
         if open && known && !blocked {
             let (dx, _) = extra(ui);
-            let at = if self.parts.is_empty() { 1072. } else { 808. };
+            let alone = self.parts.is_empty() || self.picked.is_some();
+            let at = if alone { 1072. } else { 808. };
             if button(ui, rect(at + dx, 96., 112., 43.), "Details", self.aside) {
                 self.aside = !self.aside;
             }
@@ -1370,18 +1390,7 @@ impl Library {
             Stroke::new(1.5_f32, WHITE.gamma_multiply(hover)),
             StrokeKind::Inside,
         );
-        let disc = Rect::from_center_size(r.center(), Vec2::splat(44. + hover * 8.));
-        surface(ui, disc, 26, Surface::Lens);
-        let center = r.center();
-        ui.painter().add(Shape::convex_polygon(
-            vec![
-                center + vec2(-5., -9.),
-                center + vec2(10., 0.),
-                center + vec2(-5., 9.),
-            ],
-            WHITE,
-            Stroke::NONE,
-        ));
+        play_sign(ui, r, hover);
         let game = self.details.game(&id, &clip.path).to_owned();
         if !game.is_empty() {
             let label = recorder::short(&game, ((r.width() * 0.6) / 8.) as usize);
@@ -1465,6 +1474,10 @@ impl Library {
             MUTED,
         );
         if choosing {
+            // Look at a clip before choosing it.
+            if response.clicked() && !ui.input(|i| i.modifiers.ctrl) {
+                self.open_from(ui, clip.path.clone(), &id, r);
+            }
             return;
         }
         let favorite = self.favorites.contains(&id);
@@ -1782,6 +1795,22 @@ impl Library {
         self.scroll = view.state.offset.y;
         self.come_back(ui.ctx());
     }
+}
+
+/// The sign in the middle of a tile that says it plays.
+fn play_sign(ui: &Ui, r: Rect, hover: f32) {
+    let disc = Rect::from_center_size(r.center(), Vec2::splat(44. + hover * 8.));
+    surface(ui, disc, 26, Surface::Lens);
+    let center = r.center();
+    ui.painter().add(Shape::convex_polygon(
+        vec![
+            center + vec2(-5., -9.),
+            center + vec2(10., 0.),
+            center + vec2(-5., 9.),
+        ],
+        WHITE,
+        Stroke::NONE,
+    ));
 }
 
 /// A clip's picture in a tile. One of nearly the same shape fills it. Another

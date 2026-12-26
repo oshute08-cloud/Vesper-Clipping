@@ -41,13 +41,44 @@ impl Library {
             }
         }
     }
+    /// A clip that is being watched before it is chosen.
+    fn preview(&mut self, ui: &mut Ui, chooser: &mut Chooser, blocked: bool) {
+        let Some(movie) = &mut self.player else {
+            return;
+        };
+        let path = movie.path.clone();
+        let clip = self.clips.iter().find(|c| c.path == path);
+        let title = clip.map_or("Saved replay", |c| {
+            self.details.title(&c.id).unwrap_or(&c.title)
+        });
+        movie.back = "All clips";
+        if movie.show(ui, title, 0., blocked) {
+            self.close_softly(ui.ctx());
+        } else if !blocked && !movie.fullscreen {
+            let (label, on) = match chooser.place(&path) {
+                Some(n) => (format!("Chosen   {}", n + 1), true),
+                None => ("Choose this clip".into(), false),
+            };
+            if button(ui, rect(1194. + extra(ui).0, 96., 180., 43.), label, on) {
+                chooser.press(&path);
+            }
+        }
+    }
     pub fn choose_clips(&mut self, ui: &mut Ui, chooser: &mut Chooser, blocked: bool) -> Verdict {
         let (dx, dy) = extra(ui);
         self.tick(ui.ctx());
+        if self.player.is_some() {
+            self.preview(ui, chooser, blocked);
+            return Verdict::Waiting;
+        }
         let area = rect(24., 86., 1352. + dx, 694. + dy);
         panel(ui, area);
         text(ui, 52., 124., "Add clips", 28., WHITE);
-        let hint = "Click them in the order they should play, or drop files from a folder.";
+        let hint = if self.error.is_empty() {
+            "Press a picture to watch it, and the circles in the order the clips should play."
+        } else {
+            &self.error
+        };
         text(ui, 52., 158., hint, 17., MUTED);
         let edge = area.right() - 28.;
         let count = chooser.picked.len();
@@ -131,26 +162,38 @@ impl Library {
                 },
             );
         chooser.scroll = shown.state.offset.y;
+        self.come_back(ui.ctx());
         Verdict::Waiting
     }
     fn pickable(&mut self, ui: &Ui, index: usize, r: Rect, chooser: &mut Chooser, blocked: bool) {
         let path = self.clips[index].path.clone();
+        let id = self.clips[index].id.clone();
         let title = self.title(&self.clips[index]).to_owned();
-        let hit = interaction(ui, r, &format!("Choose {title}"));
+        let hit = interaction(ui, r, &format!("Play {title}"));
         let hover = tween(ui, hit.id.with("over"), hit.hovered() || hit.has_focus());
-        if hit.clicked() && !blocked {
-            chooser.press(&path);
-        }
+        let ctrl = hit.clicked() && ui.input(|i| i.modifiers.ctrl);
         let place = chooser.place(&path);
         let lit = tween(ui, hit.id.with("lit"), place.is_some());
         let r = r.translate(vec2(0., -2. * hover));
+        if let Some(back) = self.returning.as_mut().filter(|b| b.path == path) {
+            let map = ui.ctx().layer_transform_to_global(ui.layer_id());
+            back.to = Some(map.unwrap_or_default() * r);
+        }
         let length = self.cover(ui, index, r, hover, hit.id);
+        play_sign(ui, r, hover);
+        if (picking::mark(ui, r, 32., "Choose this clip") || ctrl) && !blocked {
+            chooser.press(&path);
+        } else if hit.clicked() && !blocked {
+            self.open_from(ui, path.clone(), &id, r);
+        }
         let p = ui.painter();
         let ink = WHITE.gamma_multiply(lit.max(hover * 0.6));
         p.rect_stroke(r, 16, Stroke::new(1.5 + lit, ink), StrokeKind::Inside);
+        let spot = r.right_top() + vec2(-24., 24.);
+        let ring = Stroke::new(1.6_f32, Color32::from_white_alpha(210));
+        let fill = Color32::from_black_alpha(130).lerp_to_gamma(WHITE, lit);
+        p.circle(spot, 15., fill, ring);
         if let Some(place) = place {
-            let spot = r.right_top() + vec2(-22., 22.);
-            p.circle_filled(spot, 15., WHITE);
             let font = FontId::proportional(17.);
             p.text(spot, Align2::CENTER_CENTER, place + 1, font, Color32::BLACK);
         }

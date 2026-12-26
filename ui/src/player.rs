@@ -258,6 +258,8 @@ pub struct Player {
     /// Where its picture was drawn last, on the screen.
     pub shown_at: Rect,
     pub path: PathBuf,
+    /// Where the button at the top goes.
+    pub back: &'static str,
     /// How loud the Library plays, from zero to one, and what the engine was
     /// told. Only for listening: no clip or export changes.
     volume: f32,
@@ -415,6 +417,7 @@ impl Player {
             tracks: audio_tracks(&path).unwrap_or_default(),
             selected: 0,
             path,
+            back: "Library",
             inputs: None,
             volume: Self::usual_volume(),
             told: None,
@@ -671,6 +674,14 @@ impl Player {
         self.again = None;
         self.aim = Some(frame.clamp(0, self.frames() - 1));
         self.settle(false);
+    }
+    /// Fetch the frame on screen once more, after something else was there.
+    pub fn redraw(&mut self) {
+        (self.picture, self.kept) = (None, None);
+        if self.state == 3 && self.aim.is_none() && self.sent.is_none() && self.restore.is_none() {
+            self.command(2, (self.shown as f64 + 0.5) / self.fps);
+            self.sent = Some((self.shown, Instant::now()));
+        }
     }
     fn seek(&mut self, seconds: f64) {
         self.show_frame((seconds * self.fps + 0.02).floor() as i64);
@@ -998,7 +1009,12 @@ impl Player {
             return true;
         }
         if !full {
-            if button(ui, rect(25., 96., 174., 43.), "‹   Library", false) {
+            if button(
+                ui,
+                rect(25., 96., 174., 43.),
+                format!("‹   {}", self.back),
+                false,
+            ) {
                 return true;
             }
             let title = if self.error {

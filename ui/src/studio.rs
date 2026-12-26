@@ -27,7 +27,9 @@ const CLOSEST: f64 = 60.;
 mod bright;
 mod line;
 mod origin;
+mod presets;
 mod save;
+mod typed;
 pub use save::{Save, discard, waiting};
 
 /// What an edit needs to know about its recording.
@@ -382,6 +384,12 @@ pub struct Studio {
     pub asked: Option<bool>,
     /// The same, and the game to ask about.
     pub sure: Option<(bool, String)>,
+    /// The user's own looks, read again whenever their menu opens.
+    presets: Vec<presets::Preset>,
+    /// The name being typed for a new one.
+    pub naming: Option<String>,
+    /// Another clip was on the screen, so this one has to be drawn again.
+    pub peeked: bool,
     note: String,
     page: Page,
     /// The section on screen, when it came and from which side.
@@ -1259,6 +1267,12 @@ impl Studio {
         self.save();
         self.go(at as i64);
     }
+    /// The preview of another clip used the same textures.
+    pub fn look_again(&mut self) {
+        if let Some(movie) = &mut self.movie {
+            movie.redraw();
+        }
+    }
     /// The playhead in edit frames.
     fn position(&self) -> f64 {
         let (Some(p), Some(movie)) = (&self.project, &self.movie) else {
@@ -1546,8 +1560,11 @@ impl Studio {
     }
     /// Show one of the pages for review renders.
     pub fn pose(&mut self, name: &str) {
+        if name == "Studio-presets" {
+            self.pose_presets();
+        }
         let page = match name {
-            "Studio-format" | "Studio-vertical" | "Studio-bright" => Page::Share,
+            "Studio-format" | "Studio-vertical" | "Studio-bright" | "Studio-presets" => Page::Share,
             "Studio-look" => Page::Picture,
             "Studio-colour" => Page::Color,
             "Studio-layers" | "Studio-song" | "Studio-inputs" | "Studio-pad" | "Studio-webcam"
@@ -2014,7 +2031,8 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         // A drag or a held slider is one undo step.
-        if self.before.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        let typed = typed::entered(ui.ctx());
+        if self.before.is_some() && (typed || !ui.input(|i| i.pointer.any_down())) {
             self.finish();
         }
         library
@@ -4039,7 +4057,8 @@ impl Studio {
             self.compare_light(ui.ctx());
         }
     }
-    /// One labelled slider. Double-click returns it to `usual`.
+    /// One labelled slider. Double-click returns it to `usual`, and its number
+    /// can be typed.
     fn slide(
         ui: &mut Ui,
         r: Rect,
@@ -4052,24 +4071,23 @@ impl Studio {
         // A short one has no room for its name.
         let words = if name.is_empty() { 0. } else { 82. };
         text(ui, r.left(), y, name, 15., MUTED);
-        let mut value = at;
+        let mut value = typed::rest(at, *range.start(), step);
         let track = r.width() - words - 40.;
         ui.spacing_mut().slider_width = track - 8.;
-        let slider = Slider::new(&mut value, range)
+        let slider = Slider::new(&mut value, range.clone())
             .step_by(step)
             .show_value(false);
         let bar = rect(r.left() + (words - 2.).max(0.), y - 14., track, 28.);
         let moved = ui.put(bar, slider);
-        let shown = if step < 1. {
-            format!("{at:.1}")
-        } else {
-            format!("{at:.0}")
-        };
-        right(ui, r.right() - 2., y, shown, 15., WHITE);
+        let place = Rect::from_min_max(
+            pos2(r.right() - 41., y - 13.),
+            pos2(r.right() + 2., y + 13.),
+        );
+        let typed = typed::number(ui, (name, ""), place, at, &range, step);
         if moved.double_clicked() {
             return Some(usual);
         }
-        moved.changed().then_some(value)
+        typed.or(moved.changed().then_some(value))
     }
     /// Movement, size and words in a finished video.
     fn picture_page(&mut self, ui: &mut Ui, x: f32, w: f32) {
@@ -4866,7 +4884,7 @@ impl Studio {
                     self.regrade(|g| g.wheels[i] = to);
                 }
                 let line = y + size + 13.;
-                let mut level = now.wheels[i][2];
+                let mut level = typed::rest(now.wheels[i][2], -100., 1.);
                 ui.spacing_mut().slider_width = across - 14.;
                 let bar = rect(middle - across * 0.5, line - 12., across, 24.);
                 let slider = Slider::new(&mut level, -100.0..=100.)
@@ -4878,14 +4896,12 @@ impl Studio {
                 } else if moved.changed() {
                     self.regrade(|g| g.wheels[i][2] = level);
                 }
-                if tall {
-                    ui.painter().text(
-                        pos2(middle, line + 20.),
-                        Align2::CENTER_CENTER,
-                        name,
-                        FontId::proportional(14.),
-                        MUTED,
-                    );
+                let (left, end) = (middle - across * 0.5 + 2., middle + across * 0.5);
+                text(ui, left, line + 21., name, 14., MUTED);
+                let place = rect(end - 44., line + 9., 44., 24.);
+                let at = now.wheels[i][2];
+                if let Some(v) = typed::number(ui, (name, ""), place, at, &(-100.0..=100.), 1.) {
+                    self.regrade(|g| g.wheels[i][2] = v);
                 }
             }
             y += size + 50.;
@@ -4977,7 +4993,7 @@ impl Studio {
         let w = if second > 0. { (all - 32.) * 0.5 } else { all };
         let p = self.project.as_ref().unwrap();
         let fps = f64::from(p.clip.fps);
-        let title = recorder::short(&p.title, ((all - 10.) / 7.8) as usize);
+        let title = recorder::short(&p.title, ((all - 118.) / 7.8) as usize);
         text(ui, x, 163., title, 16., WHITE);
         let library = button(ui, rect(x + all - 100., 102., 100., 38.), "Library", false);
         // Close to the menu of pages where the panel is narrow.
@@ -4988,14 +5004,20 @@ impl Studio {
         let p = self.project.as_ref().unwrap();
         let pieces = p.edit.spans.len();
         let summary = format!(
-            "{} of {}   ·   {} piece{}   ·   Original kept",
+            "{} of {}   ·   {} piece{}{}",
             time(p.edit.pace(p.clip.fps).length() * fps, fps),
             time(p.clip.frames as f64, fps),
             pieces,
-            if pieces == 1 { "" } else { "s" }
+            if pieces == 1 { "" } else { "s" },
+            if all > 460. {
+                "   ·   Original kept"
+            } else {
+                ""
+            }
         );
         text(ui, x, 187., summary, 15., MUTED);
         let sounds = !p.edit.sounds.is_empty();
+        self.preset_menu(ui, rect(x + all - 100., 150., 100., 34.));
         let sections: Vec<_> = (Page::ALL.iter())
             .map(|(name, page)| bloom::Choice::new(*name, page.about(), *page == self.page))
             .collect();
@@ -5166,15 +5188,15 @@ impl Studio {
             let y = 230. + i as f32 * (102. / sounds.len() as f32).min(36.);
             text(ui, x, y, name, 17., if *muted { MUTED } else { WHITE });
             let shown = loud.map_or(*level, |l| l.get(i).copied().unwrap_or(100).into());
-            let mut value = shown as f32;
+            let mut value = typed::rest(shown as f32, 0., 5.);
             ui.spacing_mut().slider_width = w - 207.;
             let slider = Slider::new(&mut value, 0.0..=200.0)
                 .step_by(5.)
                 .show_value(false);
-            if ui
-                .put(rect(x + 82., y - 14., w - 199., 28.), slider)
-                .changed()
-            {
+            let moved = ui.put(rect(x + 82., y - 14., w - 199., 28.), slider);
+            let place = rect(x + w - 104., y - 13., 54., 26.);
+            let typed = typed::number(ui, (name, "%"), place, shown as f32, &(0.0..=200.), 5.);
+            if let Some(value) = typed.or(moved.changed().then_some(value)) {
                 self.touch(|e| match piece {
                     Some(piece) => {
                         if let Some(v) = e.shot_mut(piece).loud.get_mut(i) {
@@ -5184,7 +5206,6 @@ impl Studio {
                     None => e.sounds[i].level = value as u32,
                 });
             }
-            right(ui, x + w - 53., y, format!("{shown}%"), 16., MUTED);
             let spot = Rect::from_center_size(pos2(x + w - 20., y), Vec2::splat(34.));
             let label = format!("{} {name}", if *muted { "Unmute" } else { "Mute" });
             if icon_button(ui, spot, &label, false, |p, c, ink| {
@@ -5271,7 +5292,7 @@ fn wheel(ui: &Ui, r: Rect, name: &str, at: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[test]
     fn bars_hold_on_to_the_nearest_place() {
@@ -5339,7 +5360,7 @@ mod tests {
         s.receive_files(&Context::default(), vec!["a.mp3".into()]);
         assert!(s.note.contains("video first") && s.project.is_none());
     }
-    fn studio() -> Studio {
+    pub fn studio() -> Studio {
         let names = ["Game".to_owned(), "Mic".to_owned()];
         let clip = Clip {
             fps: 120,

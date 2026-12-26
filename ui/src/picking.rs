@@ -1,6 +1,19 @@
 //! Choosing several clips in the Library, and what can be done with them.
 use super::*;
 
+/// The places of a tile that choose its clip: the circle in its corner and
+/// what is written below. True when one of them was clicked.
+pub(super) fn mark(ui: &Ui, r: Rect, below: f32, words: &str) -> bool {
+    let spot = Rect::from_center_size(r.right_top() + vec2(-24., 24.), Vec2::splat(46.));
+    let title = Rect::from_min_size(r.left_bottom(), vec2(r.width(), below));
+    let hit = interaction(ui, spot, words).on_hover_text(words);
+    let under = ui.interact(title, hit.id.with("title"), Sense::click());
+    let under = under.on_hover_cursor(CursorIcon::PointingHand);
+    let over = tween(ui, hit.id.with("ring"), hit.hovered() || under.hovered());
+    let glow = Color32::from_white_alpha((70. * over) as u8);
+    ui.painter().circle_filled(spot.center(), 20., glow);
+    hit.clicked() || under.clicked()
+}
 impl Library {
     /// Some clips already chosen, for review renders.
     pub fn pose_pick(&mut self, on: bool) {
@@ -9,16 +22,21 @@ impl Library {
             self.picked = on.then(|| ids.map(|c| c.id.clone()).collect());
         }
     }
-    /// Draws the mark of a chosen clip. True when a click only chose it.
+    /// Choose a clip, or let go of it again.
+    pub(super) fn pick(&mut self, id: &str) {
+        let picked = self.picked.get_or_insert_default();
+        if let Some(i) = picked.iter().position(|p| p == id) {
+            picked.remove(i);
+        } else {
+            picked.push(id.to_owned());
+        }
+    }
+    /// Draws the circle that chooses a clip, while some are being chosen. The
+    /// words below the picture do the same, and the picture itself still plays.
     pub(super) fn pickable_tile(&mut self, ui: &Ui, id: &str, r: Rect, hit: &Response) -> bool {
-        let ctrl = ui.input(|i| i.modifiers.ctrl);
-        if hit.clicked() && (ctrl || self.picked.is_some()) {
-            let picked = self.picked.get_or_insert_default();
-            if let Some(i) = picked.iter().position(|p| p == id) {
-                picked.remove(i);
-            } else {
-                picked.push(id.to_owned());
-            }
+        let ctrl = hit.clicked() && ui.input(|i| i.modifiers.ctrl);
+        if ctrl || self.picked.is_some() && mark(ui, r, shelf::WORDS - 14., "Select this clip") {
+            self.pick(id);
             ui.ctx().request_repaint();
         }
         let Some(picked) = &self.picked else {
@@ -106,7 +124,7 @@ impl Library {
         let count = chosen.len();
         let gigabytes = chosen.iter().map(|&i| self.clips[i].bytes).sum::<u64>() as f64 / 1e9;
         let label = match count {
-            0 => "Click the clips you want".to_owned(),
+            0 => "Press the circles to select".to_owned(),
             n => format!("{n} selected   ·   {gigabytes:.1} GB"),
         };
         text(ui, bar.left(), bar.center().y, label, 17., WHITE);
@@ -312,6 +330,28 @@ mod tests {
             assert_eq!(shelf.picked.as_deref(), Some(picked));
             assert!(shelf.error.is_empty());
         }
+        // While choosing, the picture still plays. The circle and the words
+        // below choose.
+        let shapes = [app.shelf.as_ref().unwrap().clips[0].shape; 9];
+        let line = &shelf::lines(&shapes, 1342., 3)[0];
+        let (_, tile) = shelf::tiles(line, &shapes, 25., 210. + line.top)
+            .next()
+            .unwrap();
+        let press = |app: &mut App, at: Pos2| {
+            draw(app, vec![Event::PointerMoved(at)]);
+            draw(app, vec![button(at, true)]);
+            draw(app, vec![button(at, false)]);
+            draw(app, vec![]);
+            let shelf = app.shelf.as_mut().unwrap();
+            let chosen = shelf.picked.as_ref().map(Vec::len);
+            (chosen, std::mem::take(&mut shelf.error))
+        };
+        app.shelf.as_mut().unwrap().picked = Some(vec![]);
+        let circle = tile.right_top() + vec2(-24., 24.);
+        let words = tile.left_bottom() + vec2(60., 20.);
+        assert_eq!(press(&mut app, tile.center()), (Some(0), UNPLAYABLE.into()));
+        assert_eq!(press(&mut app, circle), (Some(1), String::new()));
+        assert_eq!(press(&mut app, words), (Some(0), String::new()));
     }
     #[test]
     fn clips_leave_the_page_at_once_and_return_if_windows_refuses() {
