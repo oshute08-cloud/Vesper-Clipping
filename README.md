@@ -10,6 +10,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 
 **Capture**
 - Instant replay at 1080p and up to 240 fps, and normal recordings beside it
+- Portrait screens and windows are recorded upright at 1080 × 1920
 - Separate tracks for game, microphone, Discord and media
 - Finds your games and switches to them in about a fifth of a second, or records the desktop
 - Optional input overlay, kept apart from the clip so you can move it or take it off later
@@ -24,7 +25,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Cuts, songs, text, pictures, fades and speed ramps
 - Add as many clips as you like at once. They stay in their own files and are never changed
 - Colour wheels, looks and LUTs, motion blur and upscaling
-- Vertical and square shapes, exports sized for sharing, and SDR to HDR on NVIDIA and AMD cards
+- Vertical and square shapes, exports sized for sharing, SDR to HDR on NVIDIA and AMD cards, and a copy for TikTok that keeps 120 fps
 - Open a finished video again and all its edits can still be changed
 
 **Live**
@@ -61,6 +62,8 @@ Clips go to **Videos/Vesper**. You can change the key and the folder in Settings
 Vesper was built and measured on one PC, with an RTX 4070 SUPER. These still need a real try:
 
 - Intel cards, and Windows 10. AMD cards have been tried by one person so far. If you have one, **Settings → This PC → Make report** shows what it can do.
+- Posting the TikTok copy that keeps 60 or 120 fps. It follows a way the community found, which TikTok can change at any time.
+- HDR exports on phones, and games whose screen changes its HDR mode or refresh rate while they are recorded
 - A real broadcast. Streaming was tested against a receiver on the same PC.
 - A real webcam and a real controller
 
