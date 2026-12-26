@@ -425,13 +425,30 @@ impl Player {
     /// The number that lab/test_export.py drew on the picture.
     #[cfg(test)]
     pub fn number(&self) -> i64 {
-        let mut all = [0; 16];
-        assert_eq!(
-            unsafe { vesper_columns(self.handle.as_ptr(), all.as_mut_ptr()) },
-            1
-        );
-        let bit = |(i, v): (usize, &u8)| i64::from(*v > 125) << i;
-        all[..14].iter().enumerate().map(bit).sum()
+        let bit = |(i, v): (usize, &[u8; 3])| i64::from(v[1] > 125) << i;
+        self.columns()[..14].iter().enumerate().map(bit).sum()
+    }
+    /// Blue, green and red of 16 equal columns.
+    #[cfg(test)]
+    pub fn columns(&self) -> [[u8; 3]; 16] {
+        let mut all = [[0; 3]; 16];
+        let done = unsafe { vesper_columns(self.handle.as_ptr(), all.as_mut_ptr().cast()) };
+        assert_eq!(done, 1);
+        all
+    }
+    /// Prints what the player shows of VESPER_PLAYER_TEST in 16 columns.
+    #[cfg(test)]
+    pub fn read_colours(path: PathBuf) {
+        let mut movie = Player::open(path).unwrap();
+        let start = Instant::now();
+        movie.restore = Some((30, 0));
+        while movie.resting() != Some(30) {
+            Self::pump();
+            movie.advance(None);
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        println!("COLOURS {:?}", movie.columns());
     }
     #[cfg(test)]
     pub fn about(&self) -> String {
@@ -1454,6 +1471,11 @@ mod tests {
         };
         scrub.drag(150., 1000., 50., 0.1);
         assert!(scrub.frame <= 7.6);
+    }
+    #[test]
+    #[ignore = "Windows desktop and a video by lab/colour_check.py"]
+    fn colours_of_the_preview() {
+        Player::read_colours(std::env::var_os("VESPER_PLAYER_TEST").unwrap().into());
     }
     #[test]
     #[ignore = "Windows desktop and a local 10+ second video-only MP4 via VESPER_PLAYER_TEST"]

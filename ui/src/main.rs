@@ -2660,7 +2660,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .with_decorations(false)
             .with_inner_size(if std::env::var_os("VESPER_REVIEW_CLIP").is_some() {
-                [1600., 900.]
+                // `VESPER_REVIEW_SIZE=1280x720` renders in another window.
+                let size = std::env::var("VESPER_REVIEW_SIZE").unwrap_or_default();
+                let size = size.split_once('x').map(|(w, h)| [w.parse(), h.parse()]);
+                match size {
+                    Some([Ok(w), Ok(h)]) => [w, h],
+                    _ => [1600., 900.],
+                }
             } else {
                 [1400., 860. + chrome::HEIGHT]
             })

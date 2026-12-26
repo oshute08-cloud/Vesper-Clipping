@@ -99,9 +99,9 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | H4 | P1 | HDR input must never be converted again, and cards without 10-bit encoding need a clear fallback | fixed: the light of an HDR clip is kept when it is added and restored in an HDR export (40, 203, 500 and 850 nits come back within 8%). Cards without a ten bit HEVC encoder are told so and keep SDR |
 | A1 | P1 | Hardware detection with suggested settings, once after setup and on request | fixed: looks at processor, card, memory, screen, encoders and free space in 1.1 s, once after the tour or this update, and with **Re-detect hardware** in Settings, This PC. Every suggestion says why, single ones can be left out, and nothing changes before **Apply** (`lab/setup_check.py`). Nine kinds of PC are tested, also one without an encoder |
 | L1 | P2 | Smart Titles knows two games. Aces, clutches and overtime goals were never seen | open |
-| K1 | P1 | Shortcuts refuse keys without saying why, and do not take Insert, Pause, F13–F24 or punctuation with Ctrl or Alt | open |
-| C1 | P1 | Accuracy of the colour tools was never measured | open |
-| C2 | P1 | Motion blur was compared with other methods only once, on few clips | open |
+| K1 | P1 | Shortcuts refuse keys without saying why, and do not take Insert, Pause, F13–F24 or punctuation with Ctrl or Alt | fixed: F13–F24, Insert, Pause and Scroll Lock alone, every sign and Page Up, End, Home and Delete with Ctrl or Alt. A key that cannot be used says why |
+| C1 | P1 | Accuracy of the colour tools was never measured | fixed (measured): the table for grading is off by 0.02 on average and 1.3 at most in CIEDE2000, 16 colours come through recording and export within 0.5, and the preview differs from the export by 0.02 (`lab/colour_check.py`) |
+| C2 | P1 | Motion blur was compared with other methods only once, on few clips | fixed: compared on five real clips against real blur (`lab/blur_check.py`). Vesper 36.6 dB, average of light 35.6, average of pictures 35.4, FFmpeg minterpolate 35 to 41 at 0.4 pictures a second. Found and removed on the way: speckles beside bright letters over a moving background |
 | U1 | P1 | Look at every screen at 100, 125 and 150%, in narrow and wide windows | open |
 | F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | open |
 | F2 | P0 | Install, update, settings from older versions and uninstall | open |
@@ -125,6 +125,7 @@ Nothing here is claimed to work until someone has done it.
 | M8 | A screen or phone in HDR | Play the same export next to the SDR one | White and faces look alike in both. Only lights are brighter |
 | M9 | A PC with AMD or Intel graphics, or a laptop | Install, finish the tour, read the card with the suggestions, press **Apply**, record a minute of a game | The parts are named right, the game stays smooth, the clip plays |
 | M10 | Your own PC | Open Vesper 1.0 for the first time | The window looks as before. The screens were off while this was made, so only its own pictures were looked at |
+| M11 | A game | Set `Ctrl+]` as the clip shortcut in Settings, Shortcuts, and save a clip in a game | The clip is saved. `]` alone is refused with the reason |
 
 ## Progress
 

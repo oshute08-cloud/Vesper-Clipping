@@ -27,7 +27,7 @@ fn bindings(text: &str) -> Vec<(&'static str, u32)> {
             continue;
         };
         let new = keys.iter().all(|k| k.0 != name && k.1 != value);
-        if new && (0x30..=0x79).contains(&(value & 255)) {
+        if new && crate::hotkey::Hotkey(value as u16).valid() {
             keys.push((name, value));
         }
     }

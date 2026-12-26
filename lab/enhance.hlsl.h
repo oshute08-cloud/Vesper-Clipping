@@ -153,12 +153,15 @@ float same(float2 a, float2 b) {
         float2 a = p-t*move, b = p+(1-t)*move;
         float3 from = ColorA.SampleLevel(Smooth, a/SourceSize, 0).rgb;
         float3 to = ColorB.SampleLevel(Smooth, b/SourceSize, 0).rgb;
-        float wa = (1-t)*(same(ahead(a), move)+.02), wb = t*(same(behind(b), move)+.02);
-        // Where nothing matches, show the frame that is nearer in time.
+        // The path of what is seen here must not lead over something that
+        // moves another way, such as still letters over a moving street.
+        float ga = same(ahead(a), move), gb = same(behind(b), move);
+        float wa = (1-t)*(ga+.02), wb = t*(gb+.02);
         float lost = saturate((abs(luma(from)-luma(to))-.14)*5);
-        float2 still = t < .5 ? float2(1, 0) : float2(0, 1);
-        float share = lerp(wa/(wa+wb), still.x, lost);
-        sum += light(lerp(to, from, share));
+        float trust = smoothstep(.3, .8, max(ga, gb))*(1-lost);
+        sum += trust*light(lerp(to, from, wa/(wa+wb)));
+        // Where that is so, the light of both pictures adds up as it is.
+        if (trust < 1) sum += (1-trust)*lerp(light(ColorA[id.xy].rgb), light(ColorB[id.xy].rgb), t);
     }
     if (all(id.xy < uint2(SourceSize))) Sum[place(id.xy)] += float4(sum, Count);
 }

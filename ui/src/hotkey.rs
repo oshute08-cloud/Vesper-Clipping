@@ -32,33 +32,101 @@ impl Hotkey {
             UnregisterHotKey(hwnd, 0x5654) != 0
         }
     }
-    fn valid(self) -> bool {
+    /// Also in lab/replay_keys.h, which registers it.
+    pub fn valid(self) -> bool {
         let mods = self.0 >> 8;
         let vk = self.0 as u8;
+        let held = mods & 3 != 0;
         mods <= 7
-            && !(vk == 0x73 && mods & 1 != 0)
-            && !(matches!(vk, b'1'..=b'5') && mods == 2)
-            && (matches!(vk, 0x70..=0x79)
-                || (mods & 3 != 0 && (vk.is_ascii_digit() || vk.is_ascii_uppercase())))
+            && self.reserved().is_none()
+            && match vk {
+                // F1 to F24, Pause, Scroll Lock and Insert.
+                0x70..=0x87 | 0x13 | 0x91 | 0x2d => true,
+                // Letters, numbers, signs, Page Up and Down, End, Home, Delete.
+                b'0'..=b'9' | b'A'..=b'Z' | 0xba..=0xc0 | 0xdb..=0xdf | 0xe2 => held,
+                0x21..=0x24 | 0x2e => held,
+                _ => false,
+            }
+    }
+    /// What this shortcut already does, for Vesper or Windows.
+    fn reserved(self) -> Option<&'static str> {
+        let (mods, vk) = (self.0 >> 8, self.0 as u8);
+        match (mods, vk) {
+            (m, 0x73) if m & 1 != 0 => Some("Alt+F4 closes the window in front."),
+            (2, b'1'..=b'5') => Some("Ctrl+1 to Ctrl+5 open the pages of Vesper."),
+            (0, 0x7a) => Some("F11 switches Vesper to full screen."),
+            (_, 0x7b) => Some("Windows keeps F12 for itself."),
+            (m, 0x2e) if m & 3 == 3 => Some("Ctrl+Alt+Delete belongs to Windows."),
+            _ => None,
+        }
     }
 
-    pub fn parse(key: Key, m: Modifiers) -> Option<Self> {
-        if m.mac_cmd || (m.command && !m.ctrl) {
-            return None;
-        }
-        let vk = match key.name().as_bytes() {
-            [c] if c.is_ascii_alphanumeric() => *c,
-            [b'F', b'1'..=b'9'] => 0x70 + key.name().as_bytes()[1] - b'1',
-            b"F10" => 0x79,
-            _ => return None,
+    /// The key as Windows numbers it. Signs depend on the keyboard.
+    fn code(key: Key) -> Option<u8> {
+        let sign = match key {
+            Key::OpenBracket | Key::OpenCurlyBracket => '[',
+            Key::CloseBracket | Key::CloseCurlyBracket => ']',
+            Key::Semicolon | Key::Colon => ';',
+            Key::Quote => '\'',
+            Key::Comma => ',',
+            Key::Period => '.',
+            Key::Slash | Key::Questionmark => '/',
+            Key::Backslash | Key::Pipe => '\\',
+            Key::Minus => '-',
+            Key::Equals | Key::Plus => '=',
+            Key::Backtick => '`',
+            Key::Insert => return Some(0x2d),
+            Key::Delete => return Some(0x2e),
+            Key::PageUp => return Some(0x21),
+            Key::PageDown => return Some(0x22),
+            Key::End => return Some(0x23),
+            Key::Home => return Some(0x24),
+            _ => {
+                return match key.name().as_bytes() {
+                    [c] if c.is_ascii_alphanumeric() => Some(*c),
+                    [b'F', rest @ ..] => {
+                        let n: u8 = std::str::from_utf8(rest).ok()?.parse().ok()?;
+                        (1..=24).contains(&n).then_some(0x6f + n)
+                    }
+                    _ => None,
+                };
+            }
         };
-        let code = Self(
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+            let found = unsafe { VkKeyScanW(sign as u16) };
+            (found != -1).then_some(found as u8)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sign;
+            None
+        }
+    }
+    fn with(vk: u8, m: Modifiers) -> Self {
+        Self(
             u16::from(vk)
                 | (u16::from(m.alt) << 8)
                 | (u16::from(m.ctrl) << 9)
                 | (u16::from(m.shift) << 10),
-        );
-        code.valid().then_some(code)
+        )
+    }
+    pub fn parse(key: Key, m: Modifiers) -> Option<Self> {
+        Self::choose(key, m).ok()
+    }
+    /// The shortcut, or why it cannot be one.
+    fn choose(key: Key, m: Modifiers) -> Result<Self, &'static str> {
+        const OTHER: &str = "This key is needed for other things. Try another one.";
+        if m.mac_cmd || (m.command && !m.ctrl) {
+            return Err("The Windows key belongs to Windows.");
+        }
+        let own = Self::with(Self::code(key).ok_or(OTHER)?, m);
+        match own.reserved() {
+            Some(why) => Err(why),
+            None if own.valid() => Ok(own),
+            None => Err("Hold Ctrl or Alt with it. Alone, it would go off while you type."),
+        }
     }
 
     pub fn label(self) -> String {
@@ -69,12 +137,20 @@ impl Hotkey {
             }
         }
         let vk = self.0 as u8;
-        if vk >= 0x70 {
-            s.push_str(&format!("F{}", vk - 0x6f))
-        } else {
-            s.push(char::from(vk))
-        }
-        s
+        let name = match vk {
+            0x70..=0x87 => format!("F{}", vk - 0x6f),
+            0x13 => "Pause".into(),
+            0x91 => "Scroll Lock".into(),
+            0x2d => "Insert".into(),
+            0x2e => "Delete".into(),
+            0x21 => "Page Up".into(),
+            0x22 => "Page Down".into(),
+            0x23 => "End".into(),
+            0x24 => "Home".into(),
+            b'0'..=b'9' | b'A'..=b'Z' => char::from(vk).into(),
+            _ => sign(vk),
+        };
+        s + &name
     }
 
     #[cfg(test)]
@@ -104,6 +180,34 @@ impl Hotkey {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, self.0.to_string())
     }
+}
+
+/// What a key with a sign is labelled on this keyboard.
+fn sign(vk: u8) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
+        // The highest bit marks a key for accents.
+        let found = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) } & 0xffff;
+        if let Some(c) = char::from_u32(found).filter(|c| !c.is_control()) {
+            return c.to_uppercase().collect();
+        }
+    }
+    format!("Key {vk}")
+}
+/// Pause and Scroll Lock, which the window is not told about.
+#[cfg(windows)]
+fn silent_key(ctx: &Context) -> Option<Hotkey> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if !ctx.input(|i| i.focused) {
+        return None;
+    }
+    ctx.request_repaint_after(Duration::from_millis(40));
+    let mods = ctx.input(|i| i.modifiers);
+    [0x13, 0x91]
+        .into_iter()
+        .find(|vk| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0)
+        .map(|vk| Hotkey::with(vk as u8, mods))
 }
 
 #[derive(Default)]
@@ -137,7 +241,8 @@ impl Editor {
             ui.set_width(394.);
             ui.heading(heading);
             ui.add_space(12.);
-            ui.label("Use F1–F10, or hold Ctrl or Alt with a letter or number.");
+            ui.label("Use F1–F24, Insert, Pause or Scroll Lock alone.");
+            ui.label("Any letter, number or sign goes with Ctrl or Alt.");
             ui.label("You can also add Shift. Press Esc to cancel.");
             ui.add_space(12.);
             let now = now.map_or("None".into(), Hotkey::label);
@@ -185,10 +290,12 @@ impl Editor {
                 self.open = false;
                 return;
             }
-            next = Hotkey::parse(key, mods);
-            if next.is_none() {
-                self.message = "Unsupported or reserved shortcut. Try another.".into()
+            match Hotkey::choose(key, mods) {
+                Ok(found) => next = Some(found),
+                Err(why) => self.message = why.into(),
             }
+        } else if let Some(found) = silent_key(ctx) {
+            next = Some(found);
         }
         if let (true, Some(i)) = (clear, extra) {
             extras.keys[i] = None;
@@ -199,7 +306,7 @@ impl Editor {
         if let Some(k) = next {
             #[cfg(windows)]
             if !k.available() {
-                self.message = format!("{} is unavailable. Try another shortcut.", k.label());
+                self.message = format!("Another program uses {} already. Try another.", k.label());
                 return;
             }
             if extras.taken(extra.unwrap_or(usize::MAX), k) || (slot > 0 && k == *clip) {
@@ -277,6 +384,10 @@ mod tests {
             (Key::F10, Modifiers::ALT, "Alt+F10"),
             (Key::K, Modifiers::CTRL | Modifiers::SHIFT, "Ctrl+Shift+K"),
             (Key::Num7, Modifiers::CTRL, "Ctrl+7"),
+            (Key::F13, Modifiers::NONE, "F13"),
+            (Key::F24, Modifiers::SHIFT, "Shift+F24"),
+            (Key::Insert, Modifiers::NONE, "Insert"),
+            (Key::Home, Modifiers::ALT, "Alt+Home"),
         ] {
             let k = Hotkey::parse(key, mods).unwrap();
             assert_eq!(k.label(), label);
@@ -294,5 +405,15 @@ mod tests {
         ] {
             assert!(Hotkey::parse(key, mods).is_none());
         }
+        // Whatever sign this keyboard has there, it comes back the same.
+        let sign = Hotkey::parse(Key::CloseBracket, Modifiers::CTRL);
+        if let Some(sign) = sign {
+            assert!(sign.valid() && sign.label().starts_with("Ctrl+"));
+        }
+        let why = |key, mods| Hotkey::choose(key, mods).unwrap_err();
+        assert!(why(Key::CloseBracket, Modifiers::NONE).contains("Hold Ctrl"));
+        assert!(why(Key::F11, Modifiers::NONE).contains("full screen"));
+        assert!(why(Key::Num3, Modifiers::CTRL).contains("pages"));
+        assert!(why(Key::Space, Modifiers::CTRL).contains("other things"));
     }
 }

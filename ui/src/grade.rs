@@ -328,6 +328,100 @@ mod tests {
     fn near(a: [f32; 3], b: [f32; 3], by: f32) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by)
     }
+    /// Difference of two colours as people see it (CIEDE2000). One is about
+    /// the least that can be told apart side by side.
+    fn seen(a: [f32; 3], b: [f32; 3]) -> f64 {
+        let lab = |c: [f32; 3]| {
+            let c = c.map(|v| f64::from(v.clamp(0., 1.)).powf(2.2));
+            let xyz = [
+                (0.4124 * c[0] + 0.3576 * c[1] + 0.1805 * c[2]) / 0.95047,
+                0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2],
+                (0.0193 * c[0] + 0.1192 * c[1] + 0.9505 * c[2]) / 1.08883,
+            ];
+            let f = xyz.map(|t| match t > 0.008856 {
+                true => t.cbrt(),
+                false => 7.787 * t + 16. / 116.,
+            });
+            [
+                116. * f[1] - 16.,
+                500. * (f[0] - f[1]),
+                200. * (f[1] - f[2]),
+            ]
+        };
+        let ([l1, a1, b1], [l2, a2, b2]) = (lab(a), lab(b));
+        let mean = (a1.hypot(b1) + a2.hypot(b2)) / 2.;
+        let g = 0.5 * (1. - (mean.powi(7) / (mean.powi(7) + 25_f64.powi(7))).sqrt());
+        let (a1, a2) = (a1 * (1. + g), a2 * (1. + g));
+        let (c1, c2) = (a1.hypot(b1), a2.hypot(b2));
+        let hue = |a: f64, b: f64| b.atan2(a).to_degrees().rem_euclid(360.);
+        let (h1, h2) = (hue(a1, b1), hue(a2, b2));
+        let mut turn = h2 - h1;
+        if turn.abs() > 180. {
+            turn -= 360. * turn.signum();
+        }
+        if c1 * c2 == 0. {
+            turn = 0.;
+        }
+        let (dl, dc) = (l2 - l1, c2 - c1);
+        let dh = 2. * (c1 * c2).sqrt() * (turn / 2.).to_radians().sin();
+        let (l, c) = ((l1 + l2) / 2., (c1 + c2) / 2.);
+        let h = match (h1 - h2).abs() > 180. {
+            true => (h1 + h2 + 360.) / 2.,
+            false => (h1 + h2) / 2.,
+        };
+        let cos = |d: f64| d.to_radians().cos();
+        let t = 1. - 0.17 * cos(h - 30.) + 0.24 * cos(2. * h) + 0.32 * cos(3. * h + 6.)
+            - 0.2 * cos(4. * h - 63.);
+        let sl = 1. + 0.015 * (l - 50.).powi(2) / (20. + (l - 50.).powi(2)).sqrt();
+        let (sc, sh) = (1. + 0.045 * c, 1. + 0.015 * c * t);
+        let rt = -2.
+            * (c.powi(7) / (c.powi(7) + 25_f64.powi(7))).sqrt()
+            * (60. * (-((h - 275.) / 25.).powi(2)).exp())
+                .to_radians()
+                .sin();
+        let (l, c, h) = (dl / sl, dc / sc, dh / sh);
+        (l * l + c * c + h * h + rt * c * h).max(0.).sqrt()
+    }
+    #[test]
+    fn the_table_is_as_good_as_the_real_thing() {
+        assert!(seen([0.5; 3], [0.5; 3]) == 0. && seen([1.; 3], [0.; 3]) > 99.);
+        let mut all: Vec<(String, Grade)> =
+            STYLES.iter().map(|n| ((*n).into(), style(n))).collect();
+        for (name, f) in SLIDERS {
+            for value in [-60., 60.] {
+                let mut g = Grade::default();
+                *f(&mut g) = value;
+                all.push((format!("{name} {value}"), g));
+            }
+        }
+        for (name, g) in &all {
+            let table = g.table(None);
+            let cube = Cube {
+                size: GRID,
+                low: [0.; 3],
+                high: [1.; 3],
+                values: table,
+            };
+            let (mut sum, mut most, mut count, mut dice) = (0., 0_f64, 0., 1_u32);
+            let mut worst = [0.; 3];
+            for _ in 0..4000 {
+                let c = [0; 3].map(|_| {
+                    dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (dice >> 16) as f32 / 65535.
+                });
+                let d = seen(cube.sample(c), g.apply(c, None));
+                if d > most {
+                    (most, worst) = (d, c);
+                }
+                sum += d;
+                count += 1.;
+            }
+            assert!(
+                sum / count < 0.1 && most < 1.6,
+                "{name}: {most} at {worst:?}"
+            );
+        }
+    }
     #[test]
     fn a_plain_grade_changes_nothing() {
         let g = style("Original");

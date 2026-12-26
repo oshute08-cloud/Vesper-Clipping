@@ -436,7 +436,7 @@ Player* vesper_open_row(const unsigned char* data, size_t size, const wchar_t* c
     if (p && !p->open(L"timeline.mp4",row.Get())) { delete p; p=nullptr; }
     return p;
 }
-// Brightness of the picture in the middle of 16 equal columns, for checks.
+// Blue, green and red in the middle of 16 equal columns, for checks.
 int vesper_columns(Player* p, unsigned char* out) {
     if (!p->frame) return 0;
     D3D11_TEXTURE2D_DESC desc{};
@@ -450,7 +450,7 @@ int vesper_columns(Player* p, unsigned char* out) {
     p->context->CopyResource(copy.Get(),p->frame.Get());
     if (FAILED(p->context->Map(copy.Get(),0,D3D11_MAP_READ,0,&data))) return 0;
     const auto* row=static_cast<const unsigned char*>(data.pData)+size_t(desc.Height/2)*data.RowPitch;
-    for (UINT i=0;i<16;++i) out[i]=row[(desc.Width*(2*i+1)/32)*4+1];
+    for (UINT i=0;i<16;++i) memcpy(out+3*i,row+(desc.Width*(2*i+1)/32)*4,3);
     p->context->Unmap(copy.Get(),0);
     return 1;
 }

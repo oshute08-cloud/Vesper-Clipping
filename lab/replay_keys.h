@@ -41,9 +41,12 @@ public:
                 const auto code = wcstoul(setting,&tail,10);
                 vk = code & 255;
                 mods = code >> 8;
-                if (*tail || mods > 7 || !((vk >= VK_F1 && vk <= VK_F10) ||
-                    ((mods & (MOD_ALT|MOD_CONTROL)) && ((vk >= 'A' && vk <= 'Z') ||
-                    (vk >= '0' && vk <= '9')))))
+                // The same keys as in ui/src/hotkey.rs.
+                const bool alone = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_PAUSE || vk == VK_SCROLL || vk == VK_INSERT;
+                const bool sign = (vk >= VK_OEM_1 && vk <= VK_OEM_3) || (vk >= VK_OEM_4 && vk <= VK_OEM_8) || vk == VK_OEM_102;
+                const bool move = (vk >= VK_PRIOR && vk <= VK_HOME) || vk == VK_DELETE;
+                const bool plain = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9');
+                if (*tail || mods > 7 || !(alone || ((mods & (MOD_ALT|MOD_CONTROL)) && (plain || sign || move))))
                     throw std::runtime_error("Invalid shortcut");
             }
         }
