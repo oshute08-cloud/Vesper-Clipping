@@ -112,7 +112,7 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 
 ## Limits and remaining work
 
-- Only 1080p H.264 recordings made by Vesper open.
+- Only H.264 recordings of 1920 × 1080 or 1080 × 1920 made by Vesper open as they are. Others are converted once.
 - Playback follows Windows' clock and corrects itself once it is 30 ms out. Its limiter only approximates the exporter's when a track is raised above full level.
 - Playback shows about one frame too many at a cut before it jumps. The exported file does not.
 - A blend changes the picture only. Use the fade dots for the sound. While playing, the preview fades a still of the piece before. The export keeps it moving. A blend is not shown while the timeline is paused or dragged.

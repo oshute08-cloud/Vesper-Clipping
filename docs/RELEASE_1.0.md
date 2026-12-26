@@ -35,7 +35,7 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | Home | Latest clip in full resolution, instant replay, recent clips | works | — |
 | Library | Grid, search, games, stars, titles, moments, player, volume, input overlay, drag out, highlight reel, join parts, recover saves | works | [L1](#open-items) |
 | Capture | Game picker, preview, profile, replay, recording, sound tracks, mixer, framing, image layer | works | [S1–S6](#open-items) |
-| Studio | Timeline, cuts, fades, speed, zoom, blend, songs, words, pictures, cutouts, webcam, colour, blur, upscaling, HDR, AV1, GIF, export queue | works | [T1–T4](#open-items), [H1–H4](#open-items) |
+| Studio | Timeline, cuts, fades, speed, zoom, blend, songs, words, pictures, cutouts, webcam, colour, blur, upscaling, HDR, AV1, GIF, copy for TikTok, export queue | works | [T1–T4](#open-items), [H1–H4](#open-items), [V4](#open-items) |
 | Live | Scene, camera, stream to Twitch, YouTube, Kick or a server, panic button, rehearsal | works against a local receiver | manual |
 | Settings | Eight sections, below | works | [A1](#open-items) |
 | Customise | Move, resize, tint and hide the sections of each page | works | — |
@@ -47,7 +47,7 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | Section | Settings |
 | --- | --- |
 | General | Start with Windows, start replay by itself, Smart Titles, clip sounds, notes on screen, clips without overlap, keep what came before a recording, short clip length, tour |
-| Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, favour dark areas, pointer, priority, find games, record the desktop too |
+| Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, favour dark areas, pointer, priority, find games, record the desktop too and which screen |
 | Extras | Input overlay, webcam, real light for HDR |
 | Sound | Four tracks, clean up my voice, sound quality, microphone and levels |
 | Shortcuts | Save clip, short clip, start or stop recording, bookmark, mute, screenshot, controller |
@@ -106,6 +106,13 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | fixed: a refused clip was only reported with the next one, now at once. `lab/trouble_check.py`: a full disk keeps the replay, and a crash costs only the part that was being written, ten seconds at most. `lab/failure_check.py`: capture that fails is started again three times, then says so. A lost sound device comes back by itself, manual M12 |
 | F2 | P0 | Install, update, settings from older versions and uninstall | fixed: `lab/install_check.py` installs, updates 0.9.3 to 1.0.0, reads and backs up the settings of a real profile without changing any, and uninstalls. Settings and foreign files stay |
 | P1 | P1 | Profile capture to export and fix the largest costs | fixed: the open window drew in bursts of about 16 pictures at every timer, on every page, for as long as a replay ran. It now draws only when something changed (`lab/window_cost.py`). Sound levels are no longer written to disk when nobody looks. The recorder itself needs 0.2 ms for each captured picture |
+| V1 | P1 | Text in the fullscreen player was blurry with an interface size other than 100% | fixed: it was drawn for the size of the page and then enlarged. Now it is drawn for its own size. Seen in renders at 70% and 100%, manual M16 |
+| V2 | P1 | An upright window left most of its height empty | fixed: every page has an arrangement of its own there. All 49 screens rendered at 1080×1920, and unit tests check that nothing overlaps or leaves the page |
+| V3 | P1 | An upright window or screen was stretched to 16:9 in recordings | fixed: recorded at 1080×1920, lines of one pixel stay whole (`lab/upright_check.py`). `lab/test_upright.py` edits, crops, joins, converts and exports them, `lab/turn_check.py` changes between both shapes during a session. Manual M18 |
+| V4 | P1 | HDR exports came out dull when another program used RTX Video HDR | fixed: the driver serves one program and says nothing to the others. Exports look for it before and during the work, wait 12 s, then use Vesper's own way for the whole video (`lab/test_tall.py`). One alone looks as before |
+| V5 | P1 | The question before quitting from the tray could end up behind other windows | fixed: it is part of the tray's menu, and only there when something would be lost. Unit test of the menu, manual M17 |
+| V6 | P2 | A copy for TikTok that keeps 60 or 120 fps | done: `lab/test_export.py` checks that all pictures and the sound are the same. Whether TikTok keeps the frames is manual M15 |
+| V7 | P2 | A worker that was being started while Vesper closed stayed behind for good and kept `Vesper.exe` in use | fixed: closing waits for it. Seen once in a render run, so there is no check that makes it happen |
 | R1 | P2 | The program is not signed, so Windows may warn | deferred: needs a certificate that only the owner can buy |
 | R2 | P2 | Vesper's own code has no licence | deferred: the owner's decision |
 
