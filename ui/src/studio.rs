@@ -1840,10 +1840,11 @@ impl Studio {
         let mut timeline = widgets::section(ui, 1);
         let mut tools = widgets::section(ui, 2);
         let screen = plan.viewer;
+        let desk = plan.tools.translate(vec2(0., 86. - plan.tools.top()));
         media_slot(&viewer, screen);
         panel(&timeline, plan.timeline);
-        panel(&tools, plan.tools);
-        for (ui, r) in [(&mut timeline, plan.timeline), (&mut tools, plan.tools)] {
+        panel(&tools, desk);
+        for (ui, r) in [(&mut timeline, plan.timeline), (&mut tools, desk)] {
             ui.set_clip_rect(ui.clip_rect().intersect(r.expand(3.)));
         }
         if blocked {
@@ -1943,7 +1944,7 @@ impl Studio {
             }
         }
         if self.project.is_none() {
-            return self.empty(&mut viewer, &mut tools, screen, plan.tools);
+            return self.empty(&mut viewer, &mut tools, screen, desk);
         }
         self.keys(ui, blocked);
         self.transport(&mut timeline, plan.timeline);
@@ -1959,7 +1960,7 @@ impl Studio {
             blocked,
         );
         self.comparing = false;
-        let library = self.tools(&mut tools, plan.tools, folder, blocked);
+        let library = self.tools(&mut tools, desk, folder, blocked);
         // The next frame of the preview uses these colours.
         let usual = grade::Grade::default();
         let grade = self

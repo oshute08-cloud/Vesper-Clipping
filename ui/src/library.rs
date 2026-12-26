@@ -332,10 +332,8 @@ pub struct Library {
     pictures: worker::Worker,
 }
 impl Library {
-    pub fn recent(&mut self, ui: &mut Ui, growth: f32) -> bool {
+    pub fn recent(&mut self, ui: &mut Ui, [r, _, below]: [Rect; 3]) -> bool {
         self.tick(ui.ctx());
-        let (dx, dy) = extra(ui);
-        let r = rect(24., 86., 872. + dx, 460. + growth);
         {
             let mut zone = widgets::section(ui, 0);
             let ui = &mut zone;
@@ -362,14 +360,22 @@ impl Library {
         {
             let mut zone = widgets::section(ui, 2);
             let ui = &mut zone;
-            let count = (((1368. + dx) / 320.) as usize).clamp(1, 8);
-            let step = (1368. + dx) / count as f32;
-            for i in 0..count {
-                let r = rect(
-                    24. + i as f32 * step,
-                    626. + growth,
-                    step - 16.,
-                    125. + dy - growth,
+            let wide = below.width() + 16.;
+            let room = below.height() - 77.;
+            // One row, or as many as an upright window has space for.
+            let (across, rows) = if room > 300. {
+                let across = ((wide / 440.).round() as usize).clamp(2, 6);
+                let tall = (wide / across as f32 - 16.) * 9. / 16. + 16.;
+                (across, ((room + 16.) / tall).round().max(1.) as usize)
+            } else {
+                (((wide / 320.) as usize).clamp(1, 8), 1)
+            };
+            let step = vec2(wide / across as f32, (room + 16.) / rows as f32);
+            for i in 0..across * rows {
+                let place = vec2((i % across) as f32, (i / across) as f32);
+                let r = Rect::from_min_size(
+                    below.min + vec2(0., 64.) + step * place,
+                    step - vec2(16., 16.),
                 );
                 if self.clips.len() > i + 1 {
                     self.tile(ui, i + 1, r, true);

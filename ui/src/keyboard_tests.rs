@@ -42,7 +42,12 @@ fn windows_button_coordinates_follow_scale_and_letterboxing() {
     ctx.enable_accesskit();
     app.go(2);
     ctx.style_mut(|s| s.animation_time = 0.);
-    for size in [vec2(1040., 871.), vec2(1920., 1080.), vec2(2560., 1440.)] {
+    for size in [
+        vec2(1040., 871.),
+        vec2(1080., 1920.),
+        vec2(1920., 1080.),
+        vec2(2560., 1440.),
+    ] {
         for dpi in [1., 1.25, 1.5] {
             let mut input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size / dpi)),
@@ -82,7 +87,9 @@ fn windows_button_coordinates_follow_scale_and_letterboxing() {
                 );
                 if node.label() == Some("Settings") {
                     let scale = (size.x / 1400.).min(size.y / 860.);
-                    let expected = size * 0.5 + vec2(611.5, -390.) * scale;
+                    // A tall window gives its height to the page, so the
+                    // header stays at the top.
+                    let expected = vec2(size.x * 0.5 + 611.5 * scale, 40. * scale);
                     assert!(((bounds.x0 + bounds.x1) * 0.5 - expected.x as f64).abs() < 1.);
                     assert!(((bounds.y0 + bounds.y1) * 0.5 - expected.y as f64).abs() < 1.);
                     settings = true;

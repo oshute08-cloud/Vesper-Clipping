@@ -398,7 +398,7 @@ impl Scene {
         blocked: bool,
         recorder: &recorder::Recorder,
     ) {
-        let (dx, dy) = extra(ui);
+        let [wide, low, side] = [0, 1, 2].map(|i| widgets::room(ui, i));
         let mut scene = widgets::section(ui, 0);
         let mut layout = widgets::section(ui, 1);
         let mut setup = widgets::section(ui, 2);
@@ -413,6 +413,7 @@ impl Scene {
             ui.ctx(),
             self.draft.slots[self.draft.index].game && source.is_some(),
         );
+        let (dx, dy) = side;
         let x = 945. + dx;
         let u = &mut setup;
         panel(u, rect(916. + dx, 86., 460., 694. + dy));
@@ -624,6 +625,7 @@ impl Scene {
                 text(u, x, 640. + dy + i as f32 * 32., label, 17., MUTED);
             }
         }
+        let (dx, dy) = low;
         let u = &mut layout;
         panel(u, rect(24., 599. + dy, 872. + dx, 181.));
         text(u, 50., 635. + dy, "Camera placement", 22., WHITE);
@@ -679,6 +681,7 @@ impl Scene {
                 self.note = "Could not save Live layout".into();
             }
         }
+        let (dx, dy) = wide;
         let u = &mut scene;
         panel(u, rect(24., 86., 872. + dx, 495. + dy));
         let title = if self.draft.slots[self.draft.index].game && source.is_some() {

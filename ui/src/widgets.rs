@@ -86,19 +86,80 @@ const SMALLEST: f32 = 55.;
 const LARGEST: f32 = 150.;
 const CORNERS: [Vec2; 4] = [vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.)];
 use paper::NAMES as PAPERS;
-/// `desk` selects the working Studio instead of the demo page.
-fn regions(tab: usize, desk: bool, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
+/// Whether the window is so upright that the picture of a page gets its whole
+/// width, with everything else below. The controls keep the size they have
+/// beside it in a wide window.
+pub fn upright(dx: f32, dy: f32) -> bool {
+    dy >= 710. && 860. + dy > 1400. + dx
+}
+/// The height of that picture, with a title above it.
+fn stage(dx: f32, dy: f32) -> f32 {
+    ((1294. + dx) * 9. / 16. + 92.).min(694. + dy - 710.)
+}
+/// Latest clip, Instant replay and Recent clips on Home.
+pub fn home(dx: f32, dy: f32) -> [Rect; 3] {
+    let wide = 1352. + dx;
+    if upright(dx, dy) {
+        let hero = (wide * 9. / 16.).min(694. + dy - 500.);
+        let below = 86. + hero + 16.;
+        return [
+            rect(24., 86., wide, hero),
+            rect(24., below, wide, 186.),
+            rect(24., below + 202., wide, 578. + dy - below),
+        ];
+    }
     let g = dy - (dy * 0.35).min(90.);
+    [
+        rect(24., 86., 872. + dx, 460. + g),
+        rect(916. + dx, 86., 460., 460. + g),
+        rect(24., 562. + g, wide, 218. + dy - g),
+    ]
+}
+/// The size a section draws itself for, and how far down it then goes.
+fn share(tab: usize, index: usize, dx: f32, dy: f32) -> (f32, f32, f32) {
+    if !matches!(tab, 2 | 4) || !upright(dx, dy) {
+        return (dx, dy, 0.);
+    }
+    let tall = stage(dx, dy);
+    match (tab, index) {
+        (_, 0) => (dx + 480., tall - 495., 0.),
+        // These two start at the bottom of the page, not at its top.
+        (2, 4) => (dx, 0., tall + 16. - 509.),
+        (4, 1) => (dx, 0., tall + 16. - 513.),
+        _ => (dx, 0., tall + 16.),
+    }
+}
+/// What a section has to use instead of the page's own `extra`.
+pub fn room(ui: &Ui, index: usize) -> (f32, f32) {
+    let (dx, dy) = extra(ui);
+    let tab = ui.ctx().data(|d| d.get_temp::<usize>(Id::new("page-tab")));
+    let (dx, dy, _) = share(tab.unwrap_or(0), index, dx, dy);
+    (dx, dy)
+}
+/// Where the sections of a page are.
+fn regions(tab: usize, desk: bool, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
+    let count = sources(tab, desk, dx, dy).len();
+    (0..count)
+        .map(|i| {
+            let (dx, dy, down) = share(tab, i, dx, dy);
+            let (name, src) = sources(tab, desk, dx, dy)[i];
+            (name, src.translate(vec2(0., down)))
+        })
+        .collect()
+}
+/// Where the sections of a page draw themselves in a window of this size.
+/// `desk` selects the working Studio instead of the demo page.
+fn sources(tab: usize, desk: bool, dx: f32, dy: f32) -> Vec<(&'static str, Rect)> {
     let right = 916. + dx;
     match tab {
-        0 => vec![
-            ("Latest clip", rect(24., 86., 872. + dx, 460. + g)),
-            ("Instant replay", rect(right, 86., 460., 460. + g)),
-            (
-                "Recent clips",
-                rect(24., 562. + g, 1352. + dx, 218. + dy - g),
-            ),
-        ],
+        0 => {
+            let [latest, replay, recent] = home(dx, dy);
+            vec![
+                ("Latest clip", latest),
+                ("Instant replay", replay),
+                ("Recent clips", recent),
+            ]
+        }
         1 => vec![
             ("Search & folders", rect(24., 86., 1352. + dx, 108.)),
             ("Clip grid", rect(24., 205., 1354. + dx, 584. + dy)),
@@ -236,18 +297,21 @@ pub fn section(ui: &mut Ui, index: usize) -> Ui {
     let mut builder = UiBuilder::new()
         .id_salt(("section", index))
         .max_rect(ui.max_rect());
-    let Some(layout) = layout else {
-        return ui.new_child(builder);
-    };
     let (dx, dy) = extra(ui);
+    let tab = ui.ctx().data(|d| d.get_temp::<usize>(Id::new("page-tab")));
+    // While something covers the page it has no arrangement of its own, but
+    // its sections still go where an upright window wants them.
+    let layout = layout.unwrap_or(Layout {
+        tab: tab.unwrap_or(0),
+        desk: true,
+        cards: Default::default(),
+    });
     let regions = regions(layout.tab, layout.desk, dx, dy);
     let Some(&(_, src)) = regions.get(index) else {
         return ui.new_child(builder);
     };
+    let down = share(layout.tab, index, dx, dy).2;
     let card = layout.cards[index];
-    if card == Card::default() {
-        return ui.new_child(builder);
-    }
     let canvas = area(dx, dy);
     let places = ui
         .ctx()
@@ -259,6 +323,15 @@ pub fn section(ui: &mut Ui, index: usize) -> Ui {
     } else {
         card.bounds(src, canvas)
     };
+    let mut src = src.translate(vec2(0., -down));
+    if places.is_some() && index == 2 {
+        // Studio's tools draw themselves from the top of the page, also when
+        // they are shown below the timeline.
+        src = src.translate(vec2(0., 86. - src.top()));
+    }
+    if card == Card::default() && src == dst {
+        return ui.new_child(builder);
+    }
     let layer = LayerId::new(Order::Middle, Id::new(("widget", layout.tab, index)));
     let base = ui
         .ctx()
@@ -452,6 +525,7 @@ impl Workspace {
             }
         }
         ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new("page-tab"), tab);
             let key = Id::new("page-layout");
             if enabled {
                 d.insert_temp(
@@ -808,5 +882,38 @@ mod tests {
         assert!((60.0..95.).contains(&cards[1].scale), "{}", cards[1].scale);
         assert!(cards[1].scale.fract() != 0.);
         assert!(cards[0] == Card::default() && cards[2] == Card::default());
+    }
+}
+
+#[cfg(test)]
+mod upright_tests {
+    use super::*;
+
+    #[test]
+    fn every_page_fits_an_upright_window_without_overlap() {
+        for (dx, dy) in [
+            (0., 0.),
+            (600., 0.),
+            (0., 700.),
+            (0., 720.),
+            (0., 1629.),
+            (467., 2458.),
+        ] {
+            for tab in 0..5 {
+                let page = area(dx, dy).expand(0.1);
+                let all = regions(tab, true, dx, dy);
+                for (i, (name, r)) in all.iter().enumerate() {
+                    assert!(page.contains_rect(*r), "{name} {dx} {dy} {r:?}");
+                    assert!(r.width() > 300. && r.height() > 100., "{name} {r:?}");
+                    for (other, s) in &all[..i] {
+                        assert!(!r.shrink(1.).intersects(*s), "{name} {other} {dx} {dy}");
+                    }
+                }
+            }
+        }
+        // The picture gets the whole width.
+        for tab in [0, 2, 4] {
+            assert!(regions(tab, true, 0., 1629.)[0].1.width() >= 1352.);
+        }
     }
 }

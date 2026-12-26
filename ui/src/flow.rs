@@ -36,6 +36,21 @@ impl Plan {
             vec2(width, (width - 2. * EDGE) / ratio + 2. * EDGE)
         };
         let height = 700. + dy;
+        if widgets::upright(dx, dy) {
+            // One below the other, each as wide as the page.
+            let wide = 1352. + dx;
+            let size = hug(height - 284. - 460. - 2. * GAP, wide);
+            let viewer = Rect::from_min_size(pos2(LEFT + (wide - size.x) * 0.5, TOP), size);
+            let line = viewer.bottom() + GAP;
+            let below = line + 284. + GAP;
+            let most = if grading { 770. } else { 460. };
+            return Self {
+                viewer,
+                timeline: rect(LEFT, line, wide, 284.),
+                tools: rect(LEFT, below, wide, (TOP + height - below).min(most)),
+                whole,
+            };
+        }
         if grading {
             let slot = base.viewer;
             return Self {
@@ -129,7 +144,15 @@ mod tests {
     use super::*;
     #[test]
     fn panels_never_overlap_or_leave_the_page() {
-        for (dx, dy) in [(0., 0.), (200., 40.), (0., 300.), (600., 340.)] {
+        for (dx, dy) in [
+            (0., 0.),
+            (200., 40.),
+            (0., 300.),
+            (600., 340.),
+            (0., 720.),
+            (0., 1629.),
+            (467., 2458.),
+        ] {
             let page = rect(LEFT, TOP, 1352. + dx, 700. + dy).expand(0.1);
             for ratio in [9. / 16., 0.8, 1., 16. / 9.] {
                 for grading in [false, true] {

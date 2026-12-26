@@ -2,13 +2,18 @@ use super::*;
 
 #[test]
 fn library_search_and_header_keep_separate_pointer_targets() {
-    for size in [vec2(1400., 860.), vec2(1040., 871.), vec2(1920., 1080.)] {
+    for size in [
+        vec2(1400., 860.),
+        vec2(1040., 871.),
+        vec2(1080., 1920.),
+        vec2(1920., 1080.),
+    ] {
         let ctx = Context::default();
         let mut app = App::new(&ctx);
         app.review = None;
         ctx.style_mut(|s| s.animation_time = 0.105);
         let scale = (size.x / 1400.).min(size.y / 860.);
-        let offset = size * 0.5 - vec2(700., 430.) * scale;
+        let offset = vec2(size.x * 0.5 - 700. * scale, 0.);
         let screen = |x, y| pos2(x, y) * scale + offset;
         let mut time = 0.;
         let mut draw = |app: &mut App, pos, press: Option<bool>| {

@@ -1296,9 +1296,14 @@ impl Recorder {
     }
 
     pub fn show(&mut self, ui: &mut Ui, lib: &mut library::Library, blocked: bool) {
-        let (dx, dy) = extra(ui);
-        let x = 944. + dx;
+        let x = 944. + extra(ui).0;
         {
+            let (low_dx, low_dy) = widgets::room(ui, 4);
+            let (dx, mut dy) = widgets::room(ui, 0);
+            if self.open && !self.active && dx > extra(ui).0 {
+                // Upright, the list of windows has only this section's height.
+                dy -= 199.;
+            }
             let mut audio = widgets::section(ui, 4);
             let mut zone = widgets::section(ui, 0);
             let ui = &mut zone;
@@ -1580,6 +1585,7 @@ impl Recorder {
                     self.zoom_preview(ui.ctx());
                 }
                 let ui = &mut audio;
+                let (dx, dy) = (low_dx, low_dy);
                 panel(ui, rect(24., 595. + dy, 872. + dx, 185.));
                 if self.framing_draft.is_some() {
                     if let Err(error) =
@@ -1730,6 +1736,7 @@ impl Recorder {
             self.persist(old);
         }
         {
+            let (_, dy) = widgets::room(ui, 2);
             let mut zone = widgets::section(ui, 2);
             let ui = &mut zone;
             panel(ui, rect(x - 28., 354., 460., 274. + dy * 0.6));
@@ -1952,6 +1959,7 @@ impl Recorder {
             }
         }
         {
+            let (_, dy) = widgets::room(ui, 3);
             let mut zone = widgets::section(ui, 3);
             let ui = &mut zone;
             let y = 646. + dy * 0.6;

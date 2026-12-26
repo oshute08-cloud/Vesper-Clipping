@@ -248,3 +248,30 @@ impl Layouts {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_upright_source_is_never_stretched() {
+        let canvas = rect(0., 0., 1920., 1080.);
+        let stretch = Frame {
+            mode: 0,
+            ..Frame::default()
+        };
+        for size in [vec2(1080., 1920.), vec2(1440., 2560.), vec2(800., 900.)] {
+            let (crop, shown) = stretch.map(size, canvas).unwrap();
+            assert_eq!((crop.right, crop.bottom), (size.x as i32, size.y as i32));
+            assert!(
+                (shown.aspect_ratio() - size.x / size.y).abs() < 0.01,
+                "{shown:?}"
+            );
+            assert!((shown.height() - 1080.).abs() < 0.1 && shown.center() == canvas.center());
+        }
+        // A screen that is only a little different still fills the picture.
+        for size in [vec2(1920., 1200.), vec2(1280., 1024.), vec2(3440., 1440.)] {
+            assert_eq!(stretch.map(size, canvas).unwrap().1, canvas);
+        }
+    }
+}

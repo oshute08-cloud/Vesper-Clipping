@@ -11,6 +11,9 @@ struct Framing {
     Framing(int w,int h,int mode=0,int zoom=100,int x=50,int y=50) {
         if (w<1 || h<1 || mode<0 || mode>2 || zoom<100 || zoom>300 ||
             x<0 || x>100 || y<0 || y>100) throw std::invalid_argument("Invalid framing");
+        // Stretching evens out small differences, such as 16:10. An upright
+        // window or screen would become three times as wide, so it fits.
+        if (mode==0 && h>w) mode=1;
         double sx=1920.0/w, sy=1080.0/h;
         if (mode==1) sx=sy=std::min(sx,sy);
         if (mode==2) sx=sy=std::max(sx,sy);

@@ -984,19 +984,31 @@ impl App {
         let growth = dy - (dy * 0.35).min(90.);
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf {
-            if lib.recent(ui, growth) {
+            let parts = widgets::home(dx, dy);
+            if lib.recent(ui, parts) {
                 self.go(1);
                 return;
             }
+            let [_, side, below] = parts;
+            // Wider than high: three columns instead of one.
+            let wide = side.width() > side.height() * 2.;
             {
                 let mut zone = widgets::section(ui, 1);
                 let ui = &mut zone;
-                panel(ui, rect(916. + dx, 86., 460., 460. + growth));
-                text(ui, 944. + dx, 128., "Instant replay", 28., WHITE);
+                panel(ui, side);
+                let column = |i: f32| side.left() + 28. + i * (side.width() - 460.) * 0.5;
+                text(
+                    ui,
+                    column(0.),
+                    side.top() + 42.,
+                    "Instant replay",
+                    28.,
+                    WHITE,
+                );
                 right(
                     ui,
-                    1346. + dx,
-                    128.,
+                    column(0.) + 402.,
+                    side.top() + 42.,
                     if self.recorder.recording && self.recorder.replay_off {
                         "Off · Recording"
                     } else if self.recorder.buffering() {
@@ -1011,7 +1023,12 @@ impl App {
                 );
                 let name = self.name().to_owned();
                 let name = if name.is_empty() { "None yet" } else { &name };
-                if row(ui, 944. + dx, 171. + growth * 0.15, "Game", name) {
+                let game = if wide {
+                    side.top() + 100.
+                } else {
+                    171. + growth * 0.15
+                };
+                if row(ui, column(0.), game, "Game", name) {
                     self.source();
                 }
                 let sound = self.recorder.audio_label();
@@ -1029,11 +1046,21 @@ impl App {
                 .into_iter()
                 .enumerate()
                 {
-                    let y = 245. + i as f32 * 54. + growth * (0.35 + 0.2 * i as f32);
-                    text(ui, 944. + dx, y, label, 18., MUTED);
-                    right(ui, 1346. + dx, y, value, 19., WHITE);
+                    let (x, y) = if wide {
+                        (column(1.), side.top() + 42. + i as f32 * 40.)
+                    } else {
+                        let y = 245. + i as f32 * 54.;
+                        (column(0.), y + growth * (0.35 + 0.2 * i as f32))
+                    };
+                    text(ui, x, y, label, 18., MUTED);
+                    right(ui, x + 402., y, value, 19., WHITE);
                 }
-                let primary = rect(944. + dx, 396. + growth, 404., 57.);
+                let (last, bottom) = if wide {
+                    (column(2.), side.bottom() - 3.)
+                } else {
+                    (column(0.), side.bottom())
+                };
+                let primary = rect(last, bottom - 150., 404., 57.);
                 if self.recorder.active && self.recorder.replay_off {
                     if button(ui, primary, "Start replay", self.recorder.recording) {
                         self.recorder.set_replay(true);
@@ -1061,7 +1088,7 @@ impl App {
                 }
                 if button(
                     ui,
-                    rect(944. + dx, 472. + growth, 404., 49.),
+                    rect(last, bottom - 74., 404., 49.),
                     if self.recorder.active {
                         "Capture controls"
                     } else {
@@ -1075,10 +1102,10 @@ impl App {
             {
                 let mut zone = widgets::section(ui, 2);
                 let ui = &mut zone;
-                text(ui, 28., 586. + growth, "Recent clips", 27., WHITE);
+                text(ui, 28., below.top() + 24., "Recent clips", 27., WHITE);
                 if button(
                     ui,
-                    rect(1186. + dx, 566. + growth, 188., 42.),
+                    rect(below.right() - 190., below.top() + 4., 188., 42.),
                     "View library   →",
                     false,
                 ) {
