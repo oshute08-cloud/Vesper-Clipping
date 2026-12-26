@@ -256,7 +256,8 @@ mod tests {
         let mut app = App::new(&ctx);
         app.go(1);
         let mut lib = Library::load();
-        lib.last = Some(Instant::now());
+        // Never read the real folder instead, however slow this PC is.
+        lib.last = Some(Instant::now() + Duration::from_secs(3600));
         for i in 0..9 {
             let name = format!("missing {i}.mp4");
             lib.previews.insert(name.clone(), (None, 1.));
