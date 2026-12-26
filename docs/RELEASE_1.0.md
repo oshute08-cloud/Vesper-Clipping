@@ -132,6 +132,7 @@ Nothing here is claimed to work until someone has done it.
 | M15 | A TikTok account | Studio, Format, 120 fps, **TikTok copy that keeps 120 fps**, Export, **Open folder**. In a PC browser, upload that file with TikTok Studio, visible only to you. Wait half an hour, then watch it on a phone | It plays at normal speed, in step with its sound, and as smooth as the clip. If it is slow or silent, post the normal video instead |
 | M16 | The portrait screen | Maximise Vesper there, open every page, play a clip in fullscreen with interface size 70% | Pages use the whole height, text is sharp, nothing overlaps |
 | M17 | A running recording | Right-click the tray icon, point at **Quit Vesper** | The warning opens beside it. **Keep Vesper running** and a click elsewhere change nothing, **Stop and quit** saves the recording and ends Vesper |
+| M18 | The portrait screen | Settings, Recording, **Record the desktop too**, choose the portrait screen. Start replay with no game open, save a clip after ten seconds, open it in Studio and export it as **Vertical** | The clip is 1080 × 1920 and as sharp as the screen. The replay goes on when a game comes to the front, with one short restart |
 
 ## Progress
 
@@ -143,3 +144,5 @@ Nothing here is claimed to work until someone has done it.
 - **26 December.** Hardware setup built. While the screens are off, Windows shows nothing of a new OpenGL window, in 0.9.3 as well, so the look of pages was checked in the pictures that Vesper makes of itself.
 - **26 December.** Failures and setup checked. Rehearsed an AMD card with a stand-in for its encoder: all exports work, and one without ten bits says that it cannot make HDR.
 - **26 December.** Upright windows got their own arrangement on every page, and text in the fullscreen player is sharp at every interface size (it was drawn for the page's size and then enlarged). Upright windows and screens are recorded in their own shape instead of stretched, still inside a 1920 × 1080 picture. A copy for TikTok keeps 120 fps. The tray asks before quitting inside its menu.
+- **26 December.** Upright windows and screens are recorded at 1080 × 1920, which the player, Studio, timelines, reels and exports understand. The desktop can be that of a chosen screen. The picture of a session turns when a game of the other shape has been in front for three seconds, or the desktop for as long as the replay is, and never during a recording to disk.
+- **26 December.** Found by running tests side by side: NVIDIA lifts HDR for one program at a time and silently gives every other one a dull picture. Exports now notice, wait, and fall back to Vesper's own way.
