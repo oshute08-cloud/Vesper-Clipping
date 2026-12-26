@@ -332,4 +332,84 @@ mod tests {
         assert!(!original.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// From the button to the clip in Library and back, with the real exporter.
+    #[test]
+    #[ignore = "Run by lab/save_check.py, which makes the clip"]
+    fn changes_are_saved_and_taken_back() {
+        let folder = PathBuf::from(std::env::var_os("VESPER_SAVE_TEST").unwrap());
+        let clip = folder.join("Vesper-1798000000000000000-1.mp4");
+        let ctx = Context::default();
+        let mut lib = library::Library::load();
+        let mut s = Studio::load(folder.join("home"));
+        let frames = |p: &Path| work::mp4::read(p).unwrap()[0].packets.len();
+        let tracks = |p: &Path| work::mp4::read(p).unwrap().len();
+        let mut until = |s: &mut Studio, what: &str, ready: &dyn Fn(&Studio) -> bool| {
+            let start = std::time::Instant::now();
+            while !ready(s) {
+                assert!(
+                    start.elapsed().as_secs() < 40,
+                    "{what}: {} {}",
+                    s.note,
+                    s.queue.status()
+                );
+                s.tick(&ctx, true);
+                s.exports(&ctx, &mut lib);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            println!("{what}: {} ms", start.elapsed().as_millis());
+        };
+        let loaded = |s: &Studio| s.project.is_some() && s.movie.is_some();
+        let idle = |s: &Studio| !s.queue.busy() && s.queue.finished.is_none() && s.swap.is_none();
+        s.open(clip.clone(), "One".into());
+        until(&mut s, "opened", &loaded);
+        assert_eq!((frames(&clip), tracks(&clip), s.changed()), (480, 4, false));
+        assert_eq!(s.saves_to(), Some(&*clip));
+        s.change(|e| e.set_spans(vec![[37, 277]]));
+        s.export(&folder, true, false);
+        until(&mut s, "saved", &idle);
+        let original = s.project.as_ref().unwrap().path.clone();
+        assert!(is_original(&original) && s.has_original());
+        assert_eq!(
+            (frames(&clip), tracks(&clip), frames(&original)),
+            (240, 4, 480)
+        );
+        // The same edit goes on, and is saved again from the recording.
+        until(&mut s, "went on", &loaded);
+        assert_eq!(s.project.as_ref().unwrap().edit.spans, [[37, 277]]);
+        s.change(|e| e.set_spans(vec![[37, 97]]));
+        s.export(&folder, true, false);
+        until(&mut s, "saved again", &idle);
+        assert_eq!((frames(&clip), frames(&original)), (60, 480));
+        assert_eq!(s.project.as_ref().unwrap().path, original);
+        // Opened from Library later, everything can still be changed.
+        s.close();
+        let mut s = Studio::load(folder.join("home"));
+        s.open(clip.clone(), "One".into());
+        until(&mut s, "opened again", &loaded);
+        let p = s.project.as_ref().unwrap();
+        assert_eq!((p.edit.spans.clone(), p.clip.frames), (vec![[37, 97]], 480));
+        // With a look it becomes a finished video, still under its own name.
+        s.change(|e| {
+            e.share = true;
+            e.look.shape = "tall".into();
+        });
+        s.export(&folder, true, false);
+        until(&mut s, "saved with a look", &idle);
+        let made = &work::mp4::read(&clip).unwrap()[0];
+        assert_eq!(
+            (made.width, made.height, frames(&original)),
+            (1080, 1920, 480)
+        );
+        s.restore(&ctx);
+        until(&mut s, "taken back", &|s| idle(s) && loaded(s));
+        assert_eq!((frames(&clip), tracks(&clip)), (480, 4));
+        assert!(!original.exists() && !s.has_original());
+        assert_eq!(s.project.as_ref().unwrap().path, clip);
+        // Nothing is left over beside the clip.
+        let left: Vec<_> = (std::fs::read_dir(&folder).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".saved") || n.starts_with('.') || n.starts_with("Edit-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 }

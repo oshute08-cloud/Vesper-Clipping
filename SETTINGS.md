@@ -4,7 +4,7 @@ Choose **Settings** in the header. The page grows out of the cog and folds back 
 
 | Section | What is there |
 | --- | --- |
-| General | Start with Windows, start replay by itself, Smart Titles, sounds, notes on screen, clips without overlap, keep what came before a recording, length of the short clip, the tour |
+| General | Start with Windows, start replay by itself, Smart Titles, sounds, notes on screen, clips without overlap, keep what came before a recording, frame number on the timeline, length of the short clip, the tour |
 | Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, adaptive quantisation, pointer, priority, game detection |
 | Sound | Four tracks, voice clean-up, bitrate, the mixer |
 | Shortcuts | Six keys, and those that work inside the window |

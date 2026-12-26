@@ -68,3 +68,7 @@ Drag a clip out of **Library** or **Home** to copy it into another program, such
 ## For Discord
 
 **For Discord** in a clip's details makes a copy of at most 20 MB, the free limit since August 2026, and puts it on the clipboard. A 60-second clip of 304 MB became 18.4 MB at 720p and 60 frames a second in 25 seconds. A clip that is small enough is copied as it is. Like every export it waits while a game is being captured.
+
+## Tiles
+
+Every tile has the shape of its clip, and every row is as wide as the page. A row with an upright clip in it is higher, so that clip is not too narrow to see (`ui/src/shelf.rs`). The shape comes from the index of the file, which is read once. On Home, where places are fixed, a clip of another shape is shown whole over a dim copy of itself. A clip grows out of its tile when it is opened and shrinks back into it when it is closed. An upright one has an upright frame in the player.

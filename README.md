@@ -20,6 +20,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Clips sorted by game, with search, favourites and a storage limit
 - Suggested titles and moments, found on this PC
 - Drag a clip straight into another app
+- Upright clips have upright tiles, and every clip grows out of its tile when you open it
 
 **Studio**
 - Cuts, songs, text, pictures, fades and speed ramps
@@ -27,6 +28,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Colour wheels, looks and LUTs, motion blur and upscaling
 - Vertical and square shapes, exports sized for sharing, SDR to HDR on NVIDIA and AMD cards, and a copy for TikTok that keeps 120 fps
 - Open a finished video again and all its edits can still be changed
+- Save changes to the clip itself. The original is kept and can be brought back
 
 **Live**
 - Twitch, YouTube, Kick or your own server, with a camera and a panic button

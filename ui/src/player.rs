@@ -811,7 +811,7 @@ impl Player {
     /// the screen, which the glass needs to line up its refraction.
     /// Grow out of a tile at this place on the screen, which shows `cover`.
     pub fn grow(&mut self, ctx: &Context, from: Rect, cover: TextureHandle) {
-        self.flight.from_place(ctx, from);
+        self.flight.start_from(ctx, from);
         self.cover = Some(cover);
     }
     pub fn cover(&self) -> Option<TextureHandle> {
@@ -1012,6 +1012,17 @@ impl Player {
             ui.max_rect()
         } else {
             let r = rect(26., 155., 1348. + dx, 525. + dy);
+            // A picture of quite another shape gets a frame of its own.
+            let size = (self.picture.map(|p| p.size))
+                .or(self.cover.as_ref().map(TextureHandle::size_vec2));
+            let r = match size {
+                Some(size) if !(0.6..1.7).contains(&(size.x / size.y / r.aspect_ratio())) => {
+                    let room = r.shrink(5.);
+                    let fit = (room.width() / size.x).min(room.height() / size.y);
+                    Rect::from_center_size(r.center(), size * fit + Vec2::splat(10.))
+                }
+                _ => r,
+            };
             media_slot(ui, r);
             r.shrink(5.)
         };

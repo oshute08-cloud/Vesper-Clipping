@@ -11,7 +11,7 @@ Open a clip in **Library** and select **Edit in Studio**. The timeline shows the
 | Action | Control |
 | --- | --- |
 | Play or pause | Space, or select the picture |
-| Move | Drag the ruler or a sound track, slowly for single frames. Comma and full stop step one frame, arrow keys five seconds |
+| Move | Drag the ruler or a sound track. The playhead is always under the pointer. The tag on top of it shows the number of the frame, with buttons for one frame back and forward, which repeat while they are held. Comma and full stop step one frame, arrow keys five seconds |
 | Split | S |
 | Remove the piece under the playhead and close the gap | Delete |
 | Drop everything before or after the playhead | I and O, or **Start here** and **End here** |
@@ -91,7 +91,9 @@ Vesper recordings with the same frame rate are copied without any loss, also whe
 
 Sound is cut on the sample grid and encoded once in both modes. A muted track is left out. If any level or fade changes, the Mix is made again from the remaining tracks. With Fast copy, a fade in starts at the earlier keyframe. The levels used while recording are not stored in the clip, so the exporter measures them from the recorded Mix first and keeps them.
 
-Exports are saved to the Library folder as `Edit-<id>.mp4`. The ID comes from the clip and the edit, so repeating an export never makes a duplicate. The exporter checks the frame count, frame times, keyframes and tracks before the file gets its final name. One export runs at a time. The queue pauses while capture is on, survives closing to the tray and starts the interrupted export again from its beginning.
+Exports are saved to the Library folder as `Edit-<id>.mp4`. The ID comes from the clip and the edit, so repeating an export never makes a duplicate. The exporter checks the frame count, frame times, keyframes and tracks before the file gets its final name. One export runs at a time. The queue survives closing to the tray and starts an interrupted export again from its beginning. Exports also run while a replay does. When a game is open, Studio asks first: **Export now**, or **After the game**, which waits until the game is closed. One that runs is never interrupted.
+
+**Save to clip** gives the changes to the clip itself. The new video takes its place, name, title and star in Library. The recording moves to an `Originals` folder beside the clips, which Library does not list, so every later change still starts from it and no quality is lost by saving often. **Restore original** brings it back. When the clip is deleted in Library or by the storage limit, its recording goes to the Recycle Bin too. The space for originals does not count towards the limit. A finished video that was opened again can be saved the same way; its earlier version goes to the Recycle Bin. Timelines of several clips and GIFs only become new files. `lab/save_check.py` saves a clip three times and takes it all back, and compares the bytes.
 
 ## Checks
 

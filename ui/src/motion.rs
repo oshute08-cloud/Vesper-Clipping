@@ -18,7 +18,7 @@ impl Flight {
         ctx.request_repaint();
     }
     /// Come from this place on the screen, whatever was there before.
-    pub fn from_place(&mut self, ctx: &Context, from: Rect) {
+    pub fn start_from(&mut self, ctx: &Context, from: Rect) {
         let screen = ctx.screen_rect();
         let size = screen.size().max(Vec2::splat(1.));
         self.last = Some(Rect::from_min_max(
