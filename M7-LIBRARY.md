@@ -4,7 +4,20 @@
 
 Off until you turn it on in Settings. While no capture runs, Vesper reads text on a few frames with the text recognition in Windows, on this PC, and suggests a title such as a goal or a round result. A suggestion waits for **Accept**. A name you typed is never replaced. Each suggestion lists what was seen and when, so you can jump there.
 
-Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. The rules were written from a small number of clips, so expect misses. Accuracy on a large set has not been measured.
+Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. Vesper studies its own recordings, and replays named by OBS (`Replay 2026-12-04 17-14-16.mp4`) in the same folder.
+
+- **Rocket League.** A goal brings several lines: GOAL, then its kind, then a hat trick. They wait in a row, so the last ones show during the replay. They are one goal, at the moment when the game says who scored. The same goes for a save and SAVIOR. A clip that ends with the goal still counts it.
+- **Siege.** Kills are counted at the crosshair, where they add up (120, 220, 340), and in the list beside it. Points for a won round are no kill. Headshots, assists and WON ROUND 4 or LOST ROUND 3 are read too. A room is named when three quarters of the kills happened there.
+
+On 26 December 2026, 47 clips of one player were watched second by second and compared:
+
+| | Right clips | Events found | Invented |
+| --- | ---: | ---: | ---: |
+| Before | 22 of 47 | 30 of 54 | 16 |
+| After | 47 of 47 | 54 of 54 | 0 |
+| After, 39 of them read again a quarter second later | 37 of 39 | 51 of 53 | 0 |
+
+The rules were made with these clips, so others will show new misses. The second reading had not been used at first, but five small faults it showed were fixed as well. All clips have an English HUD in 1080p. Overtime, bicycle and turtle goals, aces and clutches did not occur. To judge a change, keep the output of `read_text.exe` for some clips and run the ignored test `titles_of_read_clips`.
 
 ## Pictures
 

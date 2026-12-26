@@ -16,7 +16,7 @@ use std::{
 };
 
 /// A higher number studies clips again.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// How long the PC must be free of games and capture first.
 const QUIET: Duration = Duration::from_secs(60);
 const MOST_STUDIES: usize = 4000;
@@ -68,6 +68,19 @@ pub struct Details {
     worker: worker::Worker,
 }
 
+/// Whether a file is a recording of Vesper, or a replay as OBS names it. Other
+/// videos in the folder can be anything.
+fn recorded(name: &str) -> bool {
+    let day = name.strip_prefix("Replay ").and_then(|rest| rest.get(..11));
+    let dated = day.is_some_and(|day| {
+        day.char_indices().all(|(i, c)| match i {
+            4 | 7 => c == '-',
+            10 => c == ' ',
+            _ => c.is_ascii_digit(),
+        })
+    });
+    recorder::valid_clip(name) || dated && name.ends_with(".mp4")
+}
 pub fn notes_file() -> PathBuf {
     library::settings().join("clip-notes.jsonl")
 }
@@ -384,7 +397,7 @@ impl Details {
                 running != Some(*id)
                     && path
                         .file_name()
-                        .is_some_and(|n| recorder::valid_clip(&n.to_string_lossy()))
+                        .is_some_and(|n| recorded(&n.to_string_lossy()))
                     && !self.skipped.contains(*id)
                     && self.studies.get(*id).is_none_or(|s| s.version < VERSION)
             })
@@ -574,6 +587,8 @@ mod tests {
         assert!(d.running.is_none() && d.waiting.len() == 1);
         d.tick(&ctx, false, clips());
         assert!(d.running.is_none() && d.waiting.len() == 1);
+        assert!(recorded("Replay 2026-12-04 17-14-16.mp4"));
+        assert!(!recorded("Replay of us.mp4") && !recorded("Share-12.mp4"));
     }
     #[test]
     #[ignore = "Uses the desktop clipboard and Recycle Bin"]

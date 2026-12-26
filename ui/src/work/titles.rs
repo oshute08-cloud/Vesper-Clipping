@@ -16,38 +16,32 @@ const FILTER: &str = "fps=2,format=gray,split=4[a][b][c][d];[a]crop=800:370:560:
     [b]crop=800:50:560:818[b1];[c]crop=290:180:1430:500[c1];[d]crop=510:180:270:740[d1];\
     [c1][d1]hstack[e];[a1][b1][e]vstack=3,scale=1600:1200:flags=bicubic";
 
-/// Phrases for the local player, how they are told, and how much they matter.
-const SOCCER: [(&str, &str, i32); 19] = [
-    ("GOAL", "Goal", 5),
-    ("AERIAL GOAL", "Aerial goal", 7),
-    ("LONG GOAL", "Long goal", 7),
-    ("BACKWARDS GOAL", "Backwards goal", 7),
-    ("BICYCLE GOAL", "Bicycle goal", 8),
-    ("TURTLE GOAL", "Turtle goal", 8),
-    ("OVERTIME GOAL", "Overtime goal", 9),
-    ("HAT TRICK", "Hat trick", 10),
-    ("EPIC SAVE", "Epic save", 6),
-    ("SAVE", "Save", 4),
-    ("SAVIOR", "Savior", 6),
-    ("ASSIST", "Assist", 3),
-    ("PLAYMAKER", "Playmaker", 6),
-    ("DEMOLITION", "Demolition", 2),
-    ("EXTERMINATION", "Extermination", 6),
-    ("SHOT ON GOAL", "", 0),
-    ("CENTER BALL", "", 0),
-    ("CLEAR BALL", "", 0),
-    ("FIRST TOUCH", "", 0),
+/// What the game tells the local player about an own play, and the points next
+/// to it. A play can bring several: a goal, then its kind, then a hat trick.
+/// They wait in a row, so the last ones often show during the replay.
+const SOCCER: [(&str, u32); 19] = [
+    ("GOAL", 100),
+    ("AERIAL GOAL", 20),
+    ("LONG GOAL", 20),
+    ("BACKWARDS GOAL", 20),
+    ("BICYCLE GOAL", 20),
+    ("TURTLE GOAL", 20),
+    ("OVERTIME GOAL", 25),
+    ("HAT TRICK", 25),
+    ("EPIC SAVE", 75),
+    ("SAVE", 50),
+    ("SAVIOR", 25),
+    ("ASSIST", 50),
+    ("PLAYMAKER", 25),
+    ("DEMOLITION", 0),
+    ("EXTERMINATION", 25),
+    ("SHOT ON GOAL", 10),
+    ("CENTER BALL", 10),
+    ("CLEAR BALL", 20),
+    ("FIRST TOUCH", 0),
 ];
-const RESULTS: [(&str, &str); 4] = [
-    ("ROUND WON", "Round won"),
-    ("ROUND LOST", "Round lost"),
-    ("MATCH WON", "Match won"),
-    ("MATCH LOST", "Match lost"),
-];
-const SCOREBOARD: [&str; 5] = ["SCORE", "GOALS", "ASSISTS", "SAVES", "SHOTS"];
-
 type Word = (f64, f64, f64, f64, String);
-type Event = (f64, String, i32);
+type Event = (f64, String);
 /// The lines read in each area of one picture.
 #[derive(Clone, Default, Debug, PartialEq)]
 struct Rows {
@@ -55,6 +49,13 @@ struct Rows {
     room: Vec<String>,
     list: Vec<String>,
     card: Vec<String>,
+    /// Rocket League's line for a play, the points under it, and who scored.
+    /// Each has a place of its own, whatever else is on the picture.
+    play: String,
+    /// It stands exactly in the middle, so no word of it is missing.
+    whole: bool,
+    gain: Option<u32>,
+    scorer: String,
 }
 #[derive(serde::Serialize, Default, Debug, PartialEq)]
 struct Found {
@@ -65,6 +66,25 @@ struct Found {
 
 /// Split the words of one picture by the area they were cropped from.
 fn areas(words: Vec<Word>) -> Rows {
+    let place = |y: std::ops::Range<f64>, x: std::ops::Range<f64>| {
+        let mut row: Vec<_> = (words.iter())
+            .filter(|w| y.contains(&w.1) && x.contains(&(w.0 + w.2 / 2.)))
+            .collect();
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // From its left end to its right one, the middle is the same.
+        let ends = row.first().zip(row.last());
+        let middle = ends.map_or(0., |(a, b)| (a.0 + b.0 + b.2) / 2.);
+        let text: Vec<_> = row.iter().map(|w| w.4.as_str()).collect();
+        (middle, text.join(" "))
+    };
+    let (middle, play) = place(-1.0..64., 420.0..1180.);
+    let play = if (middle - 800.).abs() < 130. {
+        play
+    } else {
+        String::new()
+    };
+    let gain = points(&place(64.0..150., 640.0..960.).1).first().copied();
+    let scorer = place(190.0..345., 0.0..1600.).1;
     let mut parts: [Vec<(f64, f64, String)>; 4] = Default::default();
     for (x, y, _, height, text) in words {
         let area = match (x, y) {
@@ -96,6 +116,10 @@ fn areas(words: Vec<Word>) -> Rows {
         room,
         list,
         card,
+        play,
+        whole: (middle - 800.).abs() < 20.,
+        gain,
+        scorer,
     }
 }
 
@@ -129,11 +153,13 @@ fn alike(a: &str, b: &str) -> f64 {
     }
     2. * matched(&a, &b) as f64 / (a.len() + b.len()) as f64
 }
-/// Every bonus such as +100 in a line. Zeros are often read as letters.
+/// Every bonus such as +100 in a line. Zeros are often read as letters, and
+/// so is a one with a space before it.
 fn points(text: &str) -> Vec<u32> {
+    let text: String = text.replace("+ I", "+1").replace("+I", "+1");
     let text: Vec<char> = text.chars().collect();
     let digit = |i: usize| text.get(i).is_some_and(|c| c.is_ascii_digit());
-    let close = |i: usize| digit(i) || text.get(i).is_some_and(|c| "OØo".contains(*c));
+    let close = |i: usize| digit(i) || text.get(i).is_some_and(|c| "OØøo".contains(*c));
     let (mut out, mut i) = (vec![], 0);
     while i < text.len() {
         let sign = matches!(text[i], '+' | '*');
@@ -201,45 +227,257 @@ fn ordered(mut events: Vec<Event>) -> Vec<Event> {
     events
 }
 
-/// Events of the local player in Rocket League.
-fn soccer(frames: &[Rows]) -> (Vec<Event>, usize) {
-    // Where each phrase was seen, with the bonus next to it.
-    let mut seen: Vec<(&str, Vec<(usize, u32)>)> = vec![];
+/// A play of the local player in Rocket League.
+#[derive(Clone, Debug, PartialEq)]
+struct Play {
+    at: f64,
+    /// GOAL, SAVE, ASSIST or DEMOLITION.
+    what: &'static str,
+    /// The most special name it got, such as AERIAL GOAL or EPIC SAVE.
+    kind: &'static str,
+    /// The award that came with it: HAT TRICK, SAVIOR, PLAYMAKER...
+    award: &'static str,
+}
+/// How a phrase is told.
+fn told(name: &str) -> String {
+    let mut text = name.to_lowercase();
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+/// Plays of the local player, and in how many pictures a phrase was read.
+fn soccer(frames: &[Rows]) -> (Vec<Play>, usize) {
+    // Where each phrase was seen, as its first and last picture, and how often.
+    struct Shown {
+        name: &'static str,
+        first: usize,
+        last: usize,
+        count: usize,
+        /// The right points were next to it.
+        paid: bool,
+        /// It was read without a fault.
+        exact: bool,
+    }
+    let mut shown: Vec<Shown> = vec![];
+    let (mut evidence, mut sure) = (0, 0);
     for (i, rows) in frames.iter().enumerate() {
-        let whole = rows.banner.join(" ").to_uppercase();
-        if SCOREBOARD.iter().filter(|w| whole.contains(**w)).count() >= 3 {
+        // Nothing else brings a hundred points, so the word is not needed.
+        let whole = (rows.gain == Some(100)).then_some("GOAL");
+        // The first word tells the kind of a goal, if its points are there.
+        let first = |name: &&str| {
+            let kind = name.split(' ').next().unwrap_or("");
+            name.ends_with(" GOAL")
+                && *name != "SHOT ON GOAL"
+                && (rows.play.split_whitespace()).any(|w| w.len() > 3 && alike(w, kind) > 0.8)
+        };
+        let kind = SOCCER.iter().map(|s| s.0).find(first);
+        let read = phrase(&rows.play, SOCCER.iter().map(|s| s.0), 0.8)
+            .or(kind.filter(|_| rows.gain == Some(20)));
+        let Some(name) = whole.or(read) else {
             continue;
-        }
-        for (j, line) in rows.banner.iter().enumerate() {
-            if let Some(name) = phrase(line, SOCCER.iter().map(|s| s.0), 0.82) {
-                let end = (j + 2).min(rows.banner.len());
-                let near = points(&rows.banner[j..end].join(" "));
-                let bonus = near.into_iter().max().unwrap_or(0);
-                entry(&mut seen, name).push((i, bonus));
+        };
+        let (name, worth) = *SOCCER.iter().find(|s| s.0 == name).unwrap();
+        let paid = worth > 0 && rows.gain == Some(worth);
+        // So are the very words. One alone has to be in the middle, or it
+        // could be the end of a longer line.
+        let exact = rows.play.trim() == name && (rows.whole || name.contains(' '));
+        evidence += 1;
+        sure += usize::from(paid);
+        match shown.iter_mut().rfind(|s| s.name == name) {
+            Some(s) if i - s.last <= 4 => {
+                (s.last, s.count) = (i, s.count + 1);
+                s.paid |= paid;
+                s.exact |= exact;
             }
+            _ => shown.push(Shown {
+                name,
+                first: i,
+                last: i,
+                count: 1,
+                paid,
+                exact,
+            }),
         }
     }
-    let mut events = vec![];
-    for (name, found) in &seen {
-        let (_, label, weight) = SOCCER.iter().find(|s| s.0 == *name).unwrap();
-        if *weight == 0 {
+    // "EPIC SAVE" appears word by word, so it can look like a "SAVE" at first.
+    let part_of = |s: &Shown| {
+        !s.paid
+            && s.count < 3
+            && shown.iter().any(|o| {
+                o.name.len() > s.name.len()
+                    && o.name.ends_with(s.name)
+                    && o.first <= s.last + 2
+                    && s.first <= o.last + 2
+            })
+    };
+    let real: Vec<&Shown> = (shown.iter())
+        .filter(|s| {
+            // The kind of a goal is told in two words, which is hard to
+            // misread, and only after the goal.
+            let after = s.name.ends_with(" GOAL")
+                && s.name != "SHOT ON GOAL"
+                && shown.iter().any(|g| {
+                    g.name == "GOAL"
+                        && g.paid
+                        && (1..16).contains(&(s.first - g.first.min(s.first)))
+                });
+            (s.count >= 2 || s.paid || s.exact || after) && !part_of(s)
+        })
+        .collect();
+    // "NAME SCORED!" comes at once, a few seconds before the points do.
+    let mut scored: Vec<(usize, usize)> = vec![];
+    for (i, rows) in frames.iter().enumerate() {
+        let said = rows.scorer.split_whitespace().any(|w| {
+            let word: String = (w.to_uppercase().chars())
+                .map(|c| if matches!(c, 'Ø' | '0') { 'O' } else { c })
+                .filter(char::is_ascii_alphabetic)
+                .collect();
+            word.contains("SCORE") && !word.contains("SCORES")
+                || word.len() >= 5 && alike(&word, "SCORED") > 0.76
+        });
+        // The table of players has a column with nearly the same name.
+        let table = ["GOALS", "ASSISTS", "SAVES", "SHOTS"];
+        let whole = rows.scorer.to_uppercase();
+        if !said || table.iter().filter(|w| whole.contains(**w)).count() >= 2 {
             continue;
         }
-        let samples: Vec<_> = found.iter().map(|f| f.0).collect();
-        for (first, count) in runs(&samples, 3) {
-            let within = first..first + count + 4;
-            let nearby = found.iter().filter(|f| within.contains(&f.0));
-            let most = nearby.map(|f| f.1).max();
-            let read = found.iter().rfind(|f| f.0 == first).map_or(0, |f| f.1);
-            // A goal has to show its hundred points as well. One reading is
-            // enough when the bonus was read with it.
-            let goal = *name == "GOAL";
-            if count >= 2 && (!goal || most == Some(100)) || !goal && matches!(read, 20 | 25 | 50) {
-                events.push((first as f64 / RATE, label.to_string(), *weight));
-            }
+        match scored.last_mut() {
+            Some(run) if i - run.1 <= 6 => run.1 = i,
+            _ => scored.push((i, i)),
         }
     }
-    (ordered(events), seen.iter().map(|s| s.1.len()).sum())
+    let moment = |first: usize| {
+        let near = scored
+            .iter()
+            .rfind(|s| s.0 <= first + 1 && first <= s.0 + 16);
+        near.map_or(first.saturating_sub(3), |s| s.0) as f64 / RATE
+    };
+    let mut plays: Vec<Play> = vec![];
+    for s in &real {
+        let at = s.first as f64 / RATE;
+        let (what, award) = match s.name {
+            "HAT TRICK" => ("GOAL", true),
+            name if name.ends_with("SHOT ON GOAL") => continue,
+            name if name.ends_with("GOAL") => ("GOAL", false),
+            "SAVIOR" => ("SAVE", true),
+            name if name.ends_with("SAVE") => ("SAVE", false),
+            "PLAYMAKER" => ("ASSIST", true),
+            "ASSIST" => ("ASSIST", false),
+            "EXTERMINATION" => ("DEMOLITION", true),
+            "DEMOLITION" => ("DEMOLITION", false),
+            _ => continue,
+        };
+        // Everything but the play itself belongs to the one before it.
+        let own = s.name == what;
+        let wait = if what == "GOAL" { 15. } else { 8. };
+        // The next goal cannot come before the kick-off after this one.
+        let same =
+            |p: &&mut Play| p.what == what && at >= p.at && at - p.at < if own { 9. } else { wait };
+        let owned = what == "GOAL" || award;
+        if let Some(play) = plays.iter_mut().rev().find(same).filter(|_| owned) {
+            if award {
+                play.award = s.name;
+            } else if !own {
+                play.kind = s.name;
+            }
+            continue;
+        }
+        plays.push(Play {
+            at: if what == "GOAL" { moment(s.first) } else { at },
+            what,
+            kind: if award { what } else { s.name },
+            award: if award { s.name } else { "" },
+        });
+    }
+    // Many clips end right after a goal, before its points. Then a shot that
+    // was told together with the goal has to do.
+    if let Some((first, last)) = scored.last().copied()
+        && frames.len() - first < 20
+        && let Some(shot) = real.iter().rfind(|s| s.name == "SHOT ON GOAL")
+        && shot.last + 2 >= first
+        && shot.first <= last + 4
+        && frames.len() - shot.last < 8
+        && plays
+            .iter()
+            .all(|p| p.at + 9. < first as f64 / RATE || p.at > last as f64 / RATE)
+        && !plays
+            .iter()
+            .any(|p| p.what != "SAVE" && p.at + 1. >= first as f64 / RATE)
+    {
+        plays.push(Play {
+            at: first as f64 / RATE,
+            what: "GOAL",
+            kind: "GOAL",
+            award: "",
+        });
+    }
+    plays.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // Two phrases with their points are never an accident.
+    let evidence = if sure >= 2 { evidence.max(6) } else { evidence };
+    (plays, evidence)
+}
+/// The best plays of a clip in a few words.
+fn soccer_title(plays: &[Play]) -> String {
+    let of = |what: &str| -> Vec<&Play> { plays.iter().filter(|p| p.what == what).collect() };
+    let award = |list: &[&Play], name: &str| list.iter().any(|p| p.award == name);
+    // One kind for all, or only what they are.
+    let named = |list: &[&Play], what: &str| {
+        let kind = list[0].kind;
+        let kind = if list.iter().all(|p| p.kind == kind) {
+            kind
+        } else {
+            what
+        };
+        match list.len() {
+            1 => told(kind),
+            n => format!("{n} {}s", kind.to_lowercase()),
+        }
+    };
+    let mut parts: Vec<String> = vec![];
+    let goals = of("GOAL");
+    if !goals.is_empty() {
+        let mut text = named(&goals, "GOAL");
+        if award(&goals, "HAT TRICK") {
+            text = match goals.len() {
+                1 => format!("{} for a hat trick", text),
+                _ => format!("{text} and a hat trick"),
+            };
+        }
+        parts.push(text);
+    }
+    let saves = of("SAVE");
+    if !saves.is_empty() {
+        parts.push(named(&saves, "SAVE"));
+    }
+    let assists = of("ASSIST");
+    if !assists.is_empty() {
+        parts.push(named(&assists, "ASSIST"));
+    }
+    if parts.is_empty() {
+        let hits = of("DEMOLITION");
+        return if hits.is_empty() {
+            String::new()
+        } else if award(&hits, "EXTERMINATION") {
+            "Extermination".into()
+        } else {
+            named(&hits, "DEMOLITION")
+        };
+    }
+    let Some(more) = parts.get(1).map(|p| inside(p)) else {
+        return parts.swap_remove(0);
+    };
+    let first = &parts[0];
+    if !first.contains("hat trick") {
+        return format!("{first} and {more}");
+    }
+    // Another "and" would tie it to the hat trick.
+    let one = match more.chars().next() {
+        Some('0'..='9') => "",
+        Some('a' | 'e') => "an ",
+        _ => "a ",
+    };
+    format!("{first}, plus {one}{more}")
 }
 
 /// The room at the end of a line such as "2F Piano Room".
@@ -340,101 +578,223 @@ fn odds(line: &str) -> Option<(u32, u32)> {
         side(left).zip(side(right)).filter(|_| alone)
     })
 }
+/// How a round or match ended, such as "WON ROUND 4" or "MATCH LOST".
+fn result(line: &str) -> Option<&'static str> {
+    // Letters only. "LOSTROUND3" comes without spaces, and "WON" is read as
+    // "ON" while it appears.
+    let line: String = line
+        .to_uppercase()
+        .chars()
+        .filter(char::is_ascii_uppercase)
+        .collect();
+    let has = |text: &str| line.contains(text);
+    let round = has("ROUND");
+    match () {
+        _ if has("MATCHWON") || has("WONMATCH") => Some("Match won"),
+        _ if has("MATCHLOST") || has("LOSTMATCH") => Some("Match lost"),
+        _ if round && (has("WONROUND") || has("ROUNDWON")) => Some("Round won"),
+        _ if round && (has("LOSTROUND") || has("ROUNDLOST")) => Some("Round lost"),
+        _ => None,
+    }
+}
+struct Kill {
+    at: usize,
+    head: bool,
+}
 struct Siege {
     events: Vec<Event>,
     evidence: usize,
     place: Vec<Option<String>>,
-    kills: Vec<usize>,
+    kills: Vec<Kill>,
 }
 /// Kills of the local player, results and uneven fights in Siege.
 fn siege(frames: &[Rows]) -> Siege {
     let (place, mut evidence) = rooms(frames);
-    let assist = |text: &str| text.to_lowercase().contains("assis");
+    // "Kill Assists", also as "Kill As ists".
+    let assist = |text: &str| {
+        let text: String = text.to_lowercase().split_whitespace().collect();
+        text.contains("assis") || text.contains("killas")
+    };
     let (mut stack, mut centre, mut watching) = (vec![], vec![], HashSet::new());
     let mut results: Vec<(&str, Vec<usize>)> = vec![];
     let mut fights: Vec<((u32, u32), Vec<usize>)> = vec![];
+    let (mut heads, mut helps, mut won) = (vec![], vec![], vec![]);
+    // Pictures with a bonus for the end of a round, and those close to one.
+    let over: Vec<bool> = (frames.iter())
+        .map(|r| {
+            let list = r.list.join(" ").to_lowercase();
+            ["round", "victory", "match b"]
+                .iter()
+                .any(|w| list.contains(w))
+        })
+        .collect();
+    let closing = |i: usize| over[i.saturating_sub(6)..(i + 7).min(over.len())].contains(&true);
     for (i, rows) in frames.iter().enumerate() {
         let items = &rows.list;
         let words = items.join(" ");
-        let kills = if assist(&words) {
-            // Only lines away from the assist count, and as one kill.
-            let near = |j: usize| items[j..(j + 2).min(items.len())].join(" ");
-            let own = items.iter().enumerate().any(|(j, line)| {
-                !assist(&near(j)) && (kill_words(line, false) > 0 || points(line).contains(&100))
-            });
-            usize::from(own)
-        } else {
-            // The bonus and its name are often read as two lines.
-            let hundreds = points(&words).into_iter().filter(|v| *v == 100).count();
-            kill_words(&words, true).max(hundreds)
+        // A bonus and its name are often read as two lines. A hundred points
+        // can also be for a round that was won.
+        let hundreds = points(&words).into_iter().filter(|v| *v == 100).count();
+        let named: usize = (items.iter())
+            .filter(|l| !assist(l))
+            .map(|l| kill_words(l, true))
+            .sum();
+        let kills = match () {
+            _ if closing(i) => named,
+            // "Kill Assists" can be read as two lines.
+            _ if assist(&words) => named.min(hundreds),
+            _ => named.max(hundreds),
         };
         stack.push(kills);
         evidence += kills;
-        let bonus = |line: &String| {
-            let mut found = points(line).into_iter();
-            found.any(|v| matches!(v, 100 | 110 | 120 | 125 | 150))
-        };
-        if rows.banner.iter().any(bonus) {
-            centre.push(i);
+        if over[i] {
+            won.push(i);
+            evidence += 1;
         }
+        if words.to_lowercase().contains("head sh") || words.contains("Shot +20") {
+            heads.push(i);
+        }
+        if assist(&words) {
+            helps.push(i);
+        }
+        // Kills in a row add up at the crosshair: 120, 220, 340.
+        let sum = (rows.banner.iter().flat_map(|l| points(l)))
+            .filter(|v| *v >= 100 && v % 100 <= 60 && v % 5 == 0 && *v < 800)
+            .max();
+        centre.push(sum);
         let mut card = rows.card.iter().flat_map(|l| l.split_whitespace());
         if card.any(|w| alike(&w.to_uppercase(), "WATCHING") > 0.8) {
             watching.insert(i);
         }
+        // The words of a large line can be read as several.
+        let whole = rows.banner.join(" ");
+        let lines = rows.banner.iter().map(String::as_str);
+        if let Some(name) = lines.chain([whole.as_str()]).find_map(result) {
+            entry(&mut results, name).push(i);
+            evidence += 1;
+        }
         for line in &rows.banner {
-            for (name, _) in RESULTS {
-                if line.to_uppercase().contains(name)
-                    || phrase(line, [name].into_iter(), 0.88).is_some()
-                {
-                    entry(&mut results, name).push(i);
-                }
-            }
             if let Some(sides) = odds(line) {
                 entry(&mut fights, sides).push(i);
+                evidence += 1;
             }
         }
     }
     let part = |from: usize, count: usize| &stack[from..(from + count).min(stack.len())];
-    let mut times = vec![];
-    // A bonus stays for about five seconds. A deeper list is another kill.
-    for (i, kills) in stack.iter().enumerate() {
-        let before = stack[i.saturating_sub(3)..i].iter().max().unwrap_or(&0);
-        times.extend(std::iter::repeat_n(i, kills.saturating_sub(*before)));
+    // First what the crosshair says, which is quicker and counts by itself.
+    let mut times: Vec<usize> = vec![];
+    let (mut before, mut since) = (0, 0);
+    for (i, sum) in centre.iter().enumerate() {
+        let Some(sum) = sum else {
+            continue;
+        };
+        if i - since > 5 {
+            before = 0;
+        }
+        // One lone reading of a number is too little.
+        let list = part(i, 6).iter().any(|v| *v > 0);
+        let again = centre[i + 1..].iter().take(3).any(|v| *v == Some(*sum));
+        // A sum that was read only once can be wrong, but not that it is there.
+        let count = match (sum / 100) as usize {
+            count if again => count,
+            count => count.min(before + 1),
+        };
+        if count > before && (list || again) {
+            times.extend(std::iter::repeat_n(i, count - before));
+            before = count;
+        }
+        since = i;
     }
-    // So does a new bonus at the crosshair, which lasts two seconds.
-    for (first, _) in runs(&centre, 2) {
-        let empty = part(first, 5).iter().filter(|v| **v == 0).count();
-        if empty < 5 && times.iter().all(|t| first.abs_diff(*t) > 3) {
-            times.push(first);
+    // Then the list. A line stays for about five seconds, and one more line
+    // is one more kill. It starts up to two seconds after the crosshair.
+    let mut unseen = times.clone();
+    for (i, kills) in stack.iter().enumerate() {
+        let earlier = stack[i.saturating_sub(4)..i].iter().max().unwrap_or(&0);
+        for _ in *earlier..*kills {
+            if let Some(at) = unseen.iter().position(|t| *t <= i + 1 && i <= *t + 5) {
+                unseen.remove(at);
+                continue;
+            }
+            // Once is enough where the line names more than the kill.
+            let full = frames[i].list.join(" ").to_lowercase();
+            let full = full.contains("head sh") || full.contains("penetr");
+            let steady = part(i, 8).iter().filter(|v| **v > 0).count() + usize::from(full);
+            // While the list scrolls, a line can be missing for a moment.
+            let near = times.iter().any(|t| *t <= i && i <= t + 9 && *kills <= 2);
+            if steady >= 2
+                && !(near && *earlier == 0 && part(i.saturating_sub(9), 9).iter().any(|v| *v > 0))
+            {
+                times.push(i);
+            }
         }
     }
     times.sort();
-    let mut kills: Vec<usize> = vec![];
-    for t in times {
-        let steady = part(t, 8).iter().filter(|v| **v > 0).count();
-        let again = kills.last().is_some_and(|k| stack[t] <= 1 && t - k < 3);
-        if steady >= 2 && !again {
-            kills.push(t);
-        }
-    }
-    let mut events: Vec<Event> = kills
-        .iter()
-        .map(|t| {
-            let near = nearest(&place, *t).map_or(String::new(), |n| format!(" in {n}"));
-            (*t as f64 / RATE, format!("Kill{near}"), 5)
+    let kills: Vec<Kill> = (times.iter().enumerate())
+        .map(|(n, at)| {
+            // Its line comes with it, or before the next kill.
+            let next = times.get(n + 1).copied().unwrap_or(usize::MAX);
+            let own = centre[*at].map(|sum| {
+                let last = match n.checked_sub(1).map(|n| times[n]) {
+                    Some(t) if at - t <= 5 => centre[t].unwrap_or(0) % 100,
+                    _ => 0,
+                };
+                (sum % 100).saturating_sub(last) >= 20
+            });
+            let head =
+                own.unwrap_or_else(|| heads.iter().any(|h| h >= at && *h <= at + 4 && *h < next));
+            Kill { at: *at, head }
         })
         .collect();
-    for (name, samples) in &results {
-        if samples.len() >= 2 {
-            let label = RESULTS.iter().find(|r| r.0 == *name).unwrap().1;
-            events.push((samples[0] as f64 / RATE, label.into(), 3));
+    let mut events: Vec<Event> = kills
+        .iter()
+        .map(|k| {
+            let near = nearest(&place, k.at).map_or(String::new(), |n| format!(" in {n}"));
+            let what = if k.head { "Headshot" } else { "Kill" };
+            (k.at as f64 / RATE, format!("{what}{near}"))
+        })
+        .collect();
+    for (first, _) in runs(&helps, 4) {
+        // A kill beside it can be read as part of the same line.
+        if helps
+            .iter()
+            .filter(|h| (first..first + 12).contains(*h))
+            .count()
+            >= 2
+        {
+            events.push((first as f64 / RATE, "Assist".into()));
         }
     }
+    // The last round of a match says both. The match is what counts.
+    let mut ends: Vec<(usize, &str)> = (results.iter())
+        .filter(|(_, samples)| samples.len() >= 2)
+        .map(|(name, samples)| (samples[0], *name))
+        .collect();
+    let bonus = |text: &str| {
+        let seen = |r: &Rows| r.list.iter().any(|l| l.to_lowercase().contains(text));
+        frames.iter().filter(|r| seen(r)).count() >= 2
+    };
+    if bonus("victory") && !ends.iter().any(|e| e.1.starts_with("Match")) {
+        let at = ends.iter().rfind(|e| e.1 == "Round won").map(|e| e.0);
+        if let Some(at) = at.or(won.first().copied()) {
+            ends.retain(|e| e.0 != at);
+            ends.push((at, "Match won"));
+        }
+    } else if ends.is_empty()
+        && let Some(at) = won.first()
+        && won.len() >= 2
+        && bonus("round w")
+    {
+        ends.push((*at, "Round won"));
+    }
+    events.extend(
+        ends.iter()
+            .map(|(at, name)| (*at as f64 / RATE, name.to_string())),
+    );
     for ((mine, theirs), samples) in &fights {
         let own = |i: &&usize| (i.saturating_sub(1)..=**i + 1).all(|n| !watching.contains(&n));
         let alive: Vec<_> = samples.iter().filter(own).collect();
         if *mine == 1 && *theirs >= 2 && alive.len() >= 2 {
-            events.push((*alive[0] as f64 / RATE, format!("1 vs {theirs}"), 4));
+            events.push((*alive[0] as f64 / RATE, format!("1 vs {theirs}")));
         }
     }
     Siege {
@@ -464,37 +824,16 @@ fn summarise(frames: &[Rows], game: &str) -> Found {
     if ball_hits.max(shots.evidence) < 6 {
         return Found::default();
     }
-    let told = |events: Vec<Event>| events.into_iter().map(|(t, label, _)| (t, label)).collect();
     if ball_hits > shots.evidence {
-        let mut best: Vec<(&str, (i32, usize))> = vec![];
-        for (_, label, weight) in &ball {
-            let kept = entry(&mut best, label.as_str());
-            *kept = (*weight, kept.1 + 1);
-        }
-        // "Goal" says nothing next to the kind of goal it was.
-        let special = best.iter().filter(|b| b.0.ends_with(" goal"));
-        let special: usize = special.map(|b| b.1.1).sum();
-        best.retain(|(k, (_, count))| *k != "Goal" || special == 0 || *count > special);
-        best.sort_by_key(|b| -b.1.0);
-        let alone = best.len() == 1;
-        best.retain(|b| b.1.0 >= 3 || alone);
-        let names: Vec<_> = best
-            .iter()
-            .take(2)
-            .map(|(k, (_, count))| match count {
-                1 => k.to_string(),
-                _ => format!("{count} {}s", k.to_lowercase()),
-            })
-            .collect();
-        let title = match &names[..] {
-            [] => String::new(),
-            [one] => one.clone(),
-            [one, other, ..] => format!("{one} and {}", other.to_lowercase()),
+        let title = soccer_title(&ball);
+        let label = |p: &Play| match p.award {
+            "" => told(p.kind),
+            award => format!("{}, {}", told(p.kind), award.to_lowercase()),
         };
         return Found {
             game: "Rocket League",
             title,
-            evidence: told(ball),
+            evidence: ball.iter().map(|p| (p.at, label(p))).collect(),
         };
     }
     let has = |label: &str| shots.events.iter().any(|e| e.1 == label);
@@ -502,21 +841,35 @@ fn summarise(frames: &[Rows], game: &str) -> Found {
     if !shots.kills.is_empty() {
         let count = shots.kills.len();
         title = match count {
+            1 if shots.kills[0].head => "Headshot".into(),
             1 => "Kill".into(),
+            _ if shots.kills.iter().all(|k| k.head) => format!("{count} headshots"),
             _ => format!("{count} kills"),
         };
-        let near = shots.kills.iter().filter_map(|t| nearest(&shots.place, *t));
+        let near = shots
+            .kills
+            .iter()
+            .filter_map(|k| nearest(&shots.place, k.at));
         let most = counted(near)
             .into_iter()
             .reduce(|a, b| if b.1 > a.1 { b } else { a });
+        // A room only when nearly all of it happened there.
         if let Some((name, times)) = most
-            && times * 2 >= count
+            && times * 4 >= count * 3
         {
             title += &format!(" in {name}");
         }
+    } else {
+        let count = shots.events.iter().filter(|e| e.1 == "Assist").count();
+        if count > 0 {
+            title = match count {
+                1 => "Assist".into(),
+                _ => format!("{count} assists"),
+            };
+        }
     }
     let fight = shots.events.iter().find(|e| e.1.starts_with("1 vs"));
-    if let Some((_, fight, _)) = fight
+    if let Some((_, fight)) = fight
         && (has("Round won") || has("Match won"))
     {
         let more = match title.is_empty() {
@@ -524,15 +877,16 @@ fn summarise(frames: &[Rows], game: &str) -> Found {
             false => format!(", {}", inside(&title)),
         };
         title = format!("{} clutch{more}", fight.replace(" vs ", "v"));
-    } else if !title.is_empty()
-        && let Some(end) = ["Match won", "Round won"].into_iter().find(|r| has(r))
-    {
-        title += &format!(", {}", end.to_lowercase());
+    } else if let Some(end) = ["Match won", "Round won"].into_iter().find(|r| has(r)) {
+        title = match title.is_empty() {
+            true => end.into(),
+            false => format!("{title}, {}", end.to_lowercase()),
+        };
     }
     Found {
         game: "Rainbow Six Siege",
         title,
-        evidence: told(shots.events),
+        evidence: shots.events,
     }
 }
 
@@ -613,6 +967,16 @@ mod tests {
             }),
             list: all(list),
             card: all(card),
+            ..Rows::default()
+        }
+    }
+    /// A play as Rocket League tells it, and the line about who scored.
+    fn play(name: &str, gain: u32, scorer: &str) -> Rows {
+        Rows {
+            play: name.into(),
+            gain: (gain > 0).then_some(gain),
+            scorer: scorer.into(),
+            ..Rows::default()
         }
     }
     /// Two samples a second.
@@ -676,28 +1040,86 @@ mod tests {
         }
     }
     #[test]
-    fn rocket_league_titles() {
-        let banner = |b: &[&str]| rows(b, "", &[], &[]);
+    fn one_goal_is_one_goal_with_all_its_names() {
+        // Scored at 5 seconds. The rest of it comes later, in the replay.
         let found = summarise(
             &clip(&[
-                (4, banner(&["CENTER BALL", "+10"])),
+                (4, play("CENTER BALL", 10, "")),
                 (6, Rows::default()),
-                (4, banner(&["GOAL", "+1ØØ"])),
-                (3, banner(&["AERIAL GOAL", "+20"])),
-                (3, Rows::default()),
-                (3, banner(&["HAT TRICK +25"])),
+                (3, play("SHOT ON GOAL", 10, "THYROSC SCORED!")),
+                (1, play("", 0, "THYR@SC SCOREDI")),
+                (3, play("GOAL", 100, "THYROSC SCORED!")),
+                (2, play("", 0, "")),
+                (4, play("AERIAL GOAL", 20, "")),
+                (1, Rows::default()),
+                (3, play("HAT TRICK", 25, "")),
+                (9, Rows::default()),
             ]),
             "",
         );
         assert_eq!(found.game, "Rocket League");
-        assert_eq!(found.title, "Hat trick and aerial goal");
-        let wanted = [(5., "Goal"), (7., "Aerial goal"), (10., "Hat trick")];
-        assert_eq!(found.evidence, wanted.map(|(t, l)| (t, l.to_string())));
-        // A goal needs its points, and the scoreboard is ignored.
-        let shots = (8, banner(&["SHOT ON GOAL"]));
-        assert_eq!(title(&[shots.clone(), (4, banner(&["GOAL"]))]), "");
-        let table = banner(&["SCORE GOALS ASSISTS SAVES SHOTS", "SAVE"]);
-        assert_eq!(title(&[shots, (6, table)]), "");
+        assert_eq!(found.title, "Aerial goal for a hat trick");
+        assert_eq!(found.evidence, [(5., "Aerial goal, hat trick".to_string())]);
+    }
+    #[test]
+    fn two_goals_and_a_save_stay_three_plays() {
+        let goal = |name: &str| {
+            [
+                (4, play("SHOT ON GOAL", 10, "OSLEA SCORED!")),
+                (4, play("GOAL", 100, "OSLEA SCORED!")),
+                (4, play(name, 20, "")),
+                (20, Rows::default()),
+            ]
+        };
+        let save = [
+            (1, play("SAVE", 0, "")),
+            (3, play("EPIC SAVE", 75, "")),
+            (2, play("SAVIOR", 25, "")),
+            (8, Rows::default()),
+        ];
+        let parts = [&save[..], &goal("LONG GOAL"), &goal("AERIAL GOAL")].concat();
+        let found = summarise(&clip(&parts), "");
+        assert_eq!(found.title, "2 goals and epic save");
+        let labels: Vec<_> = found.evidence.iter().map(|e| e.1.as_str()).collect();
+        assert_eq!(labels, ["Epic save, savior", "Long goal", "Aerial goal"]);
+        let mut parts = parts;
+        parts.insert(11, (3, play("HAT TRICK", 25, "")));
+        assert_eq!(
+            title(&parts[8..]),
+            "Aerial goal for a hat trick",
+            "the last goal alone"
+        );
+        parts.truncate(7);
+        parts.push((3, play("HAT TRICK", 25, "")));
+        assert_eq!(
+            title(&parts),
+            "Long goal for a hat trick, plus an epic save"
+        );
+    }
+    #[test]
+    fn goals_of_others_are_not_told() {
+        // Someone else scores, and it was my pass.
+        let mut parts = vec![
+            (6, play("CLEAR BALL", 20, "")),
+            (4, play("SHOT ON GOAL", 10, "WAZO SCORED!")),
+            (4, play("ASSIST", 50, "WAZO SCORED!")),
+            (6, Rows::default()),
+        ];
+        assert_eq!(title(&parts), "Assist");
+        // They score against me. The table of players says SCORE as well.
+        parts = vec![
+            (6, play("CLEAR BALL", 20, "")),
+            (6, play("", 0, "ALPHA SCORED!")),
+            (8, play("", 0, "SCORE GOALS ASSISTS SAVES SHOTS")),
+        ];
+        assert_eq!(title(&parts), "");
+        // A clip that ends with the goal, before its points are shown.
+        parts = vec![
+            (6, play("CENTER BALL", 10, "")),
+            (3, play("CENTER BALL", 10, "THYROSC SCORED!")),
+            (4, play("SHOT ON GOAL", 10, "THYROSC SCORED!")),
+        ];
+        assert_eq!(title(&parts), "Goal");
     }
     #[test]
     fn siege_counts_each_kill_once() {
@@ -719,6 +1141,52 @@ mod tests {
         assert_eq!(times, [5., 8., 17.5]);
     }
     #[test]
+    fn siege_tells_kills_from_other_points() {
+        let list = |l: &[&str]| rows(&[], "2F Lockers", l, &[]);
+        let sum = |v: &str, l: &[&str]| rows(&[v], "2F Lockers", l, &[]);
+        let one = ["+100", "Kill", "Head Shot +20"];
+        // A hundred points for the round are no kill.
+        let mut parts = vec![
+            (6, list(&[])),
+            (1, sum("+120", &[])),
+            (5, sum("+120", &one)),
+            (
+                1,
+                rows(
+                    &["ON ROUND7"],
+                    "",
+                    &["+100", "Kill", "+100", "Round Win"],
+                    &[],
+                ),
+            ),
+            (4, rows(&["WON ROUND IO"], "", &["+100", "Round Win"], &[])),
+        ];
+        assert_eq!(title(&parts), "Headshot in Lockers, round won");
+        parts.push((4, rows(&[], "", &["+2000", "Match Victory"], &[])));
+        assert_eq!(title(&parts), "Headshot in Lockers, match won");
+        // Three in a row, though the list only has room for two.
+        let two = ["+100", "Kill", "+100", "Kill"];
+        parts = vec![
+            (6, list(&[])),
+            (2, sum("+120", &one)),
+            (3, sum("+220", &two)),
+            (4, sum("+340", &two)),
+            (8, list(&two)),
+        ];
+        assert_eq!(title(&parts), "3 kills in Lockers");
+        parts = vec![
+            (6, list(&[])),
+            (
+                5,
+                rows(&["LOSTROUND3"], "", &["+10", "Enemy Identified"], &[]),
+            ),
+            (9, rows(&["ROUND 4-MATCH POINT"], "", &[], &[])),
+        ];
+        let found = summarise(&clip(&parts), "Siege");
+        assert_eq!(found.evidence, [(3., "Round lost".to_string())]);
+        assert_eq!(found.title, "");
+    }
+    #[test]
     fn only_the_players_own_plays_count() {
         let lobby = "1F Lobby";
         let mut parts = vec![
@@ -727,7 +1195,7 @@ mod tests {
             (8, rows(&["1 VS 3"], lobby, &[], &["WATCHING someone"])),
             (4, rows(&["ROUND WON"], lobby, &[], &[])),
         ];
-        assert_eq!(title(&parts), "");
+        assert_eq!(title(&parts), "Assist, round won");
         parts = vec![
             (6, rows(&[], lobby, &[], &[])),
             (4, rows(&["1 vs 3"], lobby, &[], &[])),
@@ -744,5 +1212,27 @@ mod tests {
         let noise = rows(&["EXIT", "Player_1"], "Inventory", &["25"], &["Menu"]);
         assert_eq!(summarise(&clip(&[(60, noise)]), ""), Found::default());
         assert_eq!(summarise(&[], ""), Found::default());
+    }
+    /// Prints what is found in words that were read before, so that a change
+    /// can be judged on many clips at once. VESPER_WORDS is a folder with one
+    /// file of read_text's output for each clip.
+    #[test]
+    #[ignore = "Needs words read from real clips"]
+    fn titles_of_read_clips() {
+        let folder = PathBuf::from(std::env::var_os("VESPER_WORDS").unwrap());
+        let mut files: Vec<_> = (fs::read_dir(folder).unwrap().flatten())
+            .map(|f| f.path())
+            .collect();
+        files.sort();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap();
+            let frames: Vec<_> = text
+                .lines()
+                .map(|line| areas(serde_json::from_str(line).unwrap()))
+                .collect();
+            let found = summarise(&frames, "");
+            let name = file.file_stem().unwrap().to_string_lossy();
+            println!("TITLE\t{name}\t{}", serde_json::to_string(&found).unwrap());
+        }
     }
 }
