@@ -591,6 +591,42 @@ impl Studio {
         }
         true
     }
+    /// Made up timelines, for review renders. The last one has lost a clip.
+    pub fn pose_lines(&mut self, lost: bool) {
+        let folder = self.own_home().join("timelines");
+        if !self.lost.is_empty() || folder.join("3.strip").is_file() && !lost {
+            return;
+        }
+        let part = |name: &str, frames| Part {
+            path: folder.join(name),
+            clip: format!("{name}:1:1"),
+            frames,
+            names: vec!["Game".into()],
+            ready: None,
+            poster: None,
+        };
+        let made = [
+            ("Montage of the week", 5, 21_600),
+            ("Two aces on Oregon", 2, 14_400),
+            ("Overtime goals", 3, 18_000),
+        ];
+        for (i, (title, count, frames)) in made.into_iter().enumerate() {
+            let strip = Strip {
+                title: title.into(),
+                fps: 120,
+                parts: (0..count)
+                    .map(|n| part(&format!("Vesper-1-{n}.mp4"), frames / count))
+                    .collect(),
+            };
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = strip.store(&folder.join(format!("{}.strip", i + 1)));
+        }
+        if lost {
+            self.leave();
+            self.chosen = Some((folder.join("2.strip"), "Two aces on Oregon".into()));
+            self.look_for_clips();
+        }
+    }
     /// Close the project, with nothing in its place.
     fn leave(&mut self) {
         self.close();

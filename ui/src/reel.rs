@@ -2,7 +2,7 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 48] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 50] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
@@ -38,6 +38,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 48] = [
     ("Studio-trim", false, Some(pos2(757., 637.))),
     ("Studio-order", false, Some(pos2(420., 637.))),
     ("Studio-sections", false, Some(pos2(949., 146.))),
+    ("Studio-timelines", false, Some(pos2(1282., 155.))),
     ("Studio-choose", false, None),
     ("Studio-format", false, None),
     ("Studio-vertical", false, None),
@@ -51,6 +52,7 @@ const SHOTS: [(&str, bool, Option<Pos2>); 48] = [
     ("Studio-webcam", false, None),
     ("Studio-cutout", false, None),
     ("Studio-aim", false, None),
+    ("Studio-lost", false, None),
 ];
 #[derive(Default)]
 pub struct Reel {
@@ -109,7 +111,9 @@ impl Reel {
         // Click the speed control twice, then hold the timeline and creep.
         let mut pos = target.unwrap_or(pos2(-50., -50.));
         let press = match *name {
-            "Player-speed" | "Library-games" | "Studio-sections" => (0.2..0.3).contains(&elapsed),
+            "Player-speed" | "Library-games" | "Studio-sections" | "Studio-timelines" => {
+                (0.2..0.3).contains(&elapsed)
+            }
             "Player-rate" => {
                 pos = pos2(646., 717.);
                 (0.2..0.3).contains(&elapsed)
@@ -221,11 +225,20 @@ impl App {
                 let clip = std::env::var_os("VESPER_REVIEW_CLIP").unwrap();
                 self.desk.open(clip.into(), "Review clip".into());
             }
+            if shot.is_some_and(|s| s.0 == "Studio-lost") {
+                self.desk.pose_lines(true);
+                self.draw(ctx);
+                ctx.request_repaint();
+                return;
+            }
             // Loading time is not part of the pause before a render.
             if !self.desk.review() {
                 self.reel.as_mut().unwrap().since = None;
             } else if let Some(s) = shot {
                 self.desk.pose(s.0);
+                if s.0 == "Studio-timelines" {
+                    self.desk.pose_lines(false);
+                }
                 if s.0 != "Studio-choose" {
                     self.desk.choosing = None;
                 } else if self.desk.choosing.is_none()
