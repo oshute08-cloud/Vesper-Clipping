@@ -27,6 +27,8 @@ pub struct Stream {
     pub lead: i64,
     /// Codec settings, as stored. Equal bytes decode the same way.
     pub config: Vec<u8>,
+    /// HDR: PQ or HLG brightness, as the file says.
+    pub tall: bool,
     /// The whole description of the format that they are part of.
     pub entry: Vec<u8>,
     /// Packets that share a duration, and whether any is shown out of order.
@@ -164,6 +166,12 @@ fn describe(stream: &mut Stream, table: Cursor) -> Done {
         stream.rate = entry.short()?;
         entry.take(2)?;
         entry.take(if version == 1 { 16 } else { 0 })?;
+    }
+    if let Some(mut colours) = entry.find(&[b"colr"])?
+        && colours.take(4)? == b"nclx"
+    {
+        colours.short()?;
+        stream.tall = matches!(colours.short()?, 16 | 18);
     }
     for name in [b"avcC", b"hvcC", b"av1C", b"esds"] {
         if let Some(found) = entry.find(&[name])? {

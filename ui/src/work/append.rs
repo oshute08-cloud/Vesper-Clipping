@@ -27,6 +27,8 @@ pub struct Source {
     pub frames: i64,
     /// Which sound stream holds each track.
     pub tracks: HashMap<String, usize>,
+    /// Its colours have to be brought back to those of a recording.
+    tall: bool,
     /// Set for a Vesper recording.
     layout: Option<media::Layout>,
 }
@@ -62,6 +64,7 @@ pub fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
         key,
         frames,
         tracks,
+        tall: video.tall,
         layout,
     })
 }
@@ -169,10 +172,17 @@ fn converting(source: &Source, fps: i64, output: &Path) -> Args {
     let mut args = words("-v error -xerror -nostdin -n");
     args.extend(words(coder::reader()));
     args.extend(input(&source.path));
+    // White stays white, and only what is brighter than that gets less so.
+    let light = if source.tall {
+        "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,\
+         tonemap=mobius:param=0.9:desat=0,zscale=t=bt709:m=bt709:r=tv,"
+    } else {
+        ""
+    };
     let graph = format!(
         "[0:v:0]fps={fps}:start_time=0,\
          scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,\
-         pad=1920:1080:-1:-1,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,\
+         pad=1920:1080:-1:-1,setsar=1,{light}format=yuv420p,tpad=stop_mode=clone:stop=-1,\
          trim=end_frame={frames},setpts=N/({fps}*TB)[v]"
     );
     args.extend(["-filter_complex".into(), graph.into()]);
@@ -328,6 +338,7 @@ mod tests {
             key: stamp(&std::env::current_exe().unwrap()).unwrap(),
             frames,
             tracks: tracks.iter().map(|t| t.to_string()).zip(0..).collect(),
+            tall: false,
             layout: None,
         }
     }

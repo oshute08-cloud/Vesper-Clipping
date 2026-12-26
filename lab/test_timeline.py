@@ -122,6 +122,22 @@ class Timeline(unittest.TestCase):
         self.assertLessEqual(max(abs(a-b) for a, b in zip(found, wanted)), 1)
         self.heard(out, 0, self.clicks[0]+self.clicks[1], spans)
 
+    def test_an_hdr_clip_gets_the_colours_it_had(self):
+        f = self.folder
+        sdr, tall, back = f/'sdr.mp4', f/'tall.mp4', f/'back.mp4'
+        colours = '-colorspace bt709 -color_primaries bt709 -color_trc bt709'.split()
+        sp.run([FF, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=60:d=1', '-pix_fmt', 'yuv420p', '-c:v', 'h264_nvenc',
+                '-b:v', '40M', *colours, sdr], check=True)
+        for curve in ('arib-std-b67', 'smpte2084'):
+            sp.run([FF, '-v', 'error', '-y', '-i', sdr, '-vf', 'zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t=linear:npl=203,format='
+                    f'gbrpf32le,zscale=p=bt2020:t={curve}:m=bt2020nc:r=tv:npl=203,format=p010le', '-c:v', 'hevc_nvenc', '-profile:v',
+                    'main10', '-b:v', '40M', '-color_primaries', 'bt2020', '-color_trc', curve, '-colorspace', 'bt2020nc', tall], check=True)
+            back.unlink(missing_ok=True)
+            self.assertEqual(convert(tall, back, 60), 0)
+            text = sp.run([FF, '-hide_banner', '-i', back, '-i', sdr, '-lavfi', 'psnr', '-an', '-f', 'null', '-'], capture_output=True,
+                          text=True).stderr
+            self.assertGreater(float(text.split('average:')[1].split()[0]), 32, curve)
+
     def test_a_missing_clip_is_not_left_out(self):
         text = self.line.read_text()
         gone = self.folder/'gone.strip'
