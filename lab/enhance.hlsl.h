@@ -210,7 +210,15 @@ float3 hlg(uint2 at) {
     } else if (Count == 1) {
         c = light(c);
         float most = max(c.r, max(c.g, c.b)), up = smoothstep(.5, 1, most);
-        c *= 203*(1+2.4*up*up);
+        // A lamp or a spark is brighter than what is around it. Snow, a sky or
+        // a menu is not, and would only blind if it were lifted as much.
+        float around = 0;
+        const int2 far = max(int2(OutSize.yy)/90, 2), end = int2(OutSize)-1;
+        [unroll] for (int y = -2; y < 3; y++) [unroll] for (int x = -2; x < 3; x++) {
+            float3 n = Shown[clamp(int2(at)+int2(x, y)*far, 0, end)+int2(0, int(First))].rgb;
+            around += smoothstep(.7, 1, max(n.r, max(n.g, n.b)))/25;
+        }
+        c *= 203*(1+lerp(3.4, .7, smoothstep(.1, .8, around))*up*up);
         nits = mul(Wide, c);
     } else {
         float3 p = pow(c, 1/78.84375);

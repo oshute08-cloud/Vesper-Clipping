@@ -222,6 +222,13 @@ pub fn arrange(ctx: &Context, places: Option<[Rect; 3]>) -> bool {
         free
     })
 }
+/// Where a section of the open page is, also after it was moved.
+pub fn place(ctx: &Context, index: usize, dx: f32, dy: f32) -> Option<Rect> {
+    let layout = ctx.data(|d| d.get_temp::<Layout>(Id::new("page-layout")))?;
+    let src = regions(layout.tab, layout.desk, dx, dy).get(index)?.1;
+    let card = layout.cards[index];
+    (!card.hidden).then(|| card.bounds(src, area(dx, dy)))
+}
 pub fn section(ui: &mut Ui, index: usize) -> Ui {
     let layout = ui
         .ctx()

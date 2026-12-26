@@ -189,7 +189,7 @@ impl App {
         }
     }
     /// Tests, renders and measurements never touch the user's settings.
-    fn saves(&self) -> bool {
+    pub(super) fn saves(&self) -> bool {
         !cfg!(test) && self.review.is_none() && self.draws.is_none()
     }
     fn keep(&mut self, saved: bool) {
@@ -289,6 +289,14 @@ impl App {
             &LENGTHS,
         ) {
             extras.short = short;
+        }
+        if rows.button(
+            "Tour",
+            "Shows the pages, Settings and how to edit in Studio.",
+            "Take the tour",
+            false,
+        ) {
+            self.tour = Some(tour::Tour::ask(true));
         }
         let saved = *extras == before || extras.save();
         self.keep(saved && changed != Some(false));

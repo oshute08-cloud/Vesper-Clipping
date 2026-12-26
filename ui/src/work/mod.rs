@@ -41,7 +41,8 @@ mod titles;
 mod tls;
 mod webcam;
 
-pub use coder::{tall, upscaling};
+pub use coder::{nvenc as nvidia, tall, upscaling};
+pub use export::name_of;
 pub use look::budget;
 pub use session::{Gate, Target};
 
@@ -256,6 +257,21 @@ pub fn keep_inputs(target: &Path, clips: &[(PathBuf, [f64; 2])]) {
             let _ = crate::webcam::Track::joined(Path::new(&notes), kind, target, clips);
         }
     }
+}
+/// One picture of a video by FFmpeg, cut to this shape.
+pub fn still(path: &Path, (w, h): (u32, u32), seconds: f64) -> Option<ColorImage> {
+    let mut args = media::words(&format!(
+        "-v error -nostdin -ss {:.2}",
+        (seconds * 0.1).min(3.)
+    ));
+    args.extend(media::input(path));
+    args.extend(media::words(&format!(
+        "-map 0:v:0 -frames:v 1 -vf scale={w}:{h}:force_original_aspect_ratio=increase,\
+         crop={w}:{h},format=rgb24 -f rawvideo pipe:1"
+    )));
+    let data = run(&ffmpeg(), args, 15, media::QUIET).ok()?;
+    let size = [w as usize, h as usize];
+    (data.len() == size[0] * size[1] * 3).then(|| ColorImage::from_rgb(size, &data))
 }
 fn request<T: serde::de::DeserializeOwned>() -> Done<T> {
     let mut line = String::new();

@@ -2,13 +2,20 @@
 use super::*;
 
 /// Name, fullscreen, and pointer position in a 1600 x 900 window.
-const SHOTS: [(&str, bool, Option<Pos2>); 41] = [
+const SHOTS: [(&str, bool, Option<Pos2>); 48] = [
     ("Player", false, None),
     ("Player-full", true, None),
     ("Player-speed", true, Some(pos2(302., 829.))),
     ("Player-rate", true, Some(pos2(302., 829.))),
     ("Player-scrub", true, Some(pos2(700., 779.))),
     ("Player-clear", true, None),
+    ("Home", false, None),
+    ("Tour", false, None),
+    ("Tour-1", false, None),
+    ("Tour-3", false, None),
+    ("Tour-8", false, None),
+    ("Tour-11", false, None),
+    ("Tour-15", false, None),
     ("Customise", false, Some(pos2(708., 538.))),
     ("Capture-picker", false, Some(pos2(708., 538.))),
     ("Capture-desktop", false, None),
@@ -233,6 +240,34 @@ impl App {
                 let bare = self.shelf.as_ref().is_some_and(|l| l.images() < 12);
                 if s.0 == "Studio-choose" && bare && self.start.elapsed() < Duration::from_secs(120)
                 {
+                    self.reel.as_mut().unwrap().since = None;
+                }
+            }
+            self.draw(ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(s) = shot.filter(|s| s.0.starts_with("Tour")) {
+            let step = s.0.strip_prefix("Tour-").and_then(|n| n.parse().ok());
+            self.tour = Some(tour::Tour::posed(step));
+            tour::pose(self, step);
+            if let Some(lib) = &mut self.shelf {
+                lib.player = None;
+            }
+            self.draw(ctx);
+            self.tour = None;
+            ctx.request_repaint();
+            return;
+        }
+        if shot.is_some_and(|s| s.0 == "Home") {
+            self.settings = false;
+            if self.tab != 0 {
+                self.go(0);
+            }
+            if let Some(lib) = &mut self.shelf {
+                lib.player = None;
+                // Loading time is not part of the pause before a render.
+                if !lib.sharp() && self.start.elapsed() < Duration::from_secs(20) {
                     self.reel.as_mut().unwrap().since = None;
                 }
             }

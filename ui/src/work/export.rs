@@ -715,6 +715,32 @@ fn check_parts(order: &Order) -> Done<Vec<Part>> {
     Ok(order.parts.clone())
 }
 
+/// The same edit always gets the same name, so a repeat cannot duplicate it.
+fn named(order: &Order, key: &Stamp) -> String {
+    let choices = serde_json::json!([
+        order.source.file_name().map(|n| n.to_string_lossy()),
+        key.size,
+        key.written,
+        i64::from(order.fps),
+        order.spans,
+        order.copy,
+        order.sounds,
+        order.parts,
+        order.look
+    ]);
+    let kind = match &order.look {
+        None => "Edit",
+        Some(look) if look.shape == "tall" => "Vertical",
+        Some(_) => "Share",
+    };
+    format!("{kind}-{}", fingerprint(&choices.to_string()))
+}
+/// The file name that an export will get. None for a GIF, which is no clip.
+pub fn name_of(order: &Order) -> Option<String> {
+    let gif = order.look.as_ref().is_some_and(|l| l.gif);
+    let key = stamp(&order.source).ok().filter(|_| !gif)?;
+    Some(format!("{}.mp4", named(order, &key)))
+}
 pub fn main(order: &Order) -> Done {
     let (source, folder) = (&order.source, &order.folder);
     let (fps, frames, spans) = (i64::from(order.fps), order.frames, &order.spans);
@@ -745,24 +771,7 @@ pub fn main(order: &Order) -> Done {
         let able = !look.hdr || coder::tall();
         require(able, "This graphics card cannot make HDR videos")?;
     }
-    // The same edit always gets the same name, so a repeat cannot duplicate it.
-    let choices = serde_json::json!([
-        source.file_name().map(|n| n.to_string_lossy()),
-        key.size,
-        key.written,
-        fps,
-        spans,
-        order.copy,
-        order.sounds,
-        order.parts,
-        order.look
-    ]);
-    let kind = match &order.look {
-        None => "Edit",
-        Some(look) if look.shape == "tall" => "Vertical",
-        Some(_) => "Share",
-    };
-    let name = fingerprint(&choices.to_string());
+    let name = named(order, &key);
     // Larger files than this do not open well anywhere.
     let gif = look.as_ref().filter(|l| l.gif).map(|l| match l.megabytes {
         0 => 50,
@@ -799,9 +808,9 @@ pub fn main(order: &Order) -> Done {
     let target = match gif {
         Some(_) => {
             fs::create_dir_all(&shelf)?;
-            shelf.join(format!("{kind}-{name}.gif"))
+            shelf.join(format!("{name}.gif"))
         }
-        None => folder.join(format!("{kind}-{name}.mp4")),
+        None => folder.join(format!("{name}.mp4")),
     };
     let tell = || {
         if let Some(tell) = &order.tell {

@@ -24,6 +24,8 @@ const LANE: f32 = 44.;
 /// The timeline never zooms in further than this many frames.
 const CLOSEST: f64 = 60.;
 
+mod origin;
+
 /// What an edit needs to know about its recording.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Clip {
@@ -155,6 +157,9 @@ struct Project {
     /// Name, size and time of the recording, like Library favourites.
     id: String,
     bytes: u64,
+    /// Names the file with the edit. The same as `id`, except for a finished
+    /// video that was opened again, which keeps its changes apart.
+    key: String,
     clip: Clip,
     edit: Edit,
     /// Level of each track in the recorded Mix, and whether it was measured.
@@ -305,6 +310,10 @@ pub struct Studio {
     home: PathBuf,
     /// The clip on the page, or about to be.
     chosen: Option<(PathBuf, String)>,
+    /// The finished video that was opened, when its clip and edit are known.
+    origin: Option<Box<origin::Origin>>,
+    /// What to say if the chosen file cannot be edited.
+    unable: &'static str,
     project: Option<Project>,
     pub movie: Option<player::Player>,
     /// A second player of the clip, which waits where the next piece begins.
@@ -668,13 +677,46 @@ impl Studio {
     pub fn load(home: PathBuf) -> Self {
         let chosen = library::read::<(PathBuf, String)>(&home.join("last.json"))
             .filter(|(path, _)| path.is_file());
-        Self {
+        let mut own = Self {
             queue: export::Queue::load(home.join("exports.json")),
             adding: None,
-            chosen,
             home,
             ..Self::default()
+        };
+        if let Some((path, title)) = chosen {
+            own.choose_clip(path, title);
         }
+        own
+    }
+    /// Take this clip, or the one that a finished video was made from.
+    fn choose_clip(&mut self, path: PathBuf, title: String) {
+        self.origin = None;
+        self.unable = "Studio opens unchanged Vesper recordings for now.";
+        // An exported clip can have an edit of its own by now.
+        let own = identity(&path).is_some_and(|(id, _)| self.home.join(file_name(&id)).is_file());
+        let found = match own {
+            true => origin::Found::Unknown,
+            false => origin::find(&self.home, &path),
+        };
+        let source = match found {
+            origin::Found::Here(origin) => {
+                let source = origin.source.clone();
+                self.origin = Some(origin);
+                source
+            }
+            origin::Found::Gone => {
+                self.unable = "The clip behind this video is gone, and its edits with it.";
+                path
+            }
+            origin::Found::Unknown => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.starts_with("Share-") || name.starts_with("Vertical-") {
+                    self.unable = "The edits of this video were not kept. Open its clip instead.";
+                }
+                path
+            }
+        };
+        self.chosen = Some((source, title));
     }
     /// Keep edits somewhere else, for review runs.
     pub fn move_home(&mut self, home: PathBuf) {
@@ -690,11 +732,12 @@ impl Studio {
         self.deaf.clear();
         self.moments.clear();
         self.note.clear();
-        self.chosen = Some((path, title));
+        let last = (path, title);
         if !self.home.as_os_str().is_empty() {
             // Only a shortcut back to this clip, so a failure is harmless.
-            let _ = library::store(&self.home.join("last.json"), &self.chosen);
+            let _ = library::store(&self.home.join("last.json"), &last);
         }
+        self.choose_clip(last.0, last.1);
         self.parked = self
             .chosen
             .as_ref()
@@ -828,7 +871,7 @@ impl Studio {
                     }
                 }
                 Loaded::Clip(None) => {
-                    self.note = "Studio opens unchanged Vesper recordings for now.".into();
+                    self.note = self.unable.into();
                 }
                 Loaded::Clip(Some(clip)) => self.begin(clip),
             }
@@ -848,34 +891,48 @@ impl Studio {
             .is_some_and(|file| webcam::Track::open(&file).is_some());
         self.filmed = webcam::file(&details::notes_file(), webcam::Kind::Webcam, &path)
             .filter(|file| webcam::Track::open(file).is_some());
-        let mut edit = library::read::<Saved>(&self.home.join(file_name(&id)))
+        let origin = (self.origin.take()).filter(|o| o.edit.fits(clip.frames, &clip.names));
+        let key = (origin.as_ref()).map_or(id.clone(), |o| origin::key(&o.video));
+        let first = origin.map(|o| o.edit.upgraded());
+        let mut edit = library::read::<Saved>(&self.home.join(file_name(&key)))
             .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
-            .map_or_else(
-                || {
-                    // A new edit starts with the bookmarks made while playing.
-                    let mut edit = Edit::new(clip.frames, &clip.names);
-                    let frame = |at: &f64| (at * f64::from(clip.fps)).round() as i64;
-                    edit.markers = (self.bookmarks.iter().map(frame))
-                        .filter(|f| (0..clip.frames).contains(f))
-                        .collect();
-                    edit.markers.dedup();
-                    if self.pressed.is_some() {
-                        edit.share = true;
-                        edit.look.keys = Some(self.usual_place());
-                    }
-                    if self.filmed.is_some() {
-                        edit.share = true;
-                        edit.look.cam = Some(self.usual_camera());
-                    }
-                    edit
-                },
-                |s| s.edit.upgraded(),
-            );
+            .map(|s| s.edit.upgraded())
+            .or_else(|| first.clone())
+            .unwrap_or_else(|| {
+                // A new edit starts with the bookmarks made while playing.
+                let mut edit = Edit::new(clip.frames, &clip.names);
+                let frame = |at: &f64| (at * f64::from(clip.fps)).round() as i64;
+                edit.markers = (self.bookmarks.iter().map(frame))
+                    .filter(|f| (0..clip.frames).contains(f))
+                    .collect();
+                edit.markers.dedup();
+                if self.pressed.is_some() {
+                    edit.share = true;
+                    edit.look.keys = Some(self.usual_place());
+                }
+                if self.filmed.is_some() {
+                    edit.share = true;
+                    edit.look.cam = Some(self.usual_camera());
+                }
+                edit
+            });
         // The clip may have become a longer one with a file of its own.
-        edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
-            .map(|(place, file)| inputs::Place { file, ..place });
-        edit.look.cam = (edit.look.cam.take().zip(self.filmed.clone()))
-            .map(|(place, file)| webcam::Place { file, ..place });
+        let settle = |edit: &mut Edit| {
+            edit.look.keys = (edit.look.keys.take().zip(self.pressed.clone()))
+                .map(|(place, file)| inputs::Place { file, ..place });
+            edit.look.cam = (edit.look.cam.take().zip(self.filmed.clone()))
+                .map(|(place, file)| webcam::Place { file, ..place });
+        };
+        settle(&mut edit);
+        let mut undo = vec![];
+        if let Some(mut first) = first {
+            settle(&mut first);
+            self.note = "Opened with its edits. An export becomes a new video.".into();
+            if first != edit {
+                // Changed since. Undo goes back to what the video shows.
+                undo.push(first);
+            }
+        }
         if let Some(movie) = &mut self.movie {
             movie.show_frame(edit.spans[0][0]);
         }
@@ -883,11 +940,12 @@ impl Studio {
             path,
             title,
             id,
+            key,
             bytes,
             weights: (usual_weights(&clip.names), false),
             clip,
             edit,
-            undo: vec![],
+            undo,
             redo: vec![],
         });
     }
@@ -1020,7 +1078,7 @@ impl Studio {
             clip: p.id.clone(),
             edit: p.edit.clone(),
         };
-        if library::store(&self.home.join(file_name(&p.id)), &saved).is_err() {
+        if library::store(&self.home.join(file_name(&p.key)), &saved).is_err() {
             self.note = "Could not save this edit".into();
         }
         // The next clip starts with the overlay in the same place.
@@ -3454,7 +3512,6 @@ impl Studio {
         let Some(p) = &self.project else {
             return;
         };
-        let copy = p.edit.copy && !p.edit.share;
         self.note.clear();
         // A GIF goes to the clipboard too.
         let gif = p.edit.share && p.edit.look.gif;
@@ -3462,28 +3519,24 @@ impl Studio {
         if let Some(tell) = &tell {
             let _ = std::fs::remove_file(tell);
         }
-        self.queue.add(export::Order {
-            title: p.title.clone(),
-            source: p.path.clone(),
-            folder: folder.to_owned(),
-            bytes: p.bytes,
-            fps: p.clip.fps,
-            frames: p.clip.frames,
-            spans: if copy {
-                p.edit.copied(&p.clip.keys)
-            } else {
-                p.edit.cuts()
-            },
-            sounds: p.edit.sounds.clone(),
-            parts: p.edit.parts(copy.then_some(&p.clip.keys)),
-            copy,
-            look: p.edit.share.then(|| edit::Look {
-                songs: fitted(&p.edit, &self.tunes, p.clip.fps),
-                ..p.edit.look.clone()
-            }),
+        let songs = fitted(&p.edit, &self.tunes, p.clip.fps);
+        let clip = (&*p.path, &*p.title, p.bytes);
+        let order = export::Order {
             game: self.game.clone(),
             tell: tell.clone(),
-        });
+            ..origin::order(clip, &p.clip, &p.edit, songs, folder)
+        };
+        // So the finished video can be opened and changed again.
+        if let Some(video) = work::name_of(&order) {
+            let origin = origin::Origin {
+                video,
+                source: p.path.clone(),
+                clip: p.id.clone(),
+                edit: p.edit.clone(),
+            };
+            origin::remember(&self.home, &origin);
+        }
+        self.queue.add(order);
         if let Some(tell) = tell {
             self.sending = Sending::Making(tell);
         }
@@ -3969,6 +4022,7 @@ impl Studio {
         self.parked = None;
         self.project = None;
         self.chosen = None;
+        self.origin = None;
         self.note.clear();
         self.gather(ctx, files);
     }
@@ -3997,7 +4051,8 @@ impl Studio {
         let first = files.remove(0);
         let title = first.file_stem().unwrap_or_default().to_string_lossy();
         let title = title.into_owned();
-        if files.is_empty() && inspect(&first).is_some() {
+        let known = || matches!(origin::find(&self.home, &first), origin::Found::Here(_));
+        if files.is_empty() && (inspect(&first).is_some() || known()) {
             self.open(first, title);
         } else {
             self.append(ctx, first, title, files, false);
@@ -4805,9 +4860,11 @@ impl Studio {
                 Page::Share if share && self.tall() && self.lit => {
                     "Bright lights as the game had them. This preview stays SDR.".into()
                 }
-                Page::Share if share && self.tall() => {
-                    "Bright lights by RTX. This preview stays SDR.".into()
+                Page::Share if share && self.tall() => match work::nvidia() {
+                    true => "Bright lights by RTX. This preview stays SDR.",
+                    false => "Bright lights are lifted. This preview stays SDR.",
                 }
+                .into(),
                 Page::Share if share && self.modern() => {
                     "AV1 is sharper in small files. Old devices can't play it.".into()
                 }
@@ -5055,6 +5112,7 @@ mod tests {
                 path: PathBuf::new(),
                 title: "Clip".into(),
                 id: "clip:1:1".into(),
+                key: "clip:1:1".into(),
                 bytes: 1,
                 edit: Edit::new(1200, &names),
                 weights: (usual_weights(&names), false),
@@ -5119,6 +5177,73 @@ mod tests {
         s.zoom(0.5, 1200.);
         s.change(|e| e.end_at(299));
         assert_eq!(s.window(), (0., 300.));
+    }
+    #[test]
+    fn a_finished_video_opens_with_its_edit() {
+        let dir = std::env::temp_dir().join(format!("vesper-origin-{}", std::process::id()));
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let source = dir.join("Vesper-1-1.mp4");
+        std::fs::write(&source, b"recording").unwrap();
+        let mut s = studio();
+        s.home = dir.clone();
+        s.split(500);
+        let p = s.project.as_mut().unwrap();
+        (p.path, p.id) = (source.clone(), identity(&source).unwrap().0);
+        p.key.clone_from(&p.id);
+        p.edit.share = true;
+        let made = p.edit.clone();
+        s.export(&dir);
+        let order = origin::order(
+            (&source, "", 1),
+            &s.project.as_ref().unwrap().clip,
+            &made,
+            vec![],
+            &dir,
+        );
+        let video = dir.join(work::name_of(&order).unwrap());
+        std::fs::write(&video, b"video").unwrap();
+        let clip = s.project.as_ref().unwrap().clip.clone();
+        // The clip gets another edit later. The video still has its own.
+        s.split(800);
+        s.open(video.clone(), "Video".into());
+        assert_eq!(s.chosen.as_ref().unwrap().0, source);
+        s.begin(clip.clone());
+        let p = s.project.as_ref().unwrap();
+        assert_eq!((&p.edit, p.undo.len()), (&made, 0));
+        // Its changes stay apart from those of the clip.
+        s.split(200);
+        s.open(video.clone(), "Video".into());
+        s.begin(clip.clone());
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(
+            (p.edit.spans.len(), p.undo.as_slice()),
+            (3, &[made.clone()][..])
+        );
+        s.step_back(false);
+        assert_eq!(s.project.as_ref().unwrap().edit, made);
+        s.open(source.clone(), "Clip".into());
+        s.begin(clip);
+        assert_eq!(
+            s.project.as_ref().unwrap().edit.spans,
+            [[0, 500], [500, 800], [800, 1200]]
+        );
+        // Both files in another folder still belong together.
+        let (a, b) = (
+            moved.join("Vesper-1-1.mp4"),
+            moved.join(video.file_name().unwrap()),
+        );
+        std::fs::rename(&source, &a).unwrap();
+        std::fs::rename(&video, &b).unwrap();
+        let found = origin::find(&dir, &b);
+        assert!(matches!(found, origin::Found::Here(o) if o.source == a));
+        std::fs::remove_file(a).unwrap();
+        assert!(matches!(origin::find(&dir, &b), origin::Found::Gone));
+        assert!(matches!(
+            origin::find(&dir, &moved.join("Share-1.mp4")),
+            origin::Found::Unknown
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn edits_return_with_their_clip_only() {

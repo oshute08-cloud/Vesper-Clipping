@@ -78,6 +78,8 @@ mod studio;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
+mod tour;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod tune;
@@ -406,6 +408,10 @@ struct App {
     #[cfg(windows)]
     #[serde(skip)]
     updates: update::Updates,
+    /// Only while it runs.
+    #[cfg(windows)]
+    #[serde(skip)]
+    tour: Option<Box<tour::Tour>>,
     /// Whether Vesper starts with Windows, and when that was read.
     #[serde(skip)]
     starts: Option<(bool, f64)>,
@@ -552,6 +558,8 @@ impl App {
             webcams: None,
             #[cfg(windows)]
             updates: Default::default(),
+            #[cfg(windows)]
+            tour: None,
             section_since: 0.,
             starts: None,
             #[cfg(windows)]
@@ -2297,7 +2305,15 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.last = now;
-        if !self.binding() && !self.confirm_stop && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        #[cfg(windows)]
+        let touring = self.tour.is_some();
+        #[cfg(not(windows))]
+        let touring = false;
+        if !self.binding()
+            && !self.confirm_stop
+            && !touring
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             self.workspace.cancel();
             #[cfg(windows)]
             if self.tab == 4 {
@@ -2325,7 +2341,7 @@ impl App {
         {
             self.save()
         }
-        if !self.binding() && self.draft.is_none() && !self.confirm_stop {
+        if !self.binding() && self.draft.is_none() && !self.confirm_stop && !touring {
             for (j, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
                 .into_iter()
                 .enumerate()
@@ -2455,6 +2471,10 @@ impl App {
                     accessible_layer(ctx, layer, "footer", || self.footer(&mut shell));
                 }
                 chrome::show(ui, screen);
+                #[cfg(windows)]
+                if self.tour.is_some() {
+                    tour::draw(self, ctx, emath::TSTransform::new(offset, scale), size);
+                }
             });
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf
@@ -2599,6 +2619,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     library.latest = app.recorder.latest_path();
                     app.shelf = Some(library);
                     app.desk = studio::Studio::load(library::settings().join("studio"));
+                    if !safe {
+                        app.tour = tour::Tour::first();
+                    }
                     if session.data.is_empty() && !safe && app.recorder.advanced.begin {
                         app.recorder.begin(false);
                     }

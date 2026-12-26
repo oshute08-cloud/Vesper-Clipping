@@ -68,9 +68,12 @@ pub fn drag(owner: usize, files: &[PathBuf]) -> bool {
     unsafe { vesper_drag(owner, listed(files).as_ptr()) != 0 }
 }
 
-pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
-    let mut pixels = vec![0u8; 480 * 270 * 4];
-    let (mut w, mut h, mut duration) = (0, 0, 0.);
+/// Enough for a card in the Library.
+pub const SMALL: (u32, u32) = (480, 270);
+/// A picture of a video, no larger than this, and its length in seconds.
+pub fn thumbnail(path: &Path, (width, height): (u32, u32)) -> (Option<ColorImage>, f64) {
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let (mut w, mut h, mut duration) = (width, height, 0.);
     let ok = unsafe {
         vesper_thumbnail(
             wide(path).as_ptr(),
@@ -81,7 +84,8 @@ pub fn thumbnail(path: &Path) -> (Option<ColorImage>, f64) {
         )
     };
     if ok == 0 {
-        return (None, duration);
+        // Windows makes none of large vertical videos, for example.
+        return (work::still(path, (width, height), duration), duration);
     }
     pixels.truncate(w as usize * h as usize * 4);
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -1372,7 +1376,7 @@ mod tests {
     fn desktop_playback() {
         let path = PathBuf::from(std::env::var_os("VESPER_PLAYER_TEST").unwrap());
         assert!(folder(None).unwrap().unwrap().is_absolute());
-        let (image, duration) = thumbnail(&path);
+        let (image, duration) = thumbnail(&path, SMALL);
         println!("thumbnail {} duration {duration}", image.is_some());
         let mut movie = Player::open(path).expect("Media Foundation open");
         let pump = |movie: &mut Player| {

@@ -6,6 +6,10 @@ Off until you turn it on in Settings. While no capture runs, Vesper reads text o
 
 Rocket League and Rainbow Six Siege have their own rules. Other games get moments from sound only. The rules were written from a small number of clips, so expect misses. Accuracy on a large set has not been measured.
 
+## Pictures
+
+Home shows the latest clip with a picture of up to 1920 × 1080. It is made once the small one is there, and goes when another page opens. Windows makes no pictures of large vertical videos, so FFmpeg makes those.
+
 ## Playback volume
 
 The slider beside the mute button, or the up and down arrow keys, set how loud the Library plays. It stays for the next clip. Clips, Studio and exports keep their own levels.

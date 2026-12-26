@@ -107,10 +107,7 @@ fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<String
 fn convert(source: &Source, fps: i64, output: &Path, folder: &Path, told: &dyn Fn(i64)) -> Done {
     let frames = source.frames;
     let mut args = words("-v error -xerror -nostdin -n");
-    if coder::nvenc() {
-        // The card reads it too. What it cannot read goes the usual way.
-        args.extend(words("-hwaccel cuda"));
-    }
+    args.extend(words(coder::reader()));
     args.extend(input(&source.path));
     let graph = format!(
         "[0:v:0]fps={fps}:start_time=0,\

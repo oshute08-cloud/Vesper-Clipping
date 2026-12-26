@@ -134,6 +134,16 @@ fn surplus(clips: &[Clip], limit: u64, kept: impl Fn(&Clip) -> bool) -> Vec<usiz
         .collect()
 }
 
+/// The large picture on Home. A card's picture would look soft there.
+struct Poster {
+    id: String,
+    size: (u32, u32),
+    /// Until it is there.
+    coming: Option<Receiver<(Option<ColorImage>, Option<Small>)>>,
+    texture: Option<TextureHandle>,
+    /// Hundreds of kilobytes. It stays while another page is open.
+    small: Option<Small>,
+}
 #[derive(Clone)]
 struct Clip {
     path: PathBuf,
@@ -228,7 +238,11 @@ type Small = (Arc<[u8]>, f64);
 type Preview = (String, Option<ColorImage>, f64, Option<Small>);
 /// Windows starts a thread for each thumbnail it returns, which leaves memory
 /// behind in the graphics driver. Ask once, then reuse a compressed copy.
-fn thumbnail(path: &Path, small: Option<Small>) -> (Option<ColorImage>, f64, Option<Small>) {
+fn thumbnail(
+    path: &Path,
+    size: (u32, u32),
+    small: Option<Small>,
+) -> (Option<ColorImage>, f64, Option<Small>) {
     use image::{ImageFormat, codecs::jpeg::JpegEncoder};
     if let Some((bytes, seconds)) = &small
         && let Ok(picture) = image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)
@@ -241,7 +255,7 @@ fn thumbnail(path: &Path, small: Option<Small>) -> (Option<ColorImage>, f64, Opt
             None,
         );
     }
-    let (picture, seconds) = player::thumbnail(path);
+    let (picture, seconds) = player::thumbnail(path, size);
     let small = picture.as_ref().and_then(|p| {
         let rgb: Vec<u8> = p
             .pixels
@@ -274,6 +288,7 @@ pub struct Library {
     pub(super) error: String,
     previews: HashMap<String, (Option<TextureHandle>, f64)>,
     small: HashMap<String, Small>,
+    poster: Option<Poster>,
     pending: Option<Receiver<Preview>>,
     loading: Option<Receiver<io::Result<Vec<Clip>>>>,
     recovery: Option<Receiver<Option<(usize, usize)>>>,
@@ -418,6 +433,7 @@ impl Library {
             error: String::new(),
             previews: HashMap::new(),
             small: HashMap::new(),
+            poster: None,
             pending: None,
             loading: None,
             recovery: None,
@@ -652,10 +668,68 @@ impl Library {
         self.player = None;
         self.parked = None;
     }
+    /// Whether Home shows its large picture and the small ones, for renders.
+    pub fn sharp(&self) -> bool {
+        self.poster.as_ref().is_some_and(|p| p.texture.is_some()) && self.previews.len() >= 5
+    }
+    fn unload_poster(&mut self) {
+        if let Some(poster) = &mut self.poster {
+            (poster.coming, poster.texture) = (None, None);
+        }
+    }
+    /// The large picture of a clip, as soon as it is there.
+    fn poster(&mut self, ui: &Ui, index: usize, r: Rect) -> Option<TextureId> {
+        let clip = &self.clips[index];
+        let wide = r.width() * ui.ctx().pixels_per_point();
+        let size = if wide > 1300. {
+            (1920, 1080)
+        } else {
+            (1280, 720)
+        };
+        let fits = |p: &Poster| p.id == clip.id && p.size.0 >= size.0;
+        if !self.poster.as_ref().is_some_and(fits) {
+            self.poster = Some(Poster {
+                id: clip.id.clone(),
+                size,
+                coming: None,
+                texture: None,
+                small: None,
+            });
+        }
+        let poster = self.poster.as_mut()?;
+        if let Some(texture) = &poster.texture {
+            return Some(texture.id());
+        }
+        match &poster.coming {
+            None => {
+                let (tx, rx) = mpsc::channel();
+                let (path, size) = (clip.path.clone(), poster.size);
+                let (small, ctx) = (poster.small.clone(), ui.ctx().clone());
+                poster.coming = Some(rx);
+                self.pictures.run(move || {
+                    let (image, _, small) = thumbnail(&path, size, small);
+                    let _ = tx.send((image, small));
+                    ctx.request_repaint();
+                });
+            }
+            Some(rx) => {
+                // Without a picture this stays, so it is asked for only once.
+                let (image, small) = rx.try_recv().ok()?;
+                poster.small = small.or(poster.small.take());
+                poster.texture = image.map(|i| {
+                    ui.ctx()
+                        .load_texture("latest clip", i, TextureOptions::LINEAR)
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+        None
+    }
     /// Thumbnails belong to Home and Library. Small compressed copies stay, so
     /// they return quickly.
     pub fn unload_images(&mut self) {
         self.pending = None;
+        self.unload_poster();
         if !self.previews.is_empty() {
             self.previews.clear();
             player::compact();
@@ -1146,6 +1220,22 @@ impl Library {
             if *seconds > 0. {
                 length = clock(*seconds as f32);
             }
+            if r.width() * ui.ctx().pixels_per_point() > 640. {
+                let sharp = self.poster(ui, index, r);
+                let clear = tween(ui, key_id.with(("sharp", &id)), sharp.is_some());
+                let size =
+                    (self.poster.as_ref()).and_then(|p| Some(p.texture.as_ref()?.size_vec2()));
+                if let (Some(texture), Some(size)) = (sharp, size) {
+                    // The same picture, so it simply comes into focus.
+                    let shape = r.width() / r.height();
+                    let fraction = size.x / size.y / shape;
+                    let part = vec2((1. / fraction).min(1.), fraction.min(1.));
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), part * (1. - 0.044 * hover));
+                    let tint = Color32::from_white_alpha((clear * 255.) as u8);
+                    ui.painter()
+                        .add(epaint::RectShape::filled(r, 16, tint).with_texture(texture, uv));
+                }
+            }
         } else if self.pending.is_none() {
             let (tx, rx) = mpsc::channel();
             let path = clip.path.clone();
@@ -1154,7 +1244,7 @@ impl Library {
             self.pending = Some(rx);
             let small = self.small.get(&id).cloned();
             self.pictures.run(move || {
-                let (image, duration, small) = thumbnail(&path, small);
+                let (image, duration, small) = thumbnail(&path, player::SMALL, small);
                 let _ = tx.send((key, image, duration, small));
                 ctx.request_repaint();
             });
@@ -1533,6 +1623,7 @@ impl Library {
         }
         let width = (viewport.width() - 12.) / cols as f32;
         let height = ((width - 16.) * 9. / 16.).clamp(170., 345.) + 69.;
+        self.unload_poster();
         let mut body = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt("clip-scroll"));
         body.set_clip_rect(viewport.intersect(ui.clip_rect()));
         body.spacing_mut().item_spacing.y = 0.;

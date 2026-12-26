@@ -35,6 +35,15 @@ pub fn amd() -> bool {
             !nvenc() && std::env::var_os("VESPER_ENCODER").is_none() && driver("amfrt64.dll")
         })
 }
+/// How FFmpeg reads a video on the graphics card, before its input. What the
+/// card cannot read goes the usual way.
+pub fn reader() -> &'static str {
+    match () {
+        _ if nvenc() => "-hwaccel cuda",
+        _ if amd() => "-hwaccel d3d11va",
+        _ => "",
+    }
+}
 /// What the switch for better upscaling is called on this PC.
 pub fn upscaling() -> &'static str {
     if amd() {

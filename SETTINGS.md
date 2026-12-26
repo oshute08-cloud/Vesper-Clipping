@@ -4,7 +4,7 @@ Choose **Settings** in the header. The page grows out of the cog and folds back 
 
 | Section | What is there |
 | --- | --- |
-| General | Start with Windows, start replay by itself, Smart Titles, sounds, notes on screen, clips without overlap, keep what came before a recording, length of the short clip |
+| General | Start with Windows, start replay by itself, Smart Titles, sounds, notes on screen, clips without overlap, keep what came before a recording, length of the short clip, the tour |
 | Recording | Frame rate, bitrate, replay length, encoder effort, picture quality, adaptive quantisation, pointer, priority, game detection |
 | Sound | Four tracks, voice clean-up, bitrate, the mixer |
 | Shortcuts | Six keys, and those that work inside the window |
@@ -67,3 +67,7 @@ Each tab has its own widget layout, saved in `%LOCALAPPDATA%\Vesper\workspace.js
 For a Library clip or an enabled Capture preview, use **Fullscreen**, double-click the picture or press **F**. Esc restores the previous view. Motion follows the Windows animation preference at launch. Glass samples the app background, or the clip itself in fullscreen. It does not read the desktop or change the recording layout.
 
 `ui/src/glass.frag` bends the background with Snell refraction through a convex rim and leaves the centre flat for text. Body colour, widget tint and highlights are applied in the same pass. Tune each surface in `optical()` in `ui/src/glass.rs`. Review renders use Full glass because a hidden window never has focus. Set `VESPER_REVIEW_GLASS=Light` to check the simplified path, and `VESPER_REVIEW_PAPER` to the name of a background or a picture path. `VESPER_REVIEW_FINISHES=1` shows Clear on Capture, Smoked on Studio and Jade on Live.
+
+## The tour
+
+Vesper offers a tour the first time its window opens: **Full**, **Brief** or **Skip**. It goes through the pages, points at what it explains and shows Studio edits as small moving sketches. **Settings → General → Tour** starts it again. It exists only while it runs (`ui/src/tour.rs`). Afterwards the window keeps nothing of it, and `tour.txt` beside the settings says that it was seen.

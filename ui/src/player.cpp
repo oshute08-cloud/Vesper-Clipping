@@ -370,8 +370,10 @@ int vesper_carried(const wchar_t* files, wchar_t* out, size_t count) {
 }
 
 // A single background worker asks the Windows thumbnail cache for visible files.
+// `width` and `height` hold the most it may have, and get what it has.
 int vesper_thumbnail(const wchar_t* path, unsigned char* pixels, unsigned int* width,
                      unsigned int* height, double* duration) {
+    const LONG w=static_cast<LONG>(*width), tall=static_cast<LONG>(*height);
     Apartment apartment;
     ComPtr<IShellItem2> item;
     if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&item)))) return 0;
@@ -380,11 +382,11 @@ int vesper_thumbnail(const wchar_t* path, unsigned char* pixels, unsigned int* w
     ComPtr<IShellItemImageFactory> factory;
     HBITMAP image{};
     if (FAILED(item.As(&factory)) ||
-        FAILED(factory->GetImage({480,270},SIIGBF_THUMBNAILONLY,&image))) return 0;
+        FAILED(factory->GetImage({w,tall},SIIGBF_THUMBNAILONLY,&image))) return 0;
     BITMAP bm{};
     int ok = 0;
-    if (GetObjectW(image,sizeof(bm),&bm) && bm.bmWidth > 0 && bm.bmWidth <= 480 &&
-        bm.bmHeight > 0 && bm.bmHeight <= 270) {
+    if (GetObjectW(image,sizeof(bm),&bm) && bm.bmWidth > 0 && bm.bmWidth <= w &&
+        bm.bmHeight > 0 && bm.bmHeight <= tall) {
         BITMAPINFO info{};
         auto& h = info.bmiHeader;
         h.biSize = sizeof(h);
