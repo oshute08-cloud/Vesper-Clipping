@@ -750,7 +750,7 @@ impl Player {
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let area = ui.max_rect();
-                let scale = (area.width() / 1400.).min(area.height() / 860.);
+                let scale = density::cinema_scale(area.size());
                 let size = area.size() / scale;
                 let layer = LayerId::new(Order::Middle, Id::new("fullscreen-clip"));
                 ctx.set_transform_layer(layer, emath::TSTransform::new(area.min.to_vec2(), scale));

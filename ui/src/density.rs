@@ -5,6 +5,16 @@ pub fn fit_scale(size: Vec2) -> f32 {
     (size.x / 1400.).min(size.y / 860.)
 }
 
+/// The full-screen player only has its bar to fit, which needs less width than
+/// a page. On an upright screen that keeps the bar large.
+pub fn cinema_scale(size: Vec2) -> f32 {
+    (size.x / 1180.).min(size.y / 860.)
+}
+
+/// Points of text per physical pixel below which an upright screen, where the
+/// width sets the size of everything, no longer shrinks.
+const READABLE: f32 = 0.77;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Scale {
     #[default]
@@ -29,6 +39,21 @@ impl Scale {
     ];
 
     pub fn factor(self, ctx: &Context) -> f32 {
+        let chosen = self.chosen(ctx);
+        // 70% on a wide screen is comfortable. The same 70% of a page that
+        // already had to fit an upright screen could not be read.
+        ctx.input(|i| {
+            let size = super::chrome::content(i).size();
+            if size.y <= size.x {
+                return chosen;
+            }
+            let dpi = i.viewport().native_pixels_per_point.unwrap_or(1.);
+            let least = READABLE * dpi / fit_scale(size * i.pixels_per_point);
+            chosen.max(least.min(1.))
+        })
+    }
+
+    fn chosen(self, ctx: &Context) -> f32 {
         match self {
             Self::Percent50 => 0.5,
             Self::Percent60 => 0.6,
@@ -82,7 +107,8 @@ pub fn canvas(size: Vec2, factor: f32) -> (Vec2, f32) {
     } else {
         1400.
     };
-    (vec2(width, 860. / factor), scale)
+    // A tall window gives its height to the page.
+    (vec2(width, (860. / factor).max(size.y / scale)), scale)
 }
 
 #[derive(Default)]
@@ -101,11 +127,20 @@ impl Density {
     // resize, let the layers handle small changes until the drag settles so
     // that we don't rebuild the font atlas on every mouse movement.
     pub fn fit(&mut self, ctx: &Context, factor: f32) -> bool {
+        self.aim(ctx, |size| fit_scale(size) * factor)
+    }
+
+    /// The same for the full-screen player, which has a size of its own.
+    pub fn cinema(&mut self, ctx: &Context) -> bool {
+        self.aim(ctx, cinema_scale)
+    }
+
+    fn aim(&mut self, ctx: &Context, scale: impl Fn(Vec2) -> f32) -> bool {
         let (size, now) = ctx.input(|i| (super::chrome::content(i).size(), i.time));
         let actual = ctx.pixels_per_point();
         let changed_atlas = self.actual != actual;
         self.actual = actual;
-        let target = (fit_scale(size * actual) * factor).max(0.3);
+        let target = scale(size * actual).max(0.3);
         if (self.target - target).abs() >= 0.001 {
             self.target = target;
             self.changed = now;

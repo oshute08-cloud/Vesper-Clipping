@@ -2231,8 +2231,14 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
         }
-        if self.review.is_none() || std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_some() {
-            if self.review.is_some() && !full {
+        let filling = std::env::var_os("VESPER_REVIEW_FULLSCREEN").is_some();
+        // Renders for a pretended display density keep that density.
+        let pretended = matches!(
+            std::env::var("VESPER_REVIEW_SCALE").as_deref(),
+            Ok("125" | "150")
+        );
+        if self.review.is_none() || filling || !pretended {
+            if filling && self.review.is_some() && !full {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                 ctx.request_repaint();
                 if self.start.elapsed() > Duration::from_secs(5) {
@@ -2240,7 +2246,19 @@ impl eframe::App for App {
                 }
                 return;
             }
-            if self.density.fit(ctx, self.ui_scale.factor(ctx)) {
+            #[cfg(windows)]
+            let cinema = !self.recorder.preview_full
+                && (self.shelf.as_ref())
+                    .and_then(|s| s.player.as_ref())
+                    .is_some_and(|movie| movie.fullscreen);
+            #[cfg(not(windows))]
+            let cinema = false;
+            let changed = if cinema {
+                self.density.cinema(ctx)
+            } else {
+                self.density.fit(ctx, self.ui_scale.factor(ctx))
+            };
+            if changed {
                 // A different font atlas invalidates cached page glyph UVs.
                 self.motion = motion::Motion::default();
             }

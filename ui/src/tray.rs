@@ -269,6 +269,7 @@ impl Tray {
                     }
                     if msg.hwnd == hwnd && msg.message == SHOW_MENU {
                         state.recorder.poll();
+                        let warned = at_stake(state).is_some();
                         let choice = match Menu::new(state) {
                             Ok(menu) => menu.show(hwnd),
                             Err(_) => break, // Restore if Windows cannot create a menu.
@@ -276,25 +277,16 @@ impl Tray {
                         match act(state, choice) {
                             Outcome::Stay => continue,
                             Outcome::Open => break,
-                            Outcome::ConfirmQuit => {
-                                let warning = if state.recorder.active {
-                                    w!("Stop window capture and quit Vesper?")
-                                } else if state.recording {
-                                    w!("Stop the simulated recording and clear this demo session?")
-                                } else {
-                                    w!("Quit Vesper and clear this demo session?")
-                                };
-                                if MessageBoxW(
-                                    hwnd,
-                                    warning,
-                                    w!("Vesper"),
-                                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                                ) == IDYES
-                                {
-                                    restore = Ok(false);
-                                    break;
+                            Outcome::Quit => {
+                                // Capture may have started by itself while the
+                                // menu was open. Ask again, with the warning.
+                                state.recorder.poll();
+                                if !warned && at_stake(state).is_some() {
+                                    PostMessageW(hwnd, SHOW_MENU, 0, 0);
+                                    continue;
                                 }
-                                continue;
+                                restore = Ok(false);
+                                break;
                             }
                         }
                     }
@@ -362,18 +354,37 @@ const SPLIT_FILE: i32 = 11;
 const START_FILE: i32 = 12;
 const SWITCH_REPLAY: i32 = 13;
 const BEGIN: i32 = 14;
+const KEEP: i32 = 15;
+
+/// What quitting now would end or lose. None when it does no harm.
+fn at_stake(state: &App) -> Option<&'static str> {
+    let recorder = &state.recorder;
+    if recorder.active && recorder.recording {
+        Some("Still recording. Quitting stops it and saves the file.")
+    } else if recorder.active && recorder.buffering() {
+        Some("Replay is on. Quitting stops it and drops unsaved history.")
+    } else if recorder.active {
+        Some("Capture is on. Quitting stops it and any live stream.")
+    } else if state.recording {
+        Some("The demo is recording. Quitting stops it.")
+    } else if state.draft.is_some() {
+        Some("An overlay edit is open. Quitting discards it.")
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Stay,
     Open,
-    ConfirmQuit,
+    Quit,
 }
 
 fn act(state: &mut App, choice: i32) -> Outcome {
     match choice {
         OPEN => return Outcome::Open,
-        QUIT => return Outcome::ConfirmQuit,
+        QUIT => return Outcome::Quit,
         PAUSE_FILE => state.recorder.toggle_pause(),
         SPLIT_FILE => state.recorder.split_file(),
         START_FILE => state.recorder.set_recording(true),
@@ -475,7 +486,18 @@ impl Menu {
         menu.add(CAPTURE, "&Capture", nav)?;
         menu.add(SETTINGS, "S&ettings", nav)?;
         menu.separator()?;
-        menu.add(QUIT, "&Quit Vesper…", true)?;
+        if let Some(warning) = at_stake(state) {
+            // The question opens beside Quit. A message box could end up
+            // behind other windows.
+            let confirm = Self(unsafe { CreatePopupMenu() });
+            confirm.add(0, warning, false)?;
+            confirm.separator()?;
+            confirm.add(QUIT, "&Stop and quit", true)?;
+            confirm.add(KEEP, "&Keep Vesper running", true)?;
+            menu.nest("&Quit Vesper", confirm)?;
+        } else {
+            menu.add(QUIT, "&Quit Vesper", true)?;
+        }
         unsafe {
             SetMenuDefaultItem(handle, OPEN as u32, 0);
         }
@@ -491,6 +513,16 @@ impl Menu {
         if unsafe { AppendMenuW(self.0, flags, id as usize, text.as_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+    /// Open `inner` from an entry of this menu, which then owns it.
+    fn nest(&self, label: &str, inner: Self) -> io::Result<()> {
+        let text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        let flags = MF_STRING | MF_POPUP;
+        if unsafe { AppendMenuW(self.0, flags, inner.0 as usize, text.as_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(inner);
         Ok(())
     }
     fn separator(&self) -> io::Result<()> {
@@ -542,7 +574,8 @@ mod tests {
         app.start -= Duration::from_secs(5);
         app.recording = true;
         assert_eq!(act(&mut app, 0), Outcome::Stay);
-        assert_eq!(act(&mut app, QUIT), Outcome::ConfirmQuit);
+        assert_eq!(act(&mut app, QUIT), Outcome::Quit);
+        assert_eq!(act(&mut app, KEEP), Outcome::Stay);
         assert!(app.recording && app.demo.enabled);
         assert_eq!(act(&mut app, STOP), Outcome::Stay);
         assert!(!app.recording);
@@ -564,6 +597,42 @@ mod tests {
         assert_eq!(view.tab, 2);
         assert_eq!(act(&mut view, LIBRARY), Outcome::Open);
         assert_eq!(view.tab, 1);
+    }
+
+    #[test]
+    fn quitting_asks_inside_the_menu_only_when_something_would_stop() {
+        // The entries of the submenu behind Quit, if it has one.
+        let confirm = |app: &App| unsafe {
+            let menu = Menu::new(app).unwrap();
+            let inner = GetSubMenu(menu.0, GetMenuItemCount(menu.0) - 1);
+            (!inner.is_null()).then(|| {
+                let last = GetMenuItemCount(inner);
+                (0..last)
+                    .map(|i| {
+                        (
+                            GetMenuItemID(inner, i) as i32,
+                            GetMenuState(inner, i as u32, MF_BYPOSITION) & MF_GRAYED != 0,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut app = App::new(&Context::default());
+        app.recording = false;
+        assert_eq!(at_stake(&app), None);
+        assert_eq!(confirm(&app), None);
+        for (recording, armed) in [(true, true), (false, true), (false, false)] {
+            app.recorder.active = true;
+            app.recorder.recording = recording;
+            app.recorder.armed = armed;
+            let entries = confirm(&app).unwrap();
+            assert!(entries[0].1, "the warning can't be clicked");
+            assert_eq!(entries[2..], [(QUIT, false), (KEEP, false)]);
+        }
+        app.recorder.recording = true;
+        assert!(at_stake(&app).unwrap().contains("saves the file"));
+        assert_eq!(act(&mut app, KEEP), Outcome::Stay);
+        assert!(app.recorder.active);
     }
 
     #[test]
