@@ -17,15 +17,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod append;
+pub mod append;
 mod care;
 mod coder;
 mod cut;
 mod display;
 mod export;
 mod join;
+mod line;
 mod look;
-mod media;
+pub mod media;
 pub mod mp4;
 mod notice;
 mod pad;
@@ -252,10 +253,13 @@ pub fn credit(target: &Path) {
 /// The inputs and cameras of these clips now follow each other in this file.
 pub fn keep_inputs(target: &Path, clips: &[(PathBuf, [f64; 2])]) {
     if let Some(notes) = std::env::var_os("VESPER_NOTES") {
-        let _ = crate::inputs::Track::joined(Path::new(&notes), target, clips);
-        for kind in [crate::webcam::Kind::Webcam, crate::webcam::Kind::Light] {
-            let _ = crate::webcam::Track::joined(Path::new(&notes), kind, target, clips);
-        }
+        carry_inputs(Path::new(&notes), target, clips);
+    }
+}
+pub fn carry_inputs(notes: &Path, target: &Path, clips: &[(PathBuf, [f64; 2])]) {
+    let _ = crate::inputs::Track::joined(notes, target, clips);
+    for kind in [crate::webcam::Kind::Webcam, crate::webcam::Kind::Light] {
+        let _ = crate::webcam::Track::joined(notes, kind, target, clips);
     }
 }
 /// One picture of a video by FFmpeg, cut to this shape.

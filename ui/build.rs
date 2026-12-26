@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("CARGO_CFG_TARGET_OS")? == "windows" {
         println!("cargo:rerun-if-changed=src/player.cpp");
         println!("cargo:rerun-if-changed=src/decoder.h");
+        println!("cargo:rerun-if-changed=src/joined.h");
         println!("cargo:rerun-if-changed=../lab/framing.h");
         println!("cargo:rerun-if-changed=src/listen.cpp");
         println!("cargo:rerun-if-changed=src/preview.cpp");

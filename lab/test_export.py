@@ -168,7 +168,8 @@ class Export(unittest.TestCase):
         self.assertEqual(hashes(out), before[:77]+before[120:200]+before[360:])
 
     def test_pieces_in_another_order(self):
-        for spans, copy in ([(299, 480), (37, 151), (203, 204)], False), ([(360, 480), (0, 77), (120, 200)], True):
+        for spans, copy in (([(299, 480), (37, 151), (203, 204)], False), ([(360, 480), (0, 77), (120, 200)], True),
+                            ([(37, 151), (299, 480), (37, 151), (37, 90)], False)):
             self.check(spans, copy)
 
     def packets(self, path):

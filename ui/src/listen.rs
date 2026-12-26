@@ -5,7 +5,13 @@ use edit::Edit;
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr::NonNull, sync::Arc};
 
 unsafe extern "C" {
-    fn vesper_listen_new(path: *const u16, streams: *const Source, count: i32) -> *mut c_void;
+    fn vesper_listen_new(
+        paths: *const *const u16,
+        ends: *const i64,
+        streams: *const Source,
+        clips: i32,
+        count: i32,
+    ) -> *mut c_void;
     fn vesper_listen_free(p: *mut c_void);
     fn vesper_listen_run(p: *mut c_void);
     fn vesper_listen_stop(p: *mut c_void);
@@ -24,6 +30,21 @@ const MOST: usize = TRACKS.len();
 pub struct Source {
     pub stream: u32,
     pub padding: u32,
+}
+/// A clip on the timeline: its file, the picture after its last one, and its
+/// stream for every track of the timeline.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Reel {
+    pub path: std::path::PathBuf,
+    pub end: i64,
+    pub streams: Vec<Source>,
+}
+impl Source {
+    /// The clip does not have this track.
+    pub const NONE: Self = Self {
+        stream: u32::MAX,
+        padding: 0,
+    };
 }
 /// One kept range in source samples, laid out as in listen.cpp.
 #[repr(C)]
@@ -138,10 +159,25 @@ pub struct Listener {
     sung: Vec<(std::path::PathBuf, Song)>,
 }
 impl Listener {
-    fn new(path: &Path, streams: &[Source]) -> Option<Self> {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let handle =
-            unsafe { vesper_listen_new(path.as_ptr(), streams.as_ptr(), streams.len() as i32) };
+    fn new(reels: &[Reel], fps: u32) -> Option<Self> {
+        let count = reels.first()?.streams.len();
+        if reels.iter().any(|r| r.streams.len() != count) {
+            return None;
+        }
+        let wide = |r: &Reel| -> Vec<u16> { r.path.as_os_str().encode_wide().chain([0]).collect() };
+        let paths: Vec<_> = reels.iter().map(wide).collect();
+        let paths: Vec<_> = paths.iter().map(|p| p.as_ptr()).collect();
+        let ends: Vec<_> = reels.iter().map(|r| sample(r.end, fps)).collect();
+        let streams: Vec<_> = reels.iter().flat_map(|r| r.streams.clone()).collect();
+        let handle = unsafe {
+            vesper_listen_new(
+                paths.as_ptr(),
+                ends.as_ptr(),
+                streams.as_ptr(),
+                reels.len() as i32,
+                count as i32,
+            )
+        };
         Some(Self {
             handle: Arc::new(Handle(NonNull::new(handle)?)),
             sent: (vec![], vec![]),
@@ -149,8 +185,8 @@ impl Listener {
         })
     }
     /// Read the tracks on the kept thread until this is dropped.
-    pub fn start(path: &Path, streams: &[Source], thread: &mut worker::Worker) -> Option<Self> {
-        let listener = Self::new(path, streams)?;
+    pub fn start(reels: &[Reel], fps: u32, thread: &mut worker::Worker) -> Option<Self> {
+        let listener = Self::new(reels, fps)?;
         let handle = listener.handle.clone();
         thread.run(move || unsafe { vesper_listen_run(handle.0.as_ptr()) });
         Some(listener)
@@ -250,7 +286,12 @@ mod tests {
             stream,
             padding: 1024,
         });
-        let mut listener = Listener::new(&path, &sources).unwrap();
+        let reel = Reel {
+            path,
+            end: i64::MAX >> 20,
+            streams: sources.to_vec(),
+        };
+        let mut listener = Listener::new(&[reel], 120).unwrap();
         let tapes: Vec<std::path::PathBuf> =
             serde_json::from_value(order["tapes"].clone()).unwrap_or_default();
         let tapes: Vec<_> = (edit.look.songs.iter())

@@ -167,11 +167,23 @@ pub struct Cutter {
     fps: i64,
     sps: Vec<u8>,
     pps: Vec<u8>,
-    heads: HashMap<i64, Vec<u8>>,
+    /// The encoded beginnings. A piece can be there more than once.
+    heads: HashMap<[i64; 2], Vec<u8>>,
+    /// For a timeline of several clips. Their packets are in this row.
+    row: Option<strip::Row>,
 }
+trait Source: Read + Seek {}
+impl<T: Read + Seek> Source for T {}
 impl Cutter {
     pub fn new(path: &Path, fps: i64, spans: &[[i64; 2]]) -> Done<Self> {
-        let packets = mp4::read(path)?.swap_remove(0).packets;
+        let mut row = match strip::Strip::open(path) {
+            Some(strip) => Some(strip.row(strip::Reader::Windows)?),
+            None => None,
+        };
+        let packets = match &mut row {
+            Some(row) => std::mem::take(&mut row.stream.packets),
+            None => mp4::read(path)?.swap_remove(0).packets,
+        };
         let keys: Vec<_> = (0..packets.len() as i64)
             .filter(|i| packets[*i as usize].key)
             .collect();
@@ -192,6 +204,7 @@ impl Cutter {
             sps,
             pps,
             heads: HashMap::new(),
+            row,
         };
         cutter.prepare()?;
         Ok(cutter)
@@ -217,7 +230,7 @@ impl Cutter {
                     scope.spawn(|| -> Done {
                         while let Some(piece) = spans.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let head = self.head(piece.span, &rules)?;
-                            made.lock().unwrap().push((piece.span[0], head));
+                            made.lock().unwrap().push((piece.span, head));
                         }
                         Ok(())
                     })
@@ -269,14 +282,17 @@ impl Cutter {
     /// Write the whole video with start codes.
     pub fn feed(&mut self, pipe: &mut ChildStdin) -> Done {
         let head = [&DELIMITER[..], &START, &self.sps, &START, &self.pps].concat();
-        let mut source = fs::File::open(&self.path)?;
+        let mut source: Box<dyn Source> = match self.row.take() {
+            Some(row) => Box::new(strip::Joined::new(row)?),
+            None => Box::new(fs::File::open(&self.path)?),
+        };
         let mut data = vec![];
         for piece in &self.plan {
             pipe.write_all(&head)?;
             let [a, b] = piece.span;
             if !piece.copied {
-                let encoded = self.heads.remove(&a).ok_or(OTHER)?;
-                pipe.write_all(&encoded)?;
+                let encoded = self.heads.get(&piece.span).ok_or(OTHER)?;
+                pipe.write_all(encoded)?;
                 continue;
             }
             for (i, packet) in self.packets[a as usize..b as usize].iter().enumerate() {

@@ -1,0 +1,134 @@
+"""Export from a timeline of clips that stay in their own files.
+
+Frame numbers and clicks tell whether every picture and sound comes from the
+right place, also where two clips meet."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import unittest
+
+from test_export import FF, VESPER, export, numbers, picture, sound, streams, tone
+
+FPS, FRAMES = 120, 480
+CLICKS = [12000*k+3000 for k in range(16)]
+
+
+def clip(path, folder, base, tracks, video, rate=FPS, size='1920:1080', frames=FRAMES, audio=48000):
+    """Frames numbered from `base`, and clicks in the last track."""
+    (folder/'v').write_bytes(b''.join(picture(base+i) for i in range(frames)))
+    args = [FF, '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '16x1', '-r', str(rate), '-i', folder/'v']
+    maps = ['-map', '0:v']
+    for i, name in enumerate(tracks):
+        raw = tone(440, .2) if name == 'Game' and len(tracks) > 1 else tone(0, 0, True)
+        (folder/f'a{i}').write_bytes(raw.tobytes())
+        args += ['-f', 'f32le', '-ar', '48000', '-ac', '1', '-i', folder/f'a{i}']
+        maps += ['-map', f'{i+1}:a', f'-metadata:s:a:{i}', f'handler_name={name}',
+                 f'-filter:a:{i}', 'anull' if name == 'Mic' else 'pan=stereo|c0=c0|c1=c0']
+    sp.run([*args, *maps, '-vf', f'scale={size}:flags=neighbor,format=yuv420p', *video.split(), '-bf', '0', '-g', str(rate),
+            '-video_track_timescale', str(rate*1000), '-c:a', 'aac', '-b:a', '192k', '-ar', str(audio), '-f', 'mp4', path],
+           check=True)
+
+
+def convert(path, target, rate):
+    # A worker stops when its input closes, so keep that open.
+    with sp.Popen([VESPER, '--work', 'append'], stdin=sp.PIPE, stdout=sp.PIPE, text=True) as job:
+        job.stdin.write(json.dumps(dict(first=str(path), next=[], target=str(target), rate=rate))+'\n')
+        job.stdin.flush()
+        job.stdout.read()
+        return job.wait()
+
+
+class Timeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.folder = f = Path(cls.temp.name)
+        one, two, three = f/"it's one.mp4", f/'two.mp4', f/'three.mov'
+        clip(one, f, 0, ['Mix', 'Game', 'Mic'], '-c:v h264_nvenc -profile:v high')
+        # Other headers, and only one track.
+        clip(two, f, 1000, ['Game'], '-c:v libx264 -preset ultrafast -profile:v main -refs 3')
+        # From elsewhere: another size, rate, codec and sample rate.
+        clip(three, f, 2000, ['Game'], '-c:v libx265 -preset ultrafast -x265-params log-level=none', 60, '1280:720', 240, 44100)
+        ready = f/'ready.mp4'
+        assert convert(three, ready, FPS) == 0
+        cls.files = [one, two, three]
+        cls.digests = [hashlib.sha256(p.read_bytes()).digest() for p in cls.files]
+        part = lambda p, names, ready=None: dict(path=str(p), clip=p.name, frames=FRAMES, names=names) | (
+            dict(ready=str(ready)) if ready else {})
+        cls.line = f/'a line.strip'
+        cls.line.write_text(json.dumps(dict(title='', fps=FPS, parts=[
+            part(one, ['Game', 'Mic']), part(two, ['Game']), part(three, ['Game'], ready), part(one, ['Game', 'Mic'])])))
+        # What every frame shows, and where the clicks are.
+        cls.shown = [*range(480), *range(1000, 1480), *(2000+i//2 for i in range(480)), *range(480)]
+        cls.clicks = [[c for c in CLICKS] + [c+3*192000 for c in CLICKS],  # Mic
+                      [c+192000 for c in CLICKS] + [c+2*192000 for c in CLICKS]]  # Game
+
+    @classmethod
+    def tearDownClass(cls):
+        assert [hashlib.sha256(p.read_bytes()).digest() for p in cls.files] == cls.digests, 'an original changed'
+        assert not [p for p in cls.folder.iterdir() if p.name.startswith('.')]
+        cls.temp.cleanup()
+
+    def order(self, spans, copy=False, look=None):
+        full = [dict(name=n, muted=False, level=100) for n in ('Game', 'Mic')]
+        return dict(source=str(self.line), folder=str(self.folder), bytes=0, title='', fps=FPS, frames=4*FRAMES,
+                    spans=spans, copy=copy, sounds=full, parts=[]) | (dict(look=look) if look else {})
+
+    def heard(self, path, track, wanted, spans):
+        """Every click is where the picture of its moment went."""
+        pcm = sound(path, track)
+        at = 0
+        for a, b in spans:
+            for c in wanted:
+                if a*400+100 <= c < b*400-300:
+                    place = at+c-a*400
+                    window = pcm[place-100:place+100]
+                    first = next((i for i, v in enumerate(window) if abs(v) > .3), None)
+                    self.assertIsNotNone(first, (track, place))
+                    self.assertLess(abs(first-100), 4, (track, place, first))
+            at += (b-a)*400
+
+    def check(self, spans, copy=False):
+        out = export(self.order(spans, copy))
+        self.assertEqual(numbers(out), [self.shown[i] for a, b in spans for i in range(a, b)])
+        names = streams(out, 0)[1]
+        self.assertEqual(names, ['Mix', 'Game', 'Mic'])
+        self.heard(out, 2, self.clicks[0], spans)
+        self.heard(out, 1, self.clicks[1], spans)
+        self.heard(out, 0, self.clicks[0]+self.clicks[1], spans)
+        out.unlink()
+
+    def test_everything_in_order(self):
+        self.check([[0, 1920]])
+
+    def test_cuts_on_any_frame_and_over_the_joins(self):
+        self.check([[37, 700], [905, 1003], [1500, 1777]])
+
+    def test_pieces_in_another_order_and_twice(self):
+        self.check([[1445, 1600], [470, 490], [950, 1200], [470, 490]])
+
+    def test_keyframe_cuts_copy_the_pictures(self):
+        self.check([[120, 600], [960, 1080], [1440, 1800]], True)
+
+    def test_shared_video(self):
+        look = dict(shape='wide', height=1080, rate=60, speed=100)
+        spans = [[300, 600], [900, 1100]]
+        out = export(self.order(spans, look=look))
+        wanted = [self.shown[i] for a, b in spans for i in range(a, b)][::2]
+        found = numbers(out)
+        self.assertEqual(len(found), len(wanted))
+        self.assertLessEqual(max(abs(a-b) for a, b in zip(found, wanted)), 1)
+        self.heard(out, 0, self.clicks[0]+self.clicks[1], spans)
+
+    def test_a_missing_clip_is_not_left_out(self):
+        text = self.line.read_text()
+        gone = self.folder/'gone.strip'
+        gone.write_text(text.replace('two.mp4', 'nowhere.mp4'))
+        with self.assertRaises(ValueError):
+            export(self.order([[0, 100]]) | dict(source=str(gone)))
+
+
+if __name__ == '__main__':
+    unittest.main()

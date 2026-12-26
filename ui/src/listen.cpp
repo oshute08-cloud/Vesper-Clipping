@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -62,6 +63,10 @@ struct Media {
 // `padding` is the encoder's lead-in. The file says to skip it, but the Windows
 // source plays it, which would put the sound 21 ms behind the picture.
 struct Source { unsigned stream, padding; };
+constexpr unsigned NONE=~0u;
+// One clip of a timeline: the samples it covers, and its stream for each track.
+// Its own sound starts with its first picture, so no error adds up along them.
+struct Reel { std::wstring path; int64_t from, to; std::vector<Source> streams; };
 
 constexpr int64_t UNSET=INT64_MIN;
 struct Track {
@@ -73,15 +78,10 @@ struct Track {
     int64_t end() const { return at+int64_t(held.size()/2); }
 };
 
-class Blend {
+// The tracks of one file.
+class Tracks {
     ComPtr<IMFSourceReader> reader;
-    std::vector<Track> tracks;
     int64_t next=-1;
-    // Where the piece being heard ends, and the finished sample after it.
-    int64_t stop=UNSET;
-    double due=0;
-    bool astray=false;
-    float level[MOST]{}, limit=1;
 
     bool describe(Track& t) {
         ComPtr<IMFMediaType> type;
@@ -138,6 +138,7 @@ class Blend {
         next=to;
     }
 public:
+    std::vector<Track> tracks;
     // `wanted` counts audio streams in file order.
     bool open(const wchar_t* path, const std::vector<Source>& wanted) {
         if (FAILED(MFCreateSourceReaderFromURL(path,nullptr,&reader)) ||
@@ -157,8 +158,14 @@ public:
         if (!audio.empty() && video>audio.back()) std::reverse(audio.begin(),audio.end());
         for (const auto [index,padding]:wanted) {
             ComPtr<IMFMediaType> type;
-            if (index>=audio.size()) return false;
             Track t;
+            if (index==NONE) {
+                // This clip does not have it. It stays silent.
+                t.ended=true;
+                tracks.push_back(std::move(t));
+                continue;
+            }
+            if (index>=audio.size()) return false;
             t.stream=audio[index];
             t.padding=padding;
             if (FAILED(reader->SetStreamSelection(t.stream,TRUE)) || FAILED(MFCreateMediaType(&type)) ||
@@ -175,10 +182,100 @@ public:
         if (from<next || from>next+RATE/2) seek(from);
         for (auto& t:tracks) fill(t,from+count);
     }
+    void drop(int64_t until) {
+        next=std::max<int64_t>(0,until);
+        for (auto& t:tracks) {
+            const auto used=std::clamp<int64_t>(t.at==UNSET ? 0 : next-t.at,0,int64_t(t.held.size()/2));
+            t.held.erase(t.held.begin(),t.held.begin()+ptrdiff_t(used*2));
+            if (t.at!=UNSET) t.at+=used;
+        }
+    }
+};
+
+// Reads the tracks of every clip and mixes them at the edit's levels.
+class Blend {
+    // A clip is opened shortly before it is needed, on another thread, and
+    // only the last few stay open.
+    using Opened=std::shared_ptr<Tracks>;
+    struct Open { size_t reel; std::shared_future<Opened> tracks; unsigned used; };
+    static constexpr size_t MOST_OPEN=4;
+    std::vector<Reel> reels;
+    std::vector<Open> open_ones;
+    unsigned turn{};
+    int64_t next=-1;
+    // Where the piece being heard ends, and the finished sample after it.
+    int64_t stop=UNSET;
+    double due=0;
+    bool astray=false;
+    float level[MOST]{}, limit=1;
+
+    size_t reel(int64_t sample) const {
+        size_t i=0;
+        while (i+1<reels.size() && sample>=reels[i].to) ++i;
+        return i;
+    }
+    Open& wanted(size_t i) {
+        for (auto& o:open_ones) if (o.reel==i) { o.used=++turn; return o; }
+        if (open_ones.size()>=MOST_OPEN)
+            open_ones.erase(std::min_element(open_ones.begin(),open_ones.end(),
+                [](const Open& a, const Open& b) { return a.used<b.used; }));
+        // The first one is needed right now.
+        const auto how=open_ones.empty() ? std::launch::deferred : std::launch::async;
+        auto job=std::async(how,[r=reels[i]]() -> Opened {
+            const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            auto t=std::make_shared<Tracks>();
+            if (!t->open(r.path.c_str(),r.streams)) t=nullptr;
+            if (SUCCEEDED(com)) CoUninitialize();
+            return t;
+        });
+        open_ones.push_back({i,job.share(),++turn});
+        return open_ones.back();
+    }
+    // Null for a clip that cannot be read. It stays silent.
+    Tracks* at(size_t i) { return wanted(i).tracks.get().get(); }
+    // Open what is heard next: the clip that follows, or where the edit goes on.
+    void look_ahead(const Plan& plan, int64_t from) {
+        if (reels.size()<2) return;
+        const size_t here=reel(from);
+        if (here+1<reels.size() && reels[here].to-from<2*RATE) wanted(here+1);
+        const auto* now=plan.piece(double(from));
+        if (!now || now->to-from>2*RATE*now->rate) return;
+        const double after=now->out+double(now->to-now->from)/now->rate;
+        const Piece* follows=nullptr;
+        for (const auto& p:plan.pieces)
+            if (p.out>after-RATE*.01 && (!follows || p.out<follows->out)) follows=&p;
+        if (follows) wanted(reel(follows->from));
+    }
+public:
+    bool open(const std::vector<Reel>& all) {
+        reels=all;
+        return !reels.empty() && (reels.size()>1 || at(0));
+    }
+    void prepare(int64_t from, int count) {
+        from=std::max<int64_t>(0,from);
+        const size_t i=reel(from);
+        if (auto* t=at(i)) t->prepare(from-reels[i].from,count);
+    }
     void mix(const Plan& plan, int64_t from, int count, float* out) {
         std::fill(out,out+size_t(count)*2,0.f);
         if (from!=next) { stop=UNSET; astray=false; }
-        prepare(from,count);
+        look_ahead(plan,from);
+        next=std::max<int64_t>(0,from+count);
+        // One clip after the other.
+        while (count>0) {
+            const size_t i=reel(from);
+            const int part=i+1<reels.size() ? int(std::min<int64_t>(count,reels[i].to-from)) : count;
+            mix_one(plan,at(i),reels[i].from,from,part,out);
+            from+=part;
+            count-=part;
+            out+=size_t(part)*2;
+        }
+    }
+private:
+    void mix_one(const Plan& plan, Tracks* clip, int64_t first, int64_t from, int count, float* out) {
+        if (clip) clip->prepare(from-first,count);
+        static const std::vector<Track> silent;
+        const auto& tracks=clip ? clip->tracks : silent;
         // Level changes take a few milliseconds, which avoids clicks.
         const float glide=1-std::exp(-1.f/(RATE*.006f)), recover=1-std::exp(-1.f/(RATE*.05f));
         auto piece=std::upper_bound(plan.pieces.begin(),plan.pieces.end(),from,
@@ -198,14 +295,15 @@ public:
             for (size_t k=0;k<tracks.size();++k) {
                 level[k]+=(plan.gain[k]-level[k])*glide;
                 const auto& t=tracks[k];
-                if (!kept || astray || t.at==UNSET || at<t.at || at>=t.end()) continue;
+                const int64_t own=at-first;
+                if (!kept || astray || t.at==UNSET || own<t.at || own>=t.end()) continue;
                 float gain=level[k];
                 const int64_t in=at-piece->from, left_over=piece->to-at;
                 if (in<piece->rise[k]) gain*=float(in)/piece->rise[k];
                 if (left_over<piece->fall[k]) gain*=float(left_over)/piece->fall[k];
                 const float loud=piece->loud[k], was=piece->from_loud[k];
                 gain*=in<piece->swell ? was+(loud-was)*float(in)/piece->swell : loud;
-                const float* s=&t.held[size_t(at-t.at)*2];
+                const float* s=&t.held[size_t(own-t.at)*2];
                 left+=s[0]*gain;
                 right+=s[1]*gain;
             }
@@ -214,13 +312,9 @@ public:
             out[2*i]=left*limit;
             out[2*i+1]=right*limit;
         }
-        next=std::max<int64_t>(0,from+count);
-        for (auto& t:tracks) {
-            const auto used=std::clamp<int64_t>(t.at==UNSET ? 0 : next-t.at,0,int64_t(t.held.size()/2));
-            t.held.erase(t.held.begin(),t.held.begin()+ptrdiff_t(used*2));
-            if (t.at!=UNSET) t.at+=used;
-        }
+        if (clip) clip->drop(from-first+count);
     }
+public:
     // Playback starts here. Nothing before it matters.
     void settle(const Plan& plan) {
         std::copy(plan.gain,plan.gain+MOST,level);
@@ -429,8 +523,8 @@ struct Device {
 };
 
 class Listener {
-    std::wstring path;
-    std::vector<Source> streams;
+    std::vector<Reel> reels;
+    size_t tracks{};
     std::mutex guard;
     std::condition_variable wake;
     Plan plan;
@@ -447,10 +541,10 @@ class Listener {
 public:
     std::atomic<int> state{};
     std::atomic<double> error{};  // Seconds behind the picture, smoothed.
-    Listener(const wchar_t* p, const Source* s, int n) : path(p), streams(s,s+n) {}
+    Listener(std::vector<Reel> all, int n) : reels(std::move(all)), tracks(size_t(n)) {}
     void set(const float* gain, const Piece* pieces, int count) {
         const std::lock_guard lock(guard);
-        std::copy(gain,gain+streams.size(),plan.gain);
+        std::copy(gain,gain+tracks,plan.gain);
         plan.pieces.assign(pieces,pieces+count);
     }
     void sing(const wchar_t* const* tapes, const Song* songs, int count) {
@@ -477,7 +571,7 @@ public:
     bool render(int64_t from, float* out, int count) {
         Media media;
         Blend blend;
-        if (!blend.open(path.c_str(),streams)) return false;
+        if (!blend.open(reels)) return false;
         blend.settle(plan);
         // The same block size as playback, so jumps and joins are covered.
         Stretch sound(blend);
@@ -494,7 +588,7 @@ public:
     void run() {
         Media media;
         Blend blend;
-        if (!blend.open(path.c_str(),streams)) { state=-1; return; }
+        if (!blend.open(reels)) { state=-1; return; }
         state=1;
         const int priority=GetThreadPriority(GetCurrentThread());
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
@@ -616,9 +710,16 @@ public:
 }
 
 extern "C" {
-void* vesper_listen_new(const wchar_t* path, const Source* streams, int count) {
-    if (count<0 || count>MOST) return nullptr;
-    return new(std::nothrow) Listener(path,streams,count);
+// `clips` files after each other. Each has the sample after its last one in
+// `ends`, and `count` entries in `streams`.
+void* vesper_listen_new(const wchar_t* const* paths, const long long* ends, const Source* streams, int clips, int count) {
+    if (count<0 || count>MOST || clips<1) return nullptr;
+    std::vector<Reel> all;
+    for (int i=0;i<clips;++i) {
+        const auto* own=streams+size_t(i)*size_t(count);
+        all.push_back({paths[i],i ? ends[i-1] : 0,ends[i],{own,own+count}});
+    }
+    return new(std::nothrow) Listener(std::move(all),count);
 }
 void vesper_listen_free(void* p) { delete static_cast<Listener*>(p); }
 void vesper_listen_run(void* p) { static_cast<Listener*>(p)->run(); }

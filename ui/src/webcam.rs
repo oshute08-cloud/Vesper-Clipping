@@ -104,6 +104,9 @@ impl Track {
             return Ok(());
         }
         let about = file(notes, kind, target).ok_or(io::ErrorKind::InvalidInput)?;
+        if super::strip::is(target) {
+            return super::library::store(&about, &all);
+        }
         let mut known: Vec<(PathBuf, PathBuf)> = vec![];
         for part in &mut all.parts {
             let same = known.iter().find(|(old, _)| *old == part.file);

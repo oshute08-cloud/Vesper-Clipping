@@ -24,6 +24,7 @@ const LANE: f32 = 44.;
 /// The timeline never zooms in further than this many frames.
 const CLOSEST: f64 = 60.;
 
+mod line;
 mod origin;
 
 /// What an edit needs to know about its recording.
@@ -35,6 +36,9 @@ struct Clip {
     names: Vec<String>,
     /// The audio streams of the separate tracks.
     streams: Vec<listen::Source>,
+    /// For a timeline of several clips: where each one's sound is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reels: Vec<listen::Reel>,
 }
 /// Everything read from a recording, kept so it opens at once next time.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -168,15 +172,6 @@ struct Project {
     redo: Vec<Edit>,
 }
 /// Another clip on its way to the end of the timeline.
-struct Adding {
-    job: join::Job,
-    /// The recording that is being edited, if any, and the longer one.
-    source: Option<PathBuf>,
-    target: PathBuf,
-    title: String,
-    /// Holds the first frame of each clip once the job is done.
-    marks: PathBuf,
-}
 /// What a dropped file is good for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -393,7 +388,14 @@ pub struct Studio {
     sending: Sending,
     /// Speed, zoom, start and volumes that were copied from a piece.
     style: Option<edit::Shot>,
-    adding: Option<Adding>,
+    adding: Option<line::Adding>,
+    adder: worker::Worker,
+    /// A player of the changed timeline, until it shows the same picture.
+    coming: Option<player::Player>,
+    converting: Option<line::Converting>,
+    /// What converting says, and what cannot be converted.
+    progress: String,
+    unfit: Vec<PathBuf>,
     /// Clips being picked to add, in order.
     pub choosing: Option<library::Chooser>,
     /// The Library's folder, for videos that start here.
@@ -524,6 +526,9 @@ fn tool(name: &str) -> Command {
 }
 /// Read the layout of a Vesper recording. Other files return None.
 fn inspect(path: &Path) -> Option<Clip> {
+    if strip::is(path) {
+        return line::read(path);
+    }
     let streams = work::mp4::read(path).ok()?;
     let (video, sounds) = streams.split_first()?;
     let fps = video.fps()?;
@@ -559,6 +564,7 @@ fn inspect(path: &Path) -> Option<Clip> {
         keys,
         names,
         streams: tracks,
+        reels: vec![],
     })
 }
 /// The loudest sample in each short window, from 0 to 255.
@@ -649,7 +655,38 @@ fn weights(path: &Path, names: &[String], stop: &AtomicBool) -> Option<Vec<f32>>
     let found: Vec<f32> = serde_json::from_slice(&out).ok()?;
     (status.success() && found.len() == names.len()).then_some(found)
 }
+/// The waveforms and levels of a recording, kept or read now.
+fn listened(home: &Path, path: &Path, stop: &AtomicBool) -> Option<(Kept, Vec<Vec<u8>>)> {
+    let (id, _) = identity(path)?;
+    if let Some(found) = kept(home, &id) {
+        return Some(found);
+    }
+    let clip = inspect(path)?;
+    let waves = (clip.streams.iter())
+        .map(|s| waveform(path, s.stream, stop))
+        .collect::<Option<Vec<_>>>()?;
+    let weights = match clip.names.len() {
+        0 | 1 => usual_weights(&clip.names),
+        _ => weights(path, &clip.names, stop)?,
+    };
+    let found = Kept {
+        id,
+        clip,
+        weights,
+        waves: waves.iter().map(Vec::len).collect(),
+    };
+    // Only saves time later.
+    let _ = keep(home, &found, &waves);
+    Some((found, waves))
+}
 pub(super) fn identity(path: &Path) -> Option<(String, u64)> {
+    if strip::is(path) {
+        // Clips can be added to it, but it stays the same timeline.
+        let size = |p: &strip::Part| p.path.metadata().map_or(0, |m| m.len());
+        let bytes = strip::Strip::open(path)?.parts.iter().map(size).sum();
+        let name = path.file_name()?.to_string_lossy();
+        return Some((format!("{name}:timeline:0"), bytes));
+    }
     let data = path.metadata().ok()?;
     let time = data.modified().ok()?;
     let time = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
@@ -756,8 +793,12 @@ impl Studio {
             movie.silence();
         }
         self.spare = None;
+        self.coming = None;
         if let Some(movie) = self.movie.take() {
             self.parked = Some(movie.park());
+        }
+        if let (Some(parked), Some((path, _))) = (self.parked.take(), &self.chosen) {
+            self.parked = Some(parked.of(path.clone()));
         }
         self.stop.store(true, Ordering::Relaxed);
         self.loading = None;
@@ -799,6 +840,12 @@ impl Studio {
                 let _ = tx.send(message);
                 ctx.request_repaint();
             };
+            if strip::is(&path) {
+                if known.is_none() {
+                    send(Loaded::Clip(inspect(&path)));
+                }
+                return line::sounds(&home, &path, &stop, &send);
+            }
             let id = identity(&path).map(|(id, _)| id);
             let fresh = known.is_none();
             if let Some((found, waves)) = id.as_ref().and_then(|id| kept(&home, id)) {
@@ -885,18 +932,23 @@ impl Studio {
             self.note = library::UNPLAYABLE.into();
             return;
         };
-        self.pressed = inputs::file(&details::notes_file(), &path)
-            .filter(|file| inputs::Track::open(file).is_some());
-        self.lit = webcam::file(&details::notes_file(), webcam::Kind::Light, &path)
-            .is_some_and(|file| webcam::Track::open(&file).is_some());
-        self.filmed = webcam::file(&details::notes_file(), webcam::Kind::Webcam, &path)
-            .filter(|file| webcam::Track::open(file).is_some());
-        let origin = (self.origin.take()).filter(|o| o.edit.fits(clip.frames, &clip.names));
+        self.know(&path);
+        // A timeline can have got clips with other tracks since.
+        let suited = |edit: Edit| match clip.reels.is_empty() {
+            true => edit.upgraded(),
+            false => edit.renamed(&clip.names),
+        };
+        let mut origin = self.origin.take();
+        if let Some(o) = &mut origin {
+            o.edit = suited(o.edit.clone());
+        }
+        let origin = origin.filter(|o| o.edit.fits(clip.frames, &clip.names));
         let key = (origin.as_ref()).map_or(id.clone(), |o| origin::key(&o.video));
         let first = origin.map(|o| o.edit.upgraded());
         let mut edit = library::read::<Saved>(&self.home.join(file_name(&key)))
-            .filter(|s| s.clip == id && s.edit.fits(clip.frames, &clip.names))
-            .map(|s| s.edit.upgraded())
+            .filter(|s| s.clip == id)
+            .map(|s| suited(s.edit))
+            .filter(|e| e.fits(clip.frames, &clip.names))
             .or_else(|| first.clone())
             .unwrap_or_else(|| {
                 // A new edit starts with the bookmarks made while playing.
@@ -949,6 +1001,28 @@ impl Studio {
             redo: vec![],
         });
     }
+    /// What lies beside a clip.
+    fn know(&mut self, path: &Path) {
+        self.pressed = inputs::file(&details::notes_file(), path)
+            .filter(|file| inputs::Track::open(file).is_some());
+        self.lit = webcam::file(&details::notes_file(), webcam::Kind::Light, path)
+            .is_some_and(|file| webcam::Track::open(&file).is_some());
+        self.filmed = webcam::file(&details::notes_file(), webcam::Kind::Webcam, path)
+            .filter(|file| webcam::Track::open(file).is_some());
+    }
+    /// A clip became part of a timeline, which has files of its own for them.
+    fn settle_files(&mut self) {
+        let (pressed, filmed) = (self.pressed.clone(), self.filmed.clone());
+        let Some(p) = &mut self.project else {
+            return;
+        };
+        for edit in (p.undo.iter_mut().chain(&mut p.redo)).chain([&mut p.edit]) {
+            edit.look.keys = (edit.look.keys.take().zip(pressed.clone()))
+                .map(|(place, file)| inputs::Place { file, ..place });
+            edit.look.cam = (edit.look.cam.take().zip(filmed.clone()))
+                .map(|(place, file)| webcam::Place { file, ..place });
+        }
+    }
     /// Where the input overlay was put last, for this clip.
     fn usual_place(&self) -> inputs::Place {
         let last = library::read::<inputs::Place>(&self.home.join("inputs.json"));
@@ -989,7 +1063,16 @@ impl Studio {
         }
         if self.sound.is_none() {
             movie.silence();
-            self.sound = listen::Listener::start(&p.path, &p.clip.streams, &mut self.speaker);
+            let one = [listen::Reel {
+                path: p.path.clone(),
+                end: p.clip.frames,
+                streams: p.clip.streams.clone(),
+            }];
+            let reels = match p.clip.reels.is_empty() {
+                true => &one[..],
+                false => &p.clip.reels,
+            };
+            self.sound = listen::Listener::start(reels, p.clip.fps, &mut self.speaker);
         }
         match &mut self.sound {
             Some(sound) if !sound.failed() => {
@@ -1337,6 +1420,7 @@ impl Studio {
     }
     /// Let the waiting player load and seek. It draws nothing.
     pub fn warm(&mut self) {
+        self.turn_over();
         if let Some(spare) = &mut self.spare {
             spare.advance(None);
             if spare.failed() {
@@ -1387,7 +1471,8 @@ impl Studio {
         }
         self.wake(ctx);
         self.receive();
-        self.added();
+        self.added(ctx);
+        self.convert(ctx);
         self.compose(ctx);
         self.follow();
         self.prepare();
@@ -2499,10 +2584,16 @@ impl Studio {
         self.worker.run(move || {
             let make = || {
                 let at = (frame as f64 - 0.5).max(0.) / f64::from(fps);
-                let mut command = tool("ffmpeg.exe");
+                if strip::is(&source) {
+                    strip::Strip::open(&source)?.prepare(&source).ok()?;
+                }
+                let mut command = Command::new(recorder::root().join(".tools/ffmpeg.exe"));
                 command
-                    .args(["-nostdin", "-y", "-ss", &format!("{at:.6}"), "-i"])
-                    .arg(source)
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{at:.6}")])
+                    .args(work::media::input(&source))
                     .args(["-frames:v", "1", "-update", "1", "-f", "image2"])
                     .arg(&target);
                 command.status().ok().filter(|s| s.success())?;
@@ -3509,6 +3600,9 @@ impl Studio {
     }
     fn export(&mut self, folder: &Path) {
         self.finish();
+        if !self.whole() {
+            return;
+        }
         let Some(p) = &self.project else {
             return;
         };
@@ -4057,107 +4151,6 @@ impl Studio {
         } else {
             self.append(ctx, first, title, files, false);
         }
-    }
-    /// Make one longer recording in the background. The edit then moves over.
-    fn append(
-        &mut self,
-        ctx: &Context,
-        first: PathBuf,
-        title: String,
-        next: Vec<PathBuf>,
-        editing: bool,
-    ) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_millis());
-        let name = format!("Studio-{now}.mp4");
-        let target = if editing || self.root.as_os_str().is_empty() {
-            first.with_file_name(name)
-        } else {
-            self.root.join(name)
-        };
-        let marks = std::env::temp_dir().join(format!("vesper-{now}.json"));
-        let message = match next.len() {
-            0 => "Converting the video…".to_owned(),
-            1 => "Adding the clip…".to_owned(),
-            n => format!("Adding {n} clips…"),
-        };
-        let wish = serde_json::json!({
-            "first": first, "next": next, "target": target, "marks": marks
-        });
-        let job = join::Job::launch_for(
-            &self.game,
-            ctx,
-            "append",
-            vec![],
-            wish.to_string().into_bytes(),
-            message,
-            |code| match code {
-                0 => "Added",
-                3 => "Not enough free space for this",
-                4 => "Could not read or write these files",
-                6 => "Adding was cancelled",
-                _ => "These videos cannot be put together",
-            },
-        );
-        self.adding = Some(Adding {
-            job,
-            source: editing.then_some(first),
-            target,
-            title,
-            marks,
-        });
-    }
-    /// Move the edit to the longer recording once it is there.
-    fn added(&mut self) {
-        let Some(adding) = &self.adding else {
-            return;
-        };
-        let (message, code) = adding.job.report();
-        self.note = message;
-        let Some(code) = code else {
-            return;
-        };
-        let adding = self.adding.take().unwrap();
-        let starts = library::read::<Vec<i64>>(&adding.marks).unwrap_or_default();
-        let _ = std::fs::remove_file(&adding.marks);
-        if code != 0 {
-            return;
-        }
-        // Another clip may have been opened meanwhile. The new one is in the Library.
-        let here = self.project.as_ref().map(|p| &p.path);
-        let moved = (here == adding.source.as_ref())
-            .then(|| inspect(&adding.target))
-            .flatten()
-            .and_then(|clip| {
-                let second = starts.get(1).copied().unwrap_or(clip.frames);
-                let mut edit = match &self.project {
-                    Some(p) => p.edit.clone(),
-                    None => Edit::new(second, &clip.names),
-                };
-                for (i, &from) in starts.iter().enumerate().skip(1) {
-                    let to = starts.get(i + 1).copied().unwrap_or(clip.frames);
-                    edit = edit.extended(from, to, &clip.names)?;
-                    edit.copy &= clip.keys.contains(&from);
-                }
-                Some((identity(&adding.target)?.0, edit))
-            });
-        let Some((clip, edit)) = moved else {
-            self.note = "The longer clip is in your Library".into();
-            return;
-        };
-        let file = self.home.join(file_name(&clip));
-        if library::store(&file, &Saved { clip, edit }).is_err() {
-            self.note = "Could not save this edit".into();
-            return;
-        }
-        self.bookmarks.clear();
-        self.open(adding.target, adding.title);
-        self.note = match starts.len() {
-            0 | 1 => "Video converted".into(),
-            2 => "Clip added at the end".into(),
-            n => format!("{} clips added at the end", n - 1),
-        };
     }
     /// Choose a sound file, or another one for the same place.
     fn add_song(&mut self, instead: Option<usize>) {
@@ -5106,6 +5099,7 @@ mod tests {
             streams: [1, 2]
                 .map(|stream| listen::Source { stream, padding: 0 })
                 .to_vec(),
+            reels: vec![],
         };
         Studio {
             project: Some(Project {

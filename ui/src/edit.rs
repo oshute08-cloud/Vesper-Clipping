@@ -595,7 +595,19 @@ impl Edit {
         if self.spans.len() >= MOST_PIECES || from >= to {
             return None;
         }
+        self = self.renamed(names);
+        self.spans.push([from, to]);
+        self.fades.push(vec![[0; 2]; names.len()]);
+        self.shots.push(Shot::default());
+        self.fits(to, names).then_some(self)
+    }
+    /// The same edit where the recording has these tracks now. New ones play
+    /// as they are.
+    pub fn renamed(mut self, names: &[String]) -> Self {
         self = self.upgraded();
+        if self.sounds.iter().map(|s| &s.name).eq(names) {
+            return self;
+        }
         let place: Vec<_> = names
             .iter()
             .map(|n| self.sounds.iter().position(|s| s.name == *n))
@@ -625,10 +637,7 @@ impl Edit {
                 },
             })
             .collect();
-        self.spans.push([from, to]);
-        self.fades.push(vec![[0; 2]; names.len()]);
-        self.shots.push(Shot::default());
-        self.fits(to, names).then_some(self)
+        self
     }
     /// Give an edit saved before fades its empty ones.
     pub fn upgraded(mut self) -> Self {

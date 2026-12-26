@@ -21,6 +21,14 @@ unsafe extern "C" {
         duration: *mut f64,
     ) -> i32;
     fn vesper_open(path: *const u16) -> *mut c_void;
+    fn vesper_open_row(
+        data: *const u8,
+        size: usize,
+        files: *const *const u16,
+        count: i32,
+        pieces: *const strip::Piece,
+        length: i32,
+    ) -> *mut c_void;
     fn vesper_close(p: *mut c_void);
     fn vesper_compact();
     fn vesper_state(
@@ -290,6 +298,15 @@ impl Parked {
             restore_full: false,
         }
     }
+    /// The same place in another file.
+    pub fn of(self, path: PathBuf) -> Self {
+        // The first track of a timeline is its only one here.
+        Self {
+            path,
+            selected: 0,
+            ..self
+        }
+    }
     /// Reopen paused at the same frame.
     pub fn wake(self) -> Option<Player> {
         let mut movie = Player::open(self.path)?;
@@ -323,7 +340,24 @@ impl Player {
         if !path.is_file() || !path.is_absolute() {
             return None;
         }
-        let handle = NonNull::new(unsafe { vesper_open(wide(&path).as_ptr()) })?;
+        let handle = if strip::is(&path) {
+            let row = strip::row(&path)?;
+            let files: Vec<_> = row.files.iter().map(|f| wide(f)).collect();
+            let files: Vec<_> = files.iter().map(|f| f.as_ptr()).collect();
+            unsafe {
+                vesper_open_row(
+                    row.data.as_ptr(),
+                    row.data.len(),
+                    files.as_ptr(),
+                    files.len() as i32,
+                    row.pieces.as_ptr(),
+                    row.pieces.len() as i32,
+                )
+            }
+        } else {
+            unsafe { vesper_open(wide(&path).as_ptr()) }
+        };
+        let handle = NonNull::new(handle)?;
         Some(Self {
             handle,
             source: None,
@@ -596,6 +630,19 @@ impl Player {
         self.kept = other.kept;
         self.last_move = other.last_move;
         self.play_from(frame);
+    }
+    /// Go on where another player is, whose file was replaced.
+    pub fn succeed(&mut self, other: &mut Player) {
+        let (frame, playing) = (other.head() as i64, other.playing());
+        other.pause();
+        self.picture = other.picture;
+        self.kept = other.kept;
+        self.last_move = other.last_move;
+        if playing {
+            self.play_from(frame);
+        } else {
+            self.wait_at(frame);
+        }
     }
     pub fn listening(&self) -> Option<&str> {
         self.tracks.get(self.selected).map(String::as_str)

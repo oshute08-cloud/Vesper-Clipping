@@ -15,20 +15,23 @@ pub struct Wish {
     /// Where to write the first frame of each video, as a JSON list.
     #[serde(default)]
     marks: Option<PathBuf>,
+    /// Pictures a second, for one video that goes on a timeline.
+    #[serde(default)]
+    rate: Option<i64>,
 }
 const MOST: usize = 64;
-struct Source {
-    path: PathBuf,
+pub struct Source {
+    pub path: PathBuf,
     key: Stamp,
     /// Pictures at the rate of the result.
-    frames: i64,
+    pub frames: i64,
     /// Which sound stream holds each track.
-    tracks: HashMap<String, usize>,
+    pub tracks: HashMap<String, usize>,
     /// Set for a Vesper recording.
     layout: Option<media::Layout>,
 }
 
-fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
+pub fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
     require(path.is_absolute(), "Unknown video")?;
     let key = stamp(path)?;
     let streams = mp4::read(path)?;
@@ -62,8 +65,58 @@ fn open(path: &Path, rate: Option<i64>) -> Done<Source> {
         layout,
     })
 }
+/// What a timeline needs to know about a video before it is there.
+pub struct About {
+    pub frames: i64,
+    /// Separate tracks. A video from elsewhere counts as one from a game.
+    pub names: Vec<String>,
+    /// Its pictures can be shown as they are.
+    pub fits: bool,
+}
+pub fn about(path: &Path, rate: i64) -> Done<About> {
+    let source = open(path, Some(rate))?;
+    require(source.frames > 0, "The video is empty")?;
+    let streams = mp4::read(path)?;
+    let fits = source.layout.as_ref().is_some_and(|l| l.fps == rate)
+        && streams.first().is_some_and(|v| strip::suits(v, rate));
+    let has = |r: &&str| source.tracks.contains_key(*r);
+    Ok(About {
+        frames: source.frames,
+        names: (sound::ROUTES.into_iter().filter(has).map(Into::into)).collect(),
+        fits,
+    })
+}
+/// The rate of a timeline that starts with this video.
+pub fn rate(path: &Path) -> Done<i64> {
+    let source = open(path, None)?;
+    if let Some(layout) = &source.layout {
+        return Ok(layout.fps);
+    }
+    // From elsewhere. Phones and downloads rarely go beyond 60.
+    let streams = mp4::read(path)?;
+    let video = streams.iter().find(|s| s.video);
+    let rate = video.map_or(0., |v| v.packets.len() as f64 / v.seconds.max(0.001));
+    Ok(if rate > 75. { 120 } else { 60 })
+}
+/// The first picture of a video from elsewhere, to show until it is converted.
+pub fn poster(path: &Path, rate: i64, target: &Path) -> Done {
+    let mut source = open(path, Some(rate))?;
+    source.frames = 1;
+    let folder = target.parent().ok_or(Fail::Bad("No folder"))?;
+    let part = target.with_extension(format!("{}.tmp", unique()));
+    encode_told(
+        converting(&source, rate, &part),
+        (1, rate),
+        20,
+        Pictures::Files,
+        folder,
+        &|_| {},
+    )?;
+    fs::rename(part, target)?;
+    Ok(())
+}
 /// Every track that one of them has, with a Mix when there are several.
-fn names(sources: &[Source]) -> Vec<&'static str> {
+pub fn names(sources: &[Source]) -> Vec<&'static str> {
     let mut all: Vec<_> = sound::ROUTES
         .into_iter()
         .filter(|r| sources.iter().any(|s| s.tracks.contains_key(*r)))
@@ -75,7 +128,7 @@ fn names(sources: &[Source]) -> Vec<&'static str> {
 }
 /// Filters that put each track of the sources in a row, each exactly as long
 /// as its pictures. `at` is the input of the first source.
-fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<String> {
+pub fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<String> {
     let mut graph = vec![];
     for (n, name) in names.iter().enumerate() {
         let shape = if *name == "Mic" { "mono" } else { "stereo" };
@@ -106,6 +159,13 @@ fn sounds(sources: &[Source], names: &[&str], fps: i64, at: usize) -> Vec<String
 /// Make the pictures of one video fit behind Vesper recordings.
 fn convert(source: &Source, fps: i64, output: &Path, folder: &Path, told: &dyn Fn(i64)) -> Done {
     let frames = source.frames;
+    let args = converting(source, fps, output);
+    let limit = 120 + frames / 10;
+    encode_told(args, (frames, fps), limit, Pictures::Files, folder, told)?;
+    check_frames(output, fps, frames, &[0])
+}
+fn converting(source: &Source, fps: i64, output: &Path) -> Args {
+    let frames = source.frames;
     let mut args = words("-v error -xerror -nostdin -n");
     args.extend(words(coder::reader()));
     args.extend(input(&source.path));
@@ -125,25 +185,20 @@ fn convert(source: &Source, fps: i64, output: &Path, folder: &Path, told: &dyn F
         fps * 1000
     )));
     args.push(output.into());
-    let limit = 120 + frames / 10;
-    encode_told(args, (frames, fps), limit, Pictures::Files, folder, told)?;
-    check_frames(output, fps, frames, &[0])
+    args
 }
 
 pub fn main(wish: &Wish) -> Done {
     require(wish.next.len() < MOST, "Too many videos")?;
     let mut first = open(&wish.first, None)?;
-    let fps = match &first.layout {
-        Some(layout) => {
+    let fps = match (wish.rate, &first.layout) {
+        (None, Some(layout)) => {
             require(!wish.next.is_empty(), "Nothing to add")?;
             layout.fps
         }
-        None => {
-            // From elsewhere. Phones and downloads rarely go beyond 60.
-            let streams = mp4::read(&wish.first)?;
-            let video = streams.iter().find(|s| s.video);
-            let rate = video.map_or(0., |v| v.packets.len() as f64 / v.seconds.max(0.001));
-            let fps = if rate > 75. { 120 } else { 60 };
+        (wanted, _) => {
+            let fps = wanted.map_or_else(|| rate(&wish.first), Ok)?;
+            require(RATES.contains(&fps), "Unknown frame rate")?;
             first = open(&wish.first, Some(fps))?;
             fps
         }
@@ -246,6 +301,10 @@ pub fn main(wish: &Wish) -> Done {
         fs::write(marks, serde_json::to_vec(&starts)?)?;
     }
     finish(&output, &wish.target)?;
+    if wish.rate.is_some() {
+        // Only stands in for the original, which has the inputs and a name.
+        return Ok(());
+    }
     credit(&wish.target);
     let lengths = (sources.iter()).map(|s| [0., s.frames as f64 / fps as f64]);
     let clips: Vec<_> = (sources.iter().map(|s| s.path.clone()))

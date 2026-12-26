@@ -8,7 +8,7 @@
 use super::{media::*, *};
 use crate::export::Order;
 use edit::{Fade, Look, Pace, Part, Sound};
-use std::{ffi::OsString, io::Write};
+use std::ffi::OsString;
 
 const RATE: i64 = sound::RATE;
 type Span = [i64; 2];
@@ -96,6 +96,8 @@ struct Heard {
 /// What the sound of an edit is made from.
 struct Job<'a> {
     source: &'a Path,
+    /// Set when the source is a timeline of several clips.
+    line: Option<&'a line::Line>,
     names: &'a [String],
     sounds: &'a [Sound],
     parts: &'a [Part],
@@ -105,6 +107,13 @@ struct Job<'a> {
     pace: Option<&'a Pace>,
 }
 impl Job<'_> {
+    /// FFmpeg's inputs with the sound, and their number.
+    fn heard(&self) -> (Args, usize) {
+        match self.line {
+            Some(line) => (line.inputs(), line.sources.len()),
+            None => (input(self.source), 1),
+        }
+    }
     fn sound(&self, name: &str) -> &Sound {
         self.sounds.iter().find(|s| s.name == name).unwrap()
     }
@@ -129,11 +138,18 @@ impl Job<'_> {
             || (parts.iter()).any(|p| p.fades.iter().any(|f| *f != [0, 0]))
             || (0..self.sounds.len()).any(|i| parts.iter().any(|p| p.shot.volume(i) != 1.));
         let mut graph = vec![];
-        let cut = |graph: &mut Vec<String>, name: &str, label: &str| {
+        let mut used: Vec<String> = vec![];
+        let mut cut = |graph: &mut Vec<String>, name: &str, label: &str| {
             let track = self.names.iter().position(|n| n == name).unwrap();
+            let from = if self.line.is_some() {
+                used.push(name.into());
+                format!("[a{}]", used.len() - 1)
+            } else {
+                format!("[{input}:a:{track}]")
+            };
             let pads: String = (0..parts.len()).map(|k| format!("[{label}{k}]")).collect();
             graph.push(format!(
-                "[{input}:a:{track}]apad,atrim=end_sample={},asplit={}{pads}",
+                "{from}apad,atrim=end_sample={},asplit={}{pads}",
                 sample(self.frames, fps),
                 parts.len()
             ));
@@ -224,7 +240,10 @@ impl Job<'_> {
         let has_mix = self.names.iter().any(|n| n == "Mix");
         let rebuilt = has_mix && changed && kept.len() > 1;
         let weights = if rebuilt {
-            recorded_mix(self.source, &routes)?
+            match self.line {
+                Some(line) => line.mix(&routes)?,
+                None => recorded_mix(self.source, &routes)?,
+            }
         } else {
             vec![1.; routes.len()]
         };
@@ -272,6 +291,10 @@ impl Job<'_> {
                 cut(&mut graph, "Mix", "mix");
             }
             tracks.insert(0, ("Mix".into(), "[mix]".into()));
+        }
+        if let Some(line) = self.line {
+            let used: Vec<_> = used.iter().map(String::as_str).collect();
+            graph.extend(append::sounds(&line.sources, &used, fps, input));
         }
         Ok(Heard { graph, tracks })
     }
@@ -563,9 +586,10 @@ fn finished(
     graph.extend(over.graph);
     let mut heard = false;
     if !job.names.is_empty() {
-        inputs.extend(input(source));
+        let (more, count) = job.heard();
+        inputs.extend(more);
         let sound = job.graph(next)?;
-        next += 1;
+        next += count;
         graph.extend(sound.graph);
         if let Some(((name, label), rest)) = sound.tracks.split_first() {
             let mut pace = if own || look.speed == 100 {
@@ -738,7 +762,11 @@ fn named(order: &Order, key: &Stamp) -> String {
 /// The file name that an export will get. None for a GIF, which is no clip.
 pub fn name_of(order: &Order) -> Option<String> {
     let gif = order.look.as_ref().is_some_and(|l| l.gif);
-    let key = stamp(&order.source).ok().filter(|_| !gif)?;
+    let key = match strip::is(&order.source) {
+        true => Ok(Stamp::NONE),
+        false => stamp(&order.source),
+    };
+    let key = key.ok().filter(|_| !gif)?;
     Some(format!("{}.mp4", named(order, &key)))
 }
 pub fn main(order: &Order) -> Done {
@@ -756,11 +784,22 @@ pub fn main(order: &Order) -> Done {
     for [a, b] in spans {
         require(0 <= *a && a < b && *b <= frames, "Invalid cuts")?;
     }
-    let key = stamp(source)?;
-    require(key.size == order.bytes, "The clip has changed")?;
-    let found = layout(source, frames)?;
-    require(found.fps == fps, "The clip has changed")?;
-    for name in found.names.iter().filter(|n| *n != "Mix") {
+    let line = match strip::is(source) {
+        true => Some(line::Line::open(source)?),
+        false => None,
+    };
+    let (key, size, rate, names) = if let Some(line) = &line {
+        // More clips can have been added since.
+        require(frames <= line.strip.frames(), "The timeline has changed")?;
+        (Stamp::NONE, line.size(), line.strip.fps, line.names())
+    } else {
+        let key = stamp(source)?;
+        require(key.size == order.bytes, "The clip has changed")?;
+        let found = layout(source, frames)?;
+        (key, key.size, found.fps, found.names)
+    };
+    require(rate == fps, "The clip has changed")?;
+    for name in names.iter().filter(|n| *n != "Mix") {
         let sound = order.sounds.iter().find(|s| s.name == *name);
         require(sound.is_some_and(|s| s.level <= 200), "Unknown sound")?;
     }
@@ -825,7 +864,7 @@ pub fn main(order: &Order) -> Done {
     let seconds = count as f64 / fps as f64;
     // Room for a copy, or for the encoder's ceiling.
     let room = if order.copy {
-        key.size
+        size
     } else {
         (seconds * 110e6 / 8.) as u64
     };
@@ -835,9 +874,14 @@ pub fn main(order: &Order) -> Done {
     say("Preparing export");
     let work = Scratch::new(folder, "edit")?;
     let output = work.0.join("edit.partial");
+    let own = match &line {
+        Some(line) => line.copy_to(&work.0, source)?,
+        None => source.clone(),
+    };
     let job = Job {
-        source,
-        names: &found.names,
+        source: &own,
+        line: line.as_ref(),
+        names: &names,
         sounds: &order.sounds,
         parts: &parts,
         fps,
@@ -857,7 +901,10 @@ pub fn main(order: &Order) -> Done {
     } else {
         editable(&job, order, count, folder, &output)?;
     }
-    require(stamp(source)? == key, "The clip has changed")?;
+    match &line {
+        Some(line) => line.unchanged()?,
+        None => require(stamp(source)? == key, "The clip has changed")?,
+    }
     let output = match gif {
         Some(megabytes) => animate(&output, &work.0, megabytes)?,
         None if tall.is_some() => {
@@ -961,6 +1008,7 @@ fn lit(job: &Job, look: &Look, spans: &[Span], work: &Path) -> Done<Option<(Path
     };
     let job = Job {
         source: &whole,
+        line: None,
         names: &[],
         sounds: &[],
         ..*job
@@ -1113,27 +1161,41 @@ fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) 
     let (mut inputs, mut video);
     let mut cutter = None;
     if order.copy {
-        let streams = mp4::read(source)?;
-        let mut list = fs::File::create_new(&listing.0)?;
-        // Only this absolute path enters the list. Escape its quotes.
-        let name = source.to_str().ok_or(Fail::Bad("Unusual path"))?;
-        let name = name.replace('\\', "/").replace('\'', r"'\''");
-        list.write_all(b"ffconcat version 1.0\n")?;
+        let packets = match job.line {
+            Some(line) => line.strip.row(strip::Reader::Windows)?.stream.packets,
+            None => mp4::read(source)?.swap_remove(0).packets,
+        };
         let mut at = 0;
         for [a, b] in spans {
-            let key = streams[0].packets.get(*a as usize).is_some_and(|p| p.key);
+            let key = packets.get(*a as usize).is_some_and(|p| p.key);
             require(key, "A cut is between keyframes")?;
-            let time = |frame: f64| frame / fps as f64;
-            write!(
-                list,
-                "file '{name}'\ninpoint {:.6}\noutpoint {:.6}\n",
-                time(*a as f64 + 0.25),
-                time(*b as f64 - 0.25)
-            )?;
             starts.push(at);
             at += b - a;
         }
-        inputs = words("-protocol_whitelist file -f concat -safe 0 -auto_convert 0 -i");
+        let entries = match job.line {
+            Some(line) => line.listing(spans)?,
+            None => {
+                // Only this absolute path enters the list. Escape its quotes.
+                let name = source.to_str().ok_or(Fail::Bad("Unusual path"))?;
+                let name = name.replace('\\', "/").replace('\'', r"'\''");
+                let time = |frame: f64| frame / fps as f64;
+                (spans.iter())
+                    .map(|[a, b]| {
+                        format!(
+                            "file '{name}'\ninpoint {:.6}\noutpoint {:.6}\n",
+                            time(*a as f64 + 0.25),
+                            time(*b as f64 - 0.25)
+                        )
+                    })
+                    .collect()
+            }
+        };
+        fs::write(&listing.0, format!("ffconcat version 1.0\n{entries}"))?;
+        // Clips that were encoded differently keep their own headers.
+        let mixed = i32::from(job.line.is_some());
+        inputs = words(&format!(
+            "-protocol_whitelist file -f concat -safe 0 -auto_convert {mixed} -i"
+        ));
         inputs.push(listing.0.clone().into());
         let step = format!("N/({fps}*TB)");
         video = words(&format!(
@@ -1160,7 +1222,7 @@ fn editable(job: &Job, order: &Order, count: i64, folder: &Path, output: &Path) 
     }
     let mut made: Vec<String> = vec![];
     if !job.names.is_empty() {
-        inputs.extend(input(source));
+        inputs.extend(job.heard().0);
         let sound = job.graph(used)?;
         graph.extend(sound.graph);
         for (name, label) in sound.tracks {

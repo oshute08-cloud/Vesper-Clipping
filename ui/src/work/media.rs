@@ -13,6 +13,9 @@ pub fn words(text: &str) -> Args {
 }
 /// Only read the named file, as MP4.
 pub fn input(path: &Path) -> Args {
+    if strip::is(path) {
+        return strip::input(path);
+    }
     let mut args = words("-protocol_whitelist file -f mov -i");
     args.push(path.into());
     args
@@ -33,6 +36,14 @@ pub struct Stamp {
     pub size: u64,
     pub written: u64,
     created: u64,
+}
+impl Stamp {
+    /// For a timeline. Its name alone says which one it is.
+    pub const NONE: Self = Self {
+        size: 0,
+        written: 0,
+        created: 0,
+    };
 }
 pub fn stamp(path: &Path) -> Done<Stamp> {
     use std::os::windows::fs::MetadataExt;

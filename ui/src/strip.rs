@@ -32,8 +32,6 @@ pub struct Part {
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Strip {
-    /// Never changes, also when clips are added.
-    pub id: String,
     pub title: String,
     pub fps: i64,
     pub parts: Vec<Part>,
@@ -421,25 +419,56 @@ impl Strip {
         out.extend((end + 16).to_be_bytes());
         out
     }
-    /// How FFmpeg opens the pictures. The index goes to a file beside the list.
-    pub fn arguments(&self, path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    /// Write what `input` tells FFmpeg to open, beside the list.
+    pub fn prepare(&self, path: &Path) -> io::Result<()> {
         let row = self.row(Reader::Ffmpeg)?;
-        let head = path.with_extension("head");
-        if std::fs::read(&head).ok().as_ref() != Some(&row.data) {
+        let write = |name: &str, data: &[u8]| {
+            let file = path.with_extension(name);
+            if std::fs::read(&file).is_ok_and(|old| old == data) {
+                return Ok(());
+            }
             // Two jobs can ask for it at once.
-            let part = head.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&part, &row.data)?;
-            std::fs::rename(part, &head)?;
+            let part = path.with_extension(format!("{name}.{}.tmp", std::process::id()));
+            std::fs::write(&part, data)?;
+            std::fs::rename(part, file)
+        };
+        write("head", &row.data)?;
+        let head = path.with_extension("head");
+        let files = row.pieces[1..].iter().map(|p| &row.files[p.file as usize]);
+        let mut list = String::new();
+        for file in std::iter::once(&head).chain(files) {
+            let name = file
+                .to_str()
+                .filter(|n| !n.contains(['\n', '\r']))
+                .ok_or(BAD)?;
+            list += &format!("'file:{}'\n", name.replace('\'', "'\\''"));
         }
-        let mut url = std::ffi::OsString::from("concat:");
-        url.push(&head);
-        for piece in &row.pieces[1..] {
-            url.push("|");
-            url.push(&row.files[piece.file as usize]);
-        }
-        let start = ["-protocol_whitelist", "file,concat", "-f", "mov", "-i"];
-        Ok(start.map(Into::into).into_iter().chain([url]).collect())
+        write("list", list.as_bytes())
     }
+}
+/// How FFmpeg opens the pictures of a prepared timeline.
+pub fn input(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut url = std::ffi::OsString::from("concatf:");
+    url.push(path.with_extension("list"));
+    let start = ["-protocol_whitelist", "file,concatf", "-f", "mov", "-i"];
+    start.map(Into::into).into_iter().chain([url]).collect()
+}
+
+type Made = (PathBuf, Strip, Vec<bool>, std::sync::Arc<Row>);
+static LAST: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+/// What Windows plays for a timeline. Kept, because each cut opens it again.
+/// Reading every index takes a moment, so ask in the background first.
+pub fn row(path: &Path) -> Option<std::sync::Arc<Row>> {
+    let strip = Strip::open(path)?;
+    let waiting: Vec<_> = strip.parts.iter().map(Part::pending).collect();
+    if let Some((of, was, then, row)) = &*LAST.lock().ok()?
+        && (of, was, then) == (&path.to_path_buf(), &strip, &waiting)
+    {
+        return Some(row.clone());
+    }
+    let row = std::sync::Arc::new(strip.row(Reader::Windows).ok()?);
+    *LAST.lock().ok()? = Some((path.into(), strip, waiting, row.clone()));
+    Some(row)
 }
 
 /// Reads the joined video like a file, for our own code.
@@ -578,7 +607,6 @@ mod tests {
             (vec![&one, &odd, &two], false),
         ] {
             let strip = Strip {
-                id: "a".into(),
                 title: String::new(),
                 fps: 60,
                 parts: files.iter().map(|f| part(f)).collect(),
@@ -587,9 +615,10 @@ mod tests {
             assert_eq!((strip.frames(), wanted.len()), (90, 90));
             // FFmpeg, from the start and after a jump into the second clip.
             let list = dir.join("a.strip");
-            let input = strip.arguments(&list).unwrap();
+            strip.prepare(&list).unwrap();
+            let input = input(&list);
             let url = Path::new(input.last().unwrap());
-            let read = "-protocol_whitelist file,concat -f mov -i @";
+            let read = "-protocol_whitelist file,concatf -f mov -i @";
             assert_eq!(hash(read, &[url]), wanted);
             let later = hash(&format!("-ss {:.4} {read}", 41.5 / 60.), &[url]);
             assert_eq!(later, wanted[42..]);
@@ -613,7 +642,6 @@ mod tests {
         parts[1].ready = Some(dir.join("not there.mp4"));
         parts[1].poster = Some(poster);
         let strip = Strip {
-            id: "b".into(),
             title: String::new(),
             fps: 60,
             parts,

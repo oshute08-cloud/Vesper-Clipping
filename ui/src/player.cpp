@@ -20,6 +20,7 @@
 #include <wrl/client.h>
 #include <new>
 #include "decoder.h"
+#include "joined.h"
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -165,7 +166,8 @@ struct Player {
         if (idle) KillTimer(nullptr,idle);
         idle=0;
     }
-    bool open(const wchar_t* path) {
+    // `row` is a video made of several files. Otherwise `path` is one.
+    bool open(const wchar_t* path, IMFByteStream* row=nullptr) {
         if (!adopt(device,context,manager)) return false;
         ComPtr<ID3D11Multithread> shared_context;
         if (FAILED(context.As(&shared_context))) return false;
@@ -183,7 +185,7 @@ struct Player {
             FAILED(factory->CreateInstance(0,settings.Get(),&basic)) || FAILED(basic.As(&engine))) return false;
         BSTR url=SysAllocString(path);
         if (!url) return false;
-        const auto hr=engine->SetSource(url);
+        const auto hr=row ? engine->SetSourceFromByteStream(row,url) : engine->SetSource(url);
         SysFreeString(url);
         return SUCCEEDED(hr);
     }
@@ -409,6 +411,15 @@ int vesper_thumbnail(const wchar_t* path, unsigned char* pixels, unsigned int* w
 Player* vesper_open(const wchar_t* path) {
     auto* p=new(std::nothrow) Player;
     if (p && !p->open(path)) { delete p; p=nullptr; }
+    return p;
+}
+// A video that is made of these pieces of files, see strip.rs.
+Player* vesper_open_row(const unsigned char* data, size_t size, const wchar_t* const* files, int count,
+                        const joined::Piece* pieces, int length) {
+    ComPtr<IMFByteStream> row;
+    if (FAILED(joined::Stream::make(data,size,files,count,pieces,length,&row))) return nullptr;
+    auto* p=new(std::nothrow) Player;
+    if (p && !p->open(L"timeline.mp4",row.Get())) { delete p; p=nullptr; }
     return p;
 }
 void vesper_close(Player* p) { delete p; }
