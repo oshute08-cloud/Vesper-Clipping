@@ -278,8 +278,13 @@ struct Payload<'a, R> {
 impl<R: Read> Read for Payload<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let part = out.len().min(self.left as usize);
+        if part == 0 {
+            // A buffered pipe would wait for the next snapshot, even to read
+            // nothing. A refused clip was then only reported with the next one.
+            return Ok(0);
+        }
         let read = self.source.read(&mut out[..part])?;
-        if read == 0 && part > 0 {
+        if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.left -= read as u64;
@@ -556,6 +561,28 @@ pub fn receive(source: impl Read, job: &Job) -> Done<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_clip_does_not_wait_for_the_next() {
+        /// Gives one snapshot. Any further read would wait for a long time.
+        struct Pipe(usize);
+        impl Read for Pipe {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                assert!(self.0 > 0, "this would wait for the next clip");
+                let part = out.len().min(self.0);
+                self.0 -= part;
+                Ok(part)
+            }
+        }
+        for size in [1, 4096, 300_000] {
+            let mut source = io::BufReader::with_capacity(1 << 12, Pipe(size));
+            let mut payload = Payload {
+                source: &mut source,
+                left: size as u64,
+            };
+            payload.drain().unwrap();
+            assert_eq!(payload.left, 0);
+        }
+    }
     #[test]
     fn a_dead_microphone_is_not_a_quiet_one() {
         let sound = |v: &[i16]| -> Vec<u8> { v.iter().flat_map(|s| s.to_le_bytes()).collect() };

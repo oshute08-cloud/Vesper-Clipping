@@ -10,7 +10,7 @@ Choose **Settings** in the header. The page grows out of the cog and folds back 
 | Shortcuts | Six keys, and those that work inside the window |
 | Storage | Folder, limit, space used by each game |
 | Appearance | Twelve backgrounds or your own picture, brightness, glass, size |
-| This PC | Check, report, backup, restore, and what Vesper uses right now |
+| This PC | Updates, settings that fit this PC, check, report, backup, restore, and what Vesper uses right now |
 
 Everything new here is off, or set to what Vesper did before, until you change it.
 

@@ -210,6 +210,13 @@ pub fn run<S: AsRef<OsStr>>(
 
 /// Bytes a normal user can still write in this folder.
 pub fn free_space(folder: &Path) -> io::Result<u64> {
+    // Checks can pretend that a disk is full, see lab/trouble_check.py.
+    if let Some(told) = std::env::var_os("VESPER_FREE_FILE")
+        && let Ok(text) = fs::read_to_string(told)
+        && let Ok(free) = text.trim().parse()
+    {
+        return Ok(free);
+    }
     use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;

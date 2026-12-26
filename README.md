@@ -11,7 +11,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 **Capture**
 - Instant replay at 1080p and up to 240 fps, and normal recordings beside it
 - Separate tracks for game, microphone, Discord and media
-- Finds your games and switches to them, or records the desktop
+- Finds your games and switches to them in about a fifth of a second, or records the desktop
 - Optional input overlay, kept apart from the clip so you can move it or take it off later
 - Optional webcam, saved beside the clip instead of burned in
 
@@ -21,9 +21,10 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Drag a clip straight into another app
 
 **Studio**
-- Cuts, several clips, songs, text, pictures, fades and speed ramps
+- Cuts, songs, text, pictures, fades and speed ramps
+- Add as many clips as you like at once. They stay in their own files and are never changed
 - Colour wheels, looks and LUTs, motion blur and upscaling
-- Vertical and square shapes, exports sized for sharing, and SDR to HDR
+- Vertical and square shapes, exports sized for sharing, and SDR to HDR on NVIDIA and AMD cards
 - Open a finished video again and all its edits can still be changed
 
 **Live**
@@ -47,7 +48,7 @@ Vesper is not signed yet, so Windows may show a warning the first time.
 
 ## First clip
 
-Vesper offers a short tour when you open it for the first time. Or start right away:
+Vesper offers a short tour when you open it for the first time, then looks at your PC and suggests settings that keep games smooth. Nothing changes until you agree. Or start right away:
 
 1. Open **Capture** and choose your game.
 2. Choose **Start replay**.
@@ -57,7 +58,7 @@ Clips go to **Videos/Vesper**. You can change the key and the folder in Settings
 
 ## What has not been tested yet
 
-Vesper is at version 0.9 and was built and measured on one PC, with an RTX 4070 SUPER. These still need a real try:
+Vesper was built and measured on one PC, with an RTX 4070 SUPER. These still need a real try:
 
 - Intel cards, and Windows 10. AMD cards have been tried by one person so far. If you have one, **Settings → This PC → Make report** shows what it can do.
 - A real broadcast. Streaming was tested against a receiver on the same PC.
@@ -76,6 +77,7 @@ See [Building](BUILDING.md) to build it yourself. More detail:
 [Library](M7-LIBRARY.md) ·
 [settings](SETTINGS.md) ·
 [release](M8-RELEASE.md) ·
+[the way to 1.0](docs/RELEASE_1.0.md) ·
 [measurements](CAPTURE-PERFORMANCE.md)
 
 ## Credits

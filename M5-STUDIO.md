@@ -118,3 +118,15 @@ On 24 December 2026 a 60-second 1080p120 recording cut to 49.9 seconds took 2.2 
 - A moment can be there more than once. A layer over it then lies over everything from its first showing to its last, and markers show at the first.
 - Not built yet: gain curves and shifting a track in time. **Hear** plays one track alone. Library makes [highlight reels](M7-LIBRARY.md) from several clips.
 - An export during a real game session and very long joined recordings have not been tested.
+
+## Several clips on one timeline (1.0)
+
+Adding a clip no longer makes a new video. A timeline is a small list, `studio/timelines/<number>.strip`, that names the originals, their length and their tracks. They are only read.
+
+- **Pictures.** `ui/src/strip.rs` makes the index of one MP4 in memory whose packets lie in the originals. Windows' player reads it through a byte stream (`joined.h`), FFmpeg through its `concatf:` protocol. Clips with other headers get their own before each keyframe.
+- **Sound.** Each clip's tracks are read from its own file and begin with its first picture, in the mixer (`listen.cpp`) and in the exporter (`work/line.rs`). So no error adds up from clip to clip.
+- **Clips from elsewhere**, or with another rate, are converted once into `studio/converted`. Until then their first picture stands in. HDR ones become SDR and keep their light beside them for an HDR export.
+- **Moved clips.** Studio names them and offers **Find it**. Only a file with the same size, length and tracks is accepted.
+- Edits did not change, so earlier projects open as before, also those with a joined `Studio-…` video.
+
+Adding a recording of 60 seconds takes 0.07 to 0.17 s, one from another recorder 0.5 s until it can be used. Checks: `lab/test_timeline.py`, `lab/timeline_check.py`.
