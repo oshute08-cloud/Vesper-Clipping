@@ -74,6 +74,8 @@ mod settings;
 mod setup;
 mod sfx;
 #[cfg(windows)]
+mod strip;
+#[cfg(windows)]
 mod studio;
 #[cfg(test)]
 mod tests;

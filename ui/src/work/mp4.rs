@@ -27,6 +27,8 @@ pub struct Stream {
     pub lead: i64,
     /// Codec settings, as stored. Equal bytes decode the same way.
     pub config: Vec<u8>,
+    /// The whole description of the format that they are part of.
+    pub entry: Vec<u8>,
     /// Packets that share a duration, and whether any is shown out of order.
     pub steps: Vec<(u32, u32)>,
     pub reordered: bool,
@@ -144,7 +146,9 @@ fn index(file: &mut fs::File) -> Done<Vec<u8>> {
 fn describe(stream: &mut Stream, table: Cursor) -> Done {
     let (_, mut table) = table.full()?;
     require(table.word()? == 1, "Unexpected formats")?;
+    let whole = table.0;
     let (kind, mut entry) = table.next()?.ok_or(Fail::Bad("No format"))?;
+    stream.entry = whole[..whole.len() - table.0.len()].to_vec();
     stream.codec = String::from_utf8_lossy(&kind).into();
     if stream.video {
         entry.take(24)?;
