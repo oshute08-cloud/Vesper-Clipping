@@ -55,7 +55,7 @@ fn measuring() -> bool {
     std::env::args_os().any(|arg| arg == "--measure-draws")
 }
 
-pub fn report_draws(frame: &eframe::Frame, count: usize) {
+pub fn report_draws(frame: &eframe::Frame, count: usize, page: usize) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = frame.window_handle()
         && let RawWindowHandle::Win32(win) = handle.as_raw()
@@ -66,6 +66,11 @@ pub fn report_draws(frame: &eframe::Frame, count: usize) {
                 win.hwnd.get() as HWND,
                 w!("VesperDemoDraws"),
                 count as HANDLE,
+            );
+            SetPropW(
+                win.hwnd.get() as HWND,
+                w!("VesperPage"),
+                (page + 1) as HANDLE,
             );
         }
     }

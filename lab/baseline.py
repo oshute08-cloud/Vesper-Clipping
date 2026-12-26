@@ -59,11 +59,15 @@ def costs(root, seconds):
 
 def startup(out):
     """From start to the first picture, and what an open window costs."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('VESPER_')} | dict(LOCALAPPDATA=str(out))
+    (out/'Vesper').mkdir()
+    (out/'Vesper/tour.txt').write_text('')
+    (out/'Vesper/clip-root.json').write_text(json.dumps(str(out)))
+    env = {k: v for k, v in os.environ.items() if not k.startswith('VESPER_')} | dict(
+        LOCALAPPDATA=str(out), VESPER_COUNT_DRAWS='1')
     times, idle = [], None
     for run in range(3):
         start = time.monotonic()
-        app = sp.Popen([EXE, '--measure-draws'], env=env, cwd=ROOT)
+        app = sp.Popen([EXE], env=env, cwd=ROOT)
         try:
             draws = lambda: max([user.GetPropW(wt.HWND(h), 'VesperDemoDraws') or 0 for h in windows(family(app.pid))] or [0])
             wait(draws, 20, 'window')
@@ -171,6 +175,14 @@ def studio(out):
                 share_4k_s=job('export', order | dict(look=dict(height=2160))))
 
 
+def window():
+    """What the open window adds to a replay, see window_cost.py."""
+    text = sp.run([sys.executable, ROOT/'lab/window_cost.py', '6'], capture_output=True, text=True).stdout
+    found = re.findall(r'(\w+) +[\d.]+ draws a second +([\d.]+)%', text)
+    assert len(found) == 5, text
+    return dict(window_replay_cpu=round(sum(float(v) for _, v in found)/5, 2))
+
+
 def main():
     name = sys.argv[1]
     if not re.fullmatch(r'[\w.-]+', name):
@@ -180,6 +192,7 @@ def main():
         found = startup(out)
         found |= recording(out)[1]
         found |= studio(out)
+        found |= window()
     file = ROOT/'runs'/f'baseline-{name}.json'
     file.write_text(json.dumps(found, indent=1))
     old = json.loads((ROOT/'runs'/f'baseline-{sys.argv[2]}.json').read_text()) if len(sys.argv) > 2 else {}

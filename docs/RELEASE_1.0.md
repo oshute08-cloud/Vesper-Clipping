@@ -11,19 +11,20 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 
 | Measure | 0.9.3 | Now |
 | --- | ---: | ---: |
-| Start to first picture | 0.34 s | |
-| Open window, memory | 161 MB | |
-| Start replay until it can save | 1.47 s | |
-| Recording 1080p120 at 40 Mbps, CPU | 3.4% of one core | |
-| Recording, private memory (60 s of history) | 245 MB | |
-| Recording, 3D load / encoder load | 7.5% / 52% | |
-| Repeated, recovered or starved frames in 3,814 | 0 | |
-| Save a clip | 0.30 s | |
+| Start to first picture | 0.34 s | 0.34 s |
+| Open window, memory | 161 MB | 160 MB |
+| Open window while a replay runs, CPU | 6% of one core | 0–0.2%, 2.5% on Capture while sound moves the meters |
+| Start replay until it can save | 1.31–1.47 s | 1.31 s |
+| Recording 1080p120 at 40 Mbps, CPU | 3–11% of one core, which is up to 0.7% of the whole CPU | same |
+| Recording, private memory (60 s of history) | 245 MB | 243 MB |
+| Recording, 3D load / encoder load | 4–14% / up to 52% | same |
+| Repeated, recovered or starved frames in 3,814 | 0 | 0 |
+| Save a clip | 0.30 s | 0.31 s |
 | Add a Vesper clip to a timeline | 1.66 s (30 s) | 0.07–0.17 s (60 s) |
 | Add a clip from another recorder | 12.3 s (30 s) | 0.46 s, then 20 s in the background (60 s) |
-| Exact cut of 10 s | 1.39 s | |
-| Share 10 s with motion blur | 4.5 s | |
-| Share 10 s in 4K with RTX upscaling | 13.5 s | |
+| Exact cut of 10 s | 1.39 s | 1.45 s |
+| Share 10 s with motion blur | 4.5 s | 4.6 s |
+| Share 10 s in 4K with RTX upscaling | 13.5 s | 13.1 s |
 
 ## What there is
 
@@ -104,7 +105,7 @@ Started on 26 December 2026 on branch `release/1.0`, from 0.9.3 and the Smart Ti
 | U1 | P1 | Look at every screen at 100, 125 and 150%, in narrow and wide windows | open |
 | F1 | P0 | Full disk, encoder failure, device changes and a crash must not lose the replay or a recording | open |
 | F2 | P0 | Install, update, settings from older versions and uninstall | open |
-| P1 | P1 | Profile capture to export and fix the largest costs | open |
+| P1 | P1 | Profile capture to export and fix the largest costs | fixed: the open window drew in bursts of about 16 pictures at every timer, on every page, for as long as a replay ran. It now draws only when something changed (`lab/window_cost.py`). Sound levels are no longer written to disk when nobody looks. The recorder itself needs 0.2 ms for each captured picture |
 | R1 | P2 | The program is not signed, so Windows may warn | deferred: needs a certificate that only the owner can buy |
 | R2 | P2 | Vesper's own code has no licence | deferred: the owner's decision |
 
@@ -120,3 +121,4 @@ Nothing here is claimed to work until someone has done it.
 
 - **26 December.** Audit written, baselines recorded (`runs/baseline-start.json`).
 - **26 December.** Instant timeline built (`ui/src/strip.rs`, `joined.h`, `studio/line.rs`, `work/line.rs`). Memory with five real clips is that of one (about 116 MB in the check). Found and fixed on the way: exporting the same piece twice failed, the storage limit could recycle a clip that a timeline uses, and Library never found the waveforms that Studio had kept.
+- **26 December.** Profiled recording, the window and exports. The window was the largest cost by far, and is now at rest. The numbers for recording vary with the card's clock speed from run to run, so ranges are given.

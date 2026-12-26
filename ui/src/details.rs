@@ -316,7 +316,7 @@ impl Details {
         let busy = capturing || self.game_open();
         if busy {
             // Look again even when nothing else redraws the window.
-            ctx.request_repaint_after(GAMES);
+            draw_after(ctx, GAMES);
             self.quiet = None;
         } else {
             self.quiet.get_or_insert_with(Instant::now);
@@ -359,7 +359,7 @@ impl Details {
             return;
         }
         if since.elapsed() < QUIET {
-            ctx.request_repaint_after(QUIET - since.elapsed());
+            draw_after(ctx, QUIET - since.elapsed());
             return;
         }
         let (id, path) = self.waiting.pop_front().unwrap();

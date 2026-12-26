@@ -607,7 +607,8 @@ impl Session {
                 save::GENTLE.load(Ordering::Relaxed)
                     && unsafe { GetForegroundWindow() } as u64 == self.target.lock().unwrap().window
             };
-            if !audio.tracks.is_empty() && (polls % 6 == 0 || !playing()) {
+            let shown = || self.folder.join(crate::news::WANTED).exists();
+            if !audio.tracks.is_empty() && (polls % 6 == 0 || !playing()) && shown() {
                 let levels = audio.meters();
                 if levels != previous && replace(&self.folder, "levels", &levels).is_ok() {
                     previous = levels;

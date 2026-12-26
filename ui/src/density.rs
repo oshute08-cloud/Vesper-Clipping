@@ -115,7 +115,7 @@ impl Density {
             if delay <= 0. || (self.target / actual - 1.).abs() >= 0.20 {
                 ctx.set_zoom_factor(self.target / ctx.native_pixels_per_point().unwrap_or(1.));
             } else {
-                ctx.request_repaint_after(Duration::from_secs_f64(delay));
+                super::draw_after(ctx, Duration::from_secs_f64(delay));
             }
         }
         changed_atlas

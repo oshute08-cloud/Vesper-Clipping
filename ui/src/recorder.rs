@@ -353,6 +353,8 @@ pub(super) struct Recorder {
     page: usize,
     #[serde(skip)]
     last_read: Option<Instant>,
+    #[serde(skip)]
+    watch: Option<news::Watch>,
 }
 
 impl Recorder {
@@ -449,6 +451,8 @@ impl Recorder {
                     && !self.preview_full
                     && !optics::Frame::get(ui.ctx()).light
                     && ui.style().animation_time > 0.
+                    // Beside a game it only shows where the sound is.
+                    && ui.input(|i| i.focused)
                     && ui.is_rect_visible(track);
                 let amount = smooth_meter(ui, ui.id().with(("audio-level", i)), target, animate);
                 glass::meter(ui, track, amount);
@@ -916,9 +920,11 @@ impl Recorder {
             return;
         }
         let folder = self.folder();
-        if meters && let Ok(meters) = fs::read_to_string(folder.join("levels")) {
-            for (level, value) in self.levels.iter_mut().zip(meters.split_whitespace()) {
-                *level = value.parse::<i16>().unwrap_or(-1).clamp(-3, 100);
+        if meters {
+            for (level, value) in self.levels.iter_mut().zip(news::levels(&folder)) {
+                if news::moved(*level, value) || value == 0 {
+                    *level = value;
+                }
             }
         }
         if let Ok(log) = fs::read_to_string(folder.join("events")) {
@@ -1157,28 +1163,37 @@ impl Recorder {
             if self.scanned.is_none_or(|t| t.elapsed() >= SCAN) {
                 self.detect();
             }
-            ctx.request_repaint_after(SCAN);
+            draw_after(ctx, SCAN);
         }
         if self.active || self.identity.is_some() {
             let meters = capture_visible
                 && !self.covered
                 && self.active
                 && self.routes.0.iter().any(|&enabled| enabled);
-            let interval =
-                Duration::from_millis(if meters && self.armed && optics::Frame::get(ctx).light {
-                    400
-                } else if meters || self.active && !self.armed {
-                    200
-                } else if self.active {
-                    500
-                } else {
-                    1000
-                });
-            if self.last_read.is_none_or(|t| t.elapsed() >= interval) {
+            if !self.active || self.worker == 0 {
+                self.watch = None;
+            } else if !self.watch.as_ref().is_some_and(|w| w.of(&self.folder())) {
+                self.watch = Some(news::Watch::new(ctx, self.folder(), self.worker));
+            }
+            // Only the game's window is looked at now and then. Everything
+            // else is reported when it changes.
+            let watched = self.watch.as_ref();
+            let news = watched.is_some_and(|w| w.any(meters));
+            let interval = Duration::from_millis(match (watched.is_some(), self.active) {
+                (true, _) if self.armed => 2000,
+                (_, true) => 200,
+                _ => 1000,
+            });
+            if news || self.last_read.is_none_or(|t| t.elapsed() >= interval) {
                 self.refresh_state(meters);
                 self.last_read = Some(Instant::now());
             }
-            ctx.request_repaint_after(interval.saturating_sub(self.last_read.unwrap().elapsed()));
+            draw_after(
+                ctx,
+                interval.saturating_sub(self.last_read.unwrap().elapsed()),
+            );
+        } else {
+            self.watch = None;
         }
     }
     fn zoom_preview(&mut self, ctx: &Context) {

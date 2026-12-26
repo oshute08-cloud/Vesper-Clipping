@@ -853,7 +853,8 @@ impl Player {
                 // Beside a game or another window, fewer pictures will do.
                 2 if self.sent.is_none() && self.aim.is_none() => 33,
                 _ if busy => 8,
-                _ => 120,
+                // Nothing happens by itself here.
+                _ => 1000,
             };
             ctx.request_repaint_after(Duration::from_millis(wait));
         }

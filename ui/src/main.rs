@@ -52,6 +52,8 @@ mod mixer;
 #[cfg(windows)]
 mod moments;
 mod motion;
+#[cfg(windows)]
+mod news;
 mod optics;
 #[cfg(windows)]
 mod overlay;
@@ -435,6 +437,8 @@ struct App {
     playing: bool,
     #[serde(skip, default = "Instant::now")]
     last: Instant,
+    #[serde(skip, default = "Instant::now")]
+    drawn: Instant,
     collapsed: bool,
     page: usize,
     #[serde(skip)]
@@ -577,6 +581,7 @@ impl App {
             recording: false,
             playing: false,
             last: Instant::now(),
+            drawn: Instant::now(),
             collapsed: false,
             page: 0,
             review,
@@ -2060,8 +2065,24 @@ impl App {
         ctx.request_repaint();
     }
 }
+/// Draw again after this long. Egui wakes the length of a frame early, which
+/// would be too soon for whatever waits, and would then ask again and again.
+fn draw_after(ctx: &Context, wait: Duration) {
+    let early = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt));
+    ctx.request_repaint_after(wait + early);
+}
+/// Windows does not hold up a covered window, which then draws an animation
+/// as fast as it can.
+const QUICKEST: Duration = Duration::from_millis(3);
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(rest) = QUICKEST.checked_sub(self.drawn.elapsed())
+            && self.review.is_none()
+        {
+            std::thread::sleep(rest);
+        }
+        self.drawn = Instant::now();
         #[cfg(windows)]
         if let Some(lib) = &mut self.shelf {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2101,7 +2122,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         if let Some(count) = &mut self.draws {
             *count += 1;
-            tray::report_draws(_frame, *count);
+            tray::report_draws(_frame, *count, self.tab);
         }
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         #[cfg(windows)]
@@ -2610,7 +2631,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if session.data.is_empty() && !session.measure && !safe {
                     app.load_saved();
                 }
-                app.draws = session.measure.then_some(0);
+                let count = std::env::var_os("VESPER_COUNT_DRAWS").is_some();
+                app.draws = (session.measure || count).then_some(0);
                 if !session.measure {
                     if !safe {
                         app.workspace = widgets::Workspace::load();
