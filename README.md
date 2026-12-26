@@ -24,6 +24,7 @@ Everything stays on your PC. There is no account, no upload, no watermark and no
 - Cuts, several clips, songs, text, pictures, fades and speed ramps
 - Colour wheels, looks and LUTs, motion blur and upscaling
 - Vertical and square shapes, exports sized for sharing, and SDR to HDR
+- Open a finished video again and all its edits can still be changed
 
 **Live**
 - Twitch, YouTube, Kick or your own server, with a camera and a panic button
@@ -46,6 +47,8 @@ Vesper is not signed yet, so Windows may show a warning the first time.
 
 ## First clip
 
+Vesper offers a short tour when you open it for the first time. Or start right away:
+
 1. Open **Capture** and choose your game.
 2. Choose **Start replay**.
 3. Press **F8** when something good happens.
@@ -54,9 +57,9 @@ Clips go to **Videos/Vesper**. You can change the key and the folder in Settings
 
 ## What has not been tested yet
 
-Vesper is at version 0.9 and has only run on one PC, with an RTX 4070 SUPER. These still need a real try:
+Vesper is at version 0.9 and was built and measured on one PC, with an RTX 4070 SUPER. These still need a real try:
 
-- AMD and Intel cards, and Windows 10. If you have an AMD card, **Settings → This PC → Make report** shows what it can do, and a report is a great help.
+- Intel cards, and Windows 10. AMD cards have been tried by one person so far. If you have one, **Settings → This PC → Make report** shows what it can do.
 - A real broadcast. Streaming was tested against a receiver on the same PC.
 - A real webcam and a real controller
 

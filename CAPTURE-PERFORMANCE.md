@@ -106,4 +106,4 @@ On an RTX 4070 SUPER, NVIDIA's encoder through Windows passed the capture, short
 
 This was tested without such a card. FFmpeg accepted every option and stopped at the missing driver. A stand-in for FFmpeg (`lab/amd_stand_in.rs`) checked the options and had NVIDIA's encoder do the work, for a card that can do everything, an older one, one that refuses and one that fails halfway.
 
-**No AMD or Intel card has been tried.** Their drivers may differ in ways that only show there. A driver that sends its headers once, instead of with every keyframe, is prepared for but was not seen here.
+**No AMD or Intel card has been measured.** One person with an AMD card reported on 26 December 2026 that version 0.9.2 works, without details yet. Their drivers may differ in ways that only show there. A driver that sends its headers once, instead of with every keyframe, is prepared for but was not seen here.
