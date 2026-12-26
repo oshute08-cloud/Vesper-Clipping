@@ -10,12 +10,24 @@ leave the PC alone. Nothing it records is kept.
 import os
 import shutil
 import subprocess as sp
+import sys
 import time
 
 from focus_check import SESSION, born, pump, signal, user, wt
 from replay import HIDDEN, PROBE, ROOT
 from source_check import focus
 from upright_check import place, stripes
+
+OTHER = '''
+import ctypes
+from ctypes import wintypes as wt
+user = ctypes.windll.user32
+user.CreateWindowExW.restype = wt.HWND
+print(user.CreateWindowExW(0, 'STATIC', 'Vesper turn check desktop', 0x10CF0000, 900, 700, 360, 120, None, None, None, None), flush=True)
+m = wt.MSG()
+while user.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
+    user.DispatchMessageW(ctypes.byref(m))
+'''
 
 
 def main():
@@ -26,13 +38,8 @@ def main():
     x, y = place(1920)
     game = user.CreateWindowExW(0, 'STATIC', 'Vesper turn check', 0x90000000, x, y, 720, 1280, None, None, None, None)
     # Belongs to another program, so the game is really left.
-    away = sp.Popen(['powershell', '-NoProfile', '-Command', "Add-Type -AssemblyName System.Windows.Forms; $f=New-Object "
-                     "Windows.Forms.Form; $f.Text='Vesper turn check desktop'; $f.ShowDialog()"], creationflags=HIDDEN)
-    other = None
-    for _ in range(300):
-        pump(.05)
-        if other := user.FindWindowW(None, 'Vesper turn check desktop'):
-            break
+    away = sp.Popen([sys.executable, '-c', OTHER], stdout=sp.PIPE, text=True, creationflags=HIDDEN)
+    other = int(away.stdout.readline())
     env = dict(os.environ, VESPER_AUTO_SWITCH='1', VESPER_PROFILE='60,25,15', VESPER_START='replay', VESPER_GAME_FIRST='0',
                VESPER_AUDIO='', VESPER_FRAMING='0,100,50,50', VESPER_CLIP_IMAGE='0', VESPER_CLIP_KEY=str(6 << 8 | 0x78), VESPER_SCREEN='0')
     env.pop('VESPER_CLIP_DIR', None)
